@@ -47,6 +47,7 @@
   (over-time-chart-colors-and-dashed-target-test)
   (chart-filtering-test)
   (macro-classes-test)
+  (recursive-pie-drilldown-test)
   (csv-export-test)
   (test-end "test-asset-allocation"))
 
@@ -81,6 +82,25 @@
                                           (or (char-whitespace? c) (char=? c #\;)))))
                          (parsed (json-string->scm trimmed-json)))
                     (loop json-end (cons parsed acc))))))))))
+
+(define (extract-pie-data-json html-str)
+  (let* ((marker "var assetAllocPieData = ")
+         (idx (string-contains html-str marker)))
+    (and idx
+         (let* ((json-start (+ idx (string-length marker)))
+                (json-end (string-contains html-str "\n// END_ASSET_ALLOC_PIE_DATA" json-start)))
+           (and json-end
+                (let* ((raw-json (substring html-str json-start json-end))
+                       (trimmed-json (string-trim-right
+                                      raw-json
+                                      (lambda (c)
+                                        (or (char-whitespace? c) (char=? c #\;))))))
+                  (json-string->scm trimmed-json)))))))
+
+(define (find-pie-child node name)
+  (and node
+       (find (lambda (c) (equal? (assoc-ref c "name") name))
+             (vector->list (assoc-ref node "children")))))
 
 (define (find-table-row sxml row-name)
   (find
@@ -291,7 +311,7 @@
           (test-equal "Stocks diff % pts is 0.00%" "0.00%" (list-ref stocks-cells 7)))))
     (teardown)))
 
-;; Verify Chart 1 (bar) & Chart 2 (over-time line with solid actual & dashed target sharing color)
+;; Verify interactive Pie widget & Over-Time Line chart (solid actual & dashed target sharing color, no bar chart)
 (define (over-time-chart-colors-and-dashed-target-test)
   (test-group-with-cleanup "over-time-chart-colors-and-dashed-target"
     (let* ((env (create-test-env))
@@ -323,10 +343,14 @@
                                  (alloc-pair fi-acct 60.0)))
         (let* ((html (gnc:options->render asset-allocation-uuid options
                                           "test-asset-allocation" "charts"))
-               (charts (extract-chartjs-json-list html)))
-          (test-equal "renders 2 Chart.js charts (bar + line)" 2 (length charts))
-          (let* ((bar-chart (car charts))
-                 (line-chart (cadr charts))
+               (charts (extract-chartjs-json-list html))
+               (pie-data (extract-pie-data-json html)))
+          (test-equal "renders 1 gnc:html-chart (line only, no bar)" 1 (length charts))
+          (test-assert "interactive pie JSON payload is embedded" pie-data)
+          (let* ((acct-root (assoc-ref pie-data "accountTree"))
+                 (eq-pie (find-pie-child acct-root "Equities"))
+                 (fi-pie (find-pie-child acct-root "FixedIncome"))
+                 (line-chart (car charts))
                  (line-datasets (vector->list
                                  (assoc-ref (assoc-ref line-chart "data") "datasets")))
                  (find-ds (lambda (lbl)
@@ -336,8 +360,16 @@
                  (eq-target (find-ds "Equities (Target)"))
                  (fi-actual (find-ds "FixedIncome"))
                  (fi-target (find-ds "FixedIncome (Target)")))
-            (test-equal "first chart is bar" "bar" (assoc-ref bar-chart "type"))
-            (test-equal "second chart is line" "line" (assoc-ref line-chart "type"))
+            (test-equal "chart is line (no bar chart)" "line" (assoc-ref line-chart "type"))
+            (test-assert "accountTree root contains Equities & FixedIncome" (and eq-pie fi-pie))
+            (test-assert "Equities pie actualVal is 600"
+              (< (abs (- (assoc-ref eq-pie "actualVal") 600.0)) 1e-6))
+            (test-assert "Equities pie targetPct is 40"
+              (< (abs (- (assoc-ref eq-pie "targetPct") 40.0)) 1e-6))
+            (test-assert "FixedIncome pie actualVal is 500"
+              (< (abs (- (assoc-ref fi-pie "actualVal") 500.0)) 1e-6))
+            (test-assert "FixedIncome pie targetPct is 60"
+              (< (abs (- (assoc-ref fi-pie "targetPct") 60.0)) 1e-6))
             (test-assert "Equities solid & target datasets exist" (and eq-actual eq-target))
             (test-assert "FixedIncome solid & target datasets exist" (and fi-actual fi-target))
             (test-equal "Equities actual & target share exact same color"
@@ -425,7 +457,7 @@
                               (map (lambda (name pct)
                                      (alloc-pair (cdr (assoc name accounts)) pct))
                                    names pcts))))
-        ;; 1. Default ('top-n = 6): charts show 6 largest, table shows all 8
+        ;; 1. Default ('top-n = 6): line chart shows 6 largest, pie & table show all 8
         (let ((options (gnc:make-report-options asset-allocation-uuid)))
           (set-option! options "General" "Start Date"
                        (cons 'absolute (gnc-dmy2time64 01 01 2025)))
@@ -435,21 +467,23 @@
           (let* ((html (gnc:options->render asset-allocation-uuid options
                                             "test-asset-allocation" "filter-default"))
                  (charts (extract-chartjs-json-list html))
+                 (pie-data (extract-pie-data-json html))
+                 (pie-children (vector->list
+                                (assoc-ref (assoc-ref pie-data "accountTree") "children")))
                  (sxml (gnc:options->sxml asset-allocation-uuid options
                                           "test-asset-allocation" "filter-default"
                                           #:strip-tag "script"))
-                 (bar-labels (vector->list
-                              (assoc-ref (assoc-ref (car charts) "data") "labels")))
                  (line-datasets (vector->list
-                                 (assoc-ref (assoc-ref (cadr charts) "data") "datasets"))))
-            (test-equal "default filter shows 6 bars" 6 (length bar-labels))
+                                 (assoc-ref (assoc-ref (car charts) "data") "datasets"))))
+            (test-equal "default filter renders 1 line chart" 1 (length charts))
+            (test-equal "pie still shows all 8 root slices" 8 (length pie-children))
             (test-equal "default filter shows 12 line datasets (6 actual + 6 target)"
               12 (length line-datasets))
             (test-assert "table still includes small accounts A7 and A8"
               (and (find-table-row sxml "A7")
                    (find-table-row sxml "A8")))))
 
-        ;; 2. Minimum % filter (Y = 10.0% -> A1..A5 = 5 accounts in charts, all 8 in table)
+        ;; 2. Minimum % filter (Y = 10.0% -> A1..A5 = 5 accounts in line chart, all 8 in pie & table)
         (let ((options (gnc:make-report-options asset-allocation-uuid)))
           (set-option! options "General" "Start Date"
                        (cons 'absolute (gnc-dmy2time64 01 01 2025)))
@@ -464,18 +498,16 @@
                  (sxml (gnc:options->sxml asset-allocation-uuid options
                                           "test-asset-allocation" "filter-min"
                                           #:strip-tag "script"))
-                 (bar-labels (vector->list
-                              (assoc-ref (assoc-ref (car charts) "data") "labels")))
                  (line-datasets (vector->list
-                                 (assoc-ref (assoc-ref (cadr charts) "data") "datasets"))))
-            (test-equal "min-pct=10% shows 5 bars" 5 (length bar-labels))
+                                 (assoc-ref (assoc-ref (car charts) "data") "datasets"))))
+            (test-equal "min-pct=10% renders 1 line chart" 1 (length charts))
             (test-equal "min-pct=10% shows 10 line datasets" 10 (length line-datasets))
             (test-assert "table still includes A6, A7, A8"
               (and (find-table-row sxml "A6")
                    (find-table-row sxml "A7")
                    (find-table-row sxml "A8")))))
 
-        ;; 3. 'all mode -> all 8 accounts in charts
+        ;; 3. 'all mode -> all 8 accounts in line chart
         (let ((options (gnc:make-report-options asset-allocation-uuid)))
           (set-option! options "General" "Start Date"
                        (cons 'absolute (gnc-dmy2time64 01 01 2025)))
@@ -486,14 +518,12 @@
           (let* ((html (gnc:options->render asset-allocation-uuid options
                                             "test-asset-allocation" "filter-all"))
                  (charts (extract-chartjs-json-list html))
-                 (bar-labels (vector->list
-                              (assoc-ref (assoc-ref (car charts) "data") "labels")))
                  (line-datasets (vector->list
-                                 (assoc-ref (assoc-ref (cadr charts) "data") "datasets"))))
-            (test-equal "all mode shows 8 bars" 8 (length bar-labels))
+                                 (assoc-ref (assoc-ref (car charts) "data") "datasets"))))
+            (test-equal "all mode renders 1 line chart" 1 (length charts))
             (test-equal "all mode shows 16 line datasets" 16 (length line-datasets))))
 
-        ;; 4. 'min-pct = 90.0% -> 0 charts + notice + full table intact
+        ;; 4. 'min-pct = 90.0% -> 0 line charts + notice + pie & full table intact
         (let ((options (gnc:make-report-options asset-allocation-uuid)))
           (set-option! options "General" "Start Date"
                        (cons 'absolute (gnc-dmy2time64 01 01 2025)))
@@ -505,10 +535,14 @@
           (let* ((html (gnc:options->render asset-allocation-uuid options
                                             "test-asset-allocation" "filter-none"))
                  (charts (extract-chartjs-json-list html))
+                 (pie-data (extract-pie-data-json html))
+                 (pie-children (vector->list
+                                (assoc-ref (assoc-ref pie-data "accountTree") "children")))
                  (sxml (gnc:options->sxml asset-allocation-uuid options
                                           "test-asset-allocation" "filter-none"
                                           #:strip-tag "script")))
-            (test-equal "min-pct=90% renders 0 charts" 0 (length charts))
+            (test-equal "min-pct=90% renders 0 line charts" 0 (length charts))
+            (test-equal "min-pct=90% preserves all 8 pie slices" 8 (length pie-children))
             (test-assert "shows threshold notice"
               (string-contains (sxml->text sxml) "No accounts meet the chart filter threshold"))
             (test-assert "full table still shows A1 and A8"
@@ -571,10 +605,13 @@
                (html (gnc:options->render asset-allocation-uuid options
                                          "test-asset-allocation" "macro-virtual-parent"))
                (charts (extract-chartjs-json-list html))
-               (bar-labels (vector->list
-                            (assoc-ref (assoc-ref (car charts) "data") "labels")))
+               (pie-data (extract-pie-data-json html))
+               (macro-root (assoc-ref pie-data "macroTree"))
+               (selic-pie (find-pie-child macro-root "Selicados"))
+               (stocks-pie (find-pie-child macro-root "Stocks"))
+               (small-pie (find-pie-child macro-root "SmallMacro"))
                (line-datasets (vector->list
-                               (assoc-ref (assoc-ref (cadr charts) "data") "datasets")))
+                               (assoc-ref (assoc-ref (car charts) "data") "datasets")))
                (find-ds (lambda (lbl)
                           (find (lambda (d) (equal? (assoc-ref d "label") lbl))
                                 line-datasets)))
@@ -588,10 +625,28 @@
           (test-assert "Selicados actual value aggregates cross-tree (250.00)"
             (string-contains (list-ref selic-cells 6) "250.00"))
           (test-equal "Selicados diff % pts is 0.00%" "0.00%" (list-ref selic-cells 9))
-          (test-assert "Bar chart includes [Macro] Selicados (>10%)"
-            (any (lambda (l) (string-contains l "[Macro] Selicados")) bar-labels))
-          (test-assert "Bar chart excludes [Macro] SmallMacro (<=10%)"
-            (not (any (lambda (l) (string-contains l "[Macro] SmallMacro")) bar-labels)))
+          (test-assert "Pie hasMacros is true" (assoc-ref pie-data "hasMacros"))
+          (test-assert "macroTree contains Selicados (macro, 250, 25%, 2 children, no target breakdown)"
+            (and selic-pie
+                 (assoc-ref selic-pie "isMacro")
+                 (< (abs (- (assoc-ref selic-pie "actualVal") 250.0)) 1e-6)
+                 (< (abs (- (assoc-ref selic-pie "targetPct") 25.0)) 1e-6)
+                 (not (assoc-ref selic-pie "hasTargetBreakdown"))
+                 (find-pie-child selic-pie "SelicBond")
+                 (find-pie-child selic-pie "CDB")))
+          (test-assert "macroTree contains Stocks outside macro (670, 67%, target breakdown)"
+            (and stocks-pie
+                 (not (assoc-ref stocks-pie "isMacro"))
+                 (< (abs (- (assoc-ref stocks-pie "actualVal") 670.0)) 1e-6)
+                 (< (abs (- (assoc-ref stocks-pie "targetPct") 67.0)) 1e-6)
+                 (assoc-ref stocks-pie "hasTargetBreakdown")
+                 (find-pie-child stocks-pie "SubStock1")
+                 (find-pie-child stocks-pie "SubStock2")))
+          (test-assert "macroTree includes SmallMacro (80, 8%) with child SmallAsset"
+            (and small-pie
+                 (assoc-ref small-pie "isMacro")
+                 (< (abs (- (assoc-ref small-pie "actualVal") 80.0)) 1e-6)
+                 (find-pie-child small-pie "SmallAsset")))
           (test-assert "Line chart includes [Macro] Selicados solid & dashed target"
             (and macro-actual macro-target))
           (test-equal "Macro actual & target share exact same color"
@@ -721,4 +776,165 @@
             "67.00%" (list-ref macro-cells 3))
           (test-assert "Inherited+deduplicated actual value is 670.00"
             (string-contains (list-ref macro-cells 6) "670.00")))))
+    (teardown)))
+
+(define (recursive-pie-drilldown-test)
+  (test-group-with-cleanup "recursive-pie-drilldown"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "Assets"
+                                  (list "ParentP"
+                                        (list "Child1")
+                                        (list "Child2"))
+                                  (list "Stocks"
+                                        (list "SubStock1")
+                                        (list "SubStock2"))
+                                  (list "BrokerA"
+                                        (list "TesouroA")
+                                        (list "TesouroB"))
+                                  (list "CDB")
+                                  (list "Bonds"))
+                            (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (parent-p (cdr (assoc "ParentP" accounts)))
+           (child1 (cdr (assoc "Child1" accounts)))
+           (child2 (cdr (assoc "Child2" accounts)))
+           (stocks (cdr (assoc "Stocks" accounts)))
+           (sub1 (cdr (assoc "SubStock1" accounts)))
+           (sub2 (cdr (assoc "SubStock2" accounts)))
+           (broker-a (cdr (assoc "BrokerA" accounts)))
+           (tesouro-a (cdr (assoc "TesouroA" accounts)))
+           (tesouro-b (cdr (assoc "TesouroB" accounts)))
+           (cdb (cdr (assoc "CDB" accounts)))
+           (bonds (cdr (assoc "Bonds" accounts)))
+           (equity (cdr (assoc "Equity" accounts))))
+      (env-transfer env 05 01 2025 equity parent-p 100)
+      (env-transfer env 05 01 2025 equity child1 100)
+      (env-transfer env 05 01 2025 equity child2 20)
+      (env-transfer env 05 01 2025 equity sub1 50)
+      (env-transfer env 05 01 2025 equity sub2 50)
+      (env-transfer env 05 01 2025 equity tesouro-a 120)
+      (env-transfer env 05 01 2025 equity tesouro-b 80)
+      (env-transfer env 05 01 2025 equity cdb 100)
+      (env-transfer env 05 01 2025 equity bonds 380)
+
+      ;; 1. ParentP with direct + children -> Assets unwraps; ParentP drills to Child1, Child2 & ParentP (Direct)
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec (alloc-pair parent-p 5.0)
+                                 (alloc-pair child1 10.0)
+                                 (alloc-pair child2 2.0)
+                                 (alloc-pair bonds 83.0)))
+        (let* ((html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "pie-parent-direct"))
+               (sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "pie-parent-direct"
+                                        #:strip-tag "script"))
+               (pie-data (extract-pie-data-json html))
+               (acct-root (assoc-ref pie-data "accountTree"))
+               (p-node (find-pie-child acct-root "ParentP"))
+               (b-node (find-pie-child acct-root "Bonds"))
+               (p-direct (find-pie-child p-node "ParentP (Direct)"))
+               (c1-node (find-pie-child p-node "Child1"))
+               (c2-node (find-pie-child p-node "Child2")))
+          (test-assert "XHTML parses cleanly with pie widget" sxml)
+          (test-assert "Single Assets container auto-unwraps to ParentP + Bonds"
+            (and p-node b-node (not (find-pie-child acct-root "Assets"))))
+          (test-assert "ParentP rolls up effective 17% and actual 220"
+            (and (< (abs (- (assoc-ref p-node "targetPct") 17.0)) 1e-6)
+                 (< (abs (- (assoc-ref p-node "actualVal") 220.0)) 1e-6)))
+          (test-assert "ParentP hasTargetBreakdown is true and includes Direct + Child1 + Child2"
+            (and (assoc-ref p-node "hasTargetBreakdown")
+                 p-direct c1-node c2-node
+                 (< (abs (- (assoc-ref p-direct "actualVal") 100.0)) 1e-6)
+                 (< (abs (- (assoc-ref p-direct "targetPct") 5.0)) 1e-6)
+                 (< (abs (- (assoc-ref c1-node "targetPct") 10.0)) 1e-6)
+                 (< (abs (- (assoc-ref c2-node "targetPct") 2.0)) 1e-6)))))
+
+      ;; 2. Flexible parent target (Stocks=10%, children 0%) -> hasTargetBreakdown=#f, no bogus (Direct) slice
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec (alloc-pair stocks 10.0)
+                                 (alloc-pair bonds 90.0)))
+        (let* ((html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "pie-flex-parent"))
+               (pie-data (extract-pie-data-json html))
+               (acct-root (assoc-ref pie-data "accountTree"))
+               (stocks-node (find-pie-child acct-root "Stocks")))
+          (test-assert "Stocks has 2 children SubStock1 & SubStock2 without Direct slice"
+            (and stocks-node
+                 (not (assoc-ref stocks-node "hasTargetBreakdown"))
+                 (= 2 (vector-length (assoc-ref stocks-node "children")))
+                 (not (find-pie-child stocks-node "Stocks (Direct)"))
+                 (find-pie-child stocks-node "SubStock1")
+                 (find-pie-child stocks-node "SubStock2")))))
+
+      ;; 3 & 4. Macro class slack (flexible slice) + nested subaccounts inside Macro Class (BrokerA -> TesouroA, TesouroB)
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec (format #f "~a=10.00|Selicados" (gncAccountGetGUID broker-a))
+                                 (format #f "~a=10.00|Selicados" (gncAccountGetGUID cdb))
+                                 (alloc-pair bonds 75.0)))
+        (set-option! options "Macro Classes" "Macro Classes" "Selicados=25.00")
+        (let* ((html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "pie-macro-nested"))
+               (sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "pie-macro-nested"
+                                        #:strip-tag "script"))
+               (pie-data (extract-pie-data-json html))
+               (macro-root (assoc-ref pie-data "macroTree"))
+               (selic-node (find-pie-child macro-root "Selicados"))
+               (broker-node (find-pie-child selic-node "BrokerA"))
+               (flex-node (find (lambda (c) (assoc-ref c "isFlexible"))
+                                (vector->list (assoc-ref selic-node "children"))))
+               (ta-node (find-pie-child broker-node "TesouroA"))
+               (tb-node (find-pie-child broker-node "TesouroB")))
+          (test-assert "Nested macro HTML parses cleanly as XHTML" sxml)
+          (test-assert "Selicados macro hasTargetBreakdown is true with 5% flexible slack"
+            (and selic-node
+                 (assoc-ref selic-node "hasTargetBreakdown")
+                 flex-node
+                 (< (abs (- (assoc-ref flex-node "targetPct") 5.0)) 1e-6)))
+          (test-assert "Macro -> BrokerA drills recursively into TesouroA and TesouroB"
+            (and broker-node
+                 (< (abs (- (assoc-ref broker-node "actualVal") 200.0)) 1e-6)
+                 ta-node tb-node
+                 (< (abs (- (assoc-ref ta-node "actualVal") 120.0)) 1e-6)
+                 (< (abs (- (assoc-ref tb-node "actualVal") 80.0)) 1e-6)))))
+
+      ;; 5. Disabling "Show allocation pie chart" omits assetAllocPieData while keeping line chart + table
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec (alloc-pair stocks 25.0)
+                                 (alloc-pair bonds 75.0)))
+        (set-option! options "Display" "Show allocation pie chart" #f)
+        (let* ((html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "pie-disabled"))
+               (sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "pie-disabled"
+                                        #:strip-tag "script"))
+               (charts (extract-chartjs-json-list html)))
+          (test-assert "pie disabled omits assetAllocPieData"
+            (not (extract-pie-data-json html)))
+          (test-equal "pie disabled still renders over-time line chart" 1 (length charts))
+          (test-assert "pie disabled still renders table" (find-table-row sxml "Bonds")))))
     (teardown)))
