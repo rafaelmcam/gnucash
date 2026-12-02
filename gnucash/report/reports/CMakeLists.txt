@@ -5,6 +5,7 @@ add_subdirectory(support)
 #These provide some functions used by more than one report.
 set (reports_common_SCHEME
   cash-flow-calc.scm
+  portfolio-opt.scm
 )
 
 # The 'with exposed generator' reports are standard reports that can

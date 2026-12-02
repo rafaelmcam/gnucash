@@ -28,6 +28,7 @@
 (use-modules (gnucash app-utils))
 (use-modules (gnucash json builder))
 (use-modules (gnucash report))
+(use-modules (gnucash reports portfolio-opt))
 (use-modules (srfi srfi-1))
 (use-modules (srfi srfi-9))
 (use-modules (srfi srfi-26))
@@ -48,6 +49,14 @@
 
 (define pagename-macro-classes (N_ "Macro Classes"))
 (define optname-macro-classes (N_ "Macro Classes"))
+
+(define pagename-optimization (N_ "Optimization"))
+(define optname-show-optimization (N_ "Show macro class optimization"))
+(define optname-opt-min-weight (N_ "Minimum Weight per Macro Class (%)"))
+(define optname-opt-max-weight (N_ "Maximum Weight per Macro Class (%)"))
+(define optname-opt-fallback-rf (N_ "Fallback Risk-Free Rate (% p.a.)"))
+
+(define *cdi-fetch-status* (make-hash-table))
 
 (define optname-from-date (N_ "Start Date"))
 (define optname-to-date (N_ "End Date"))
@@ -89,7 +98,8 @@
   (rel-diff-pct node-rel-diff-pct set-node-rel-diff-pct!))
 
 (define-record-type <macro-node>
-  (make-macro-node name explicit-target accounts-sum effective
+  (make-macro-node name explicit-target opt-min opt-max
+                   accounts-sum effective
                    assigned-accts universe-accts
                    val-series actual-pct-series
                    target-val actual-val diff-val
@@ -97,6 +107,8 @@
   macro-node?
   (name macro-name)
   (explicit-target macro-explicit-target)
+  (opt-min macro-opt-min)
+  (opt-max macro-opt-max)
   (accounts-sum macro-accounts-sum)
   (effective macro-effective)
   (assigned-accts macro-assigned-accts)
@@ -132,6 +144,22 @@
       (N_ "Define cross-cutting macro classes and optional target percentages (leave 0 to inherit sum of assigned accounts).")
       "")
 
+    ;; Optimization tab
+    (gnc-register-number-range-option options
+      pagename-optimization optname-opt-min-weight
+      "a" (N_ "Minimum weight constraint per macro class (%).")
+      0.0 0.0 50.0 1.0)
+
+    (gnc-register-number-range-option options
+      pagename-optimization optname-opt-max-weight
+      "b" (N_ "Maximum weight constraint per macro class (%).")
+      100.0 10.0 100.0 5.0)
+
+    (gnc-register-number-range-option options
+      pagename-optimization optname-opt-fallback-rf
+      "c" (N_ "Fallback annual risk-free rate (% p.a.) used when CDI benchmark cache is unavailable.")
+      10.5 0.0 50.0 0.25)
+
     ;; General tab
     (gnc:options-add-date-interval!
      options gnc:pagename-general
@@ -163,6 +191,10 @@
     (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-table
       "d" (N_ "Display a summary rebalancing table?") #t)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-optimization
+      "d0" (N_ "Compute and display portfolio optimization strategies (Min Variance, Max Sharpe vs CDI, Risk Parity, Max Diversification, Equal Weight) for macro classes based on historical returns.") #t)
 
     (gnc-register-multichoice-callback-option options
       gnc:pagename-display optname-chart-filter-mode
@@ -298,6 +330,10 @@
        (string-split raw #\;)))
     (values acct->direct acct->macro total missing-count)))
 
+(define (parse-opt-bound-pct str)
+  (let ((num (parse-percent-number str)))
+    (and num (>= num 0.0) (<= num 100.0) num)))
+
 (define (parse-macro-classes-string raw)
   (let ((seen (make-hash-table))
         (entries '()))
@@ -309,15 +345,19 @@
              (let* ((eq-idx (string-index trimmed #\=))
                     (raw-name (if eq-idx (substring trimmed 0 eq-idx) trimmed))
                     (name (string-trim-both (unescape-alloc-token raw-name)))
-                    (val (if eq-idx
-                             (or (parse-percent-number
-                                  (substring trimmed (+ eq-idx 1)))
-                                 0.0)
-                             0.0)))
+                    (rhs (if eq-idx (substring trimmed (+ eq-idx 1)) ""))
+                    (parts (string-split rhs #\|))
+                    (val (if (pair? parts)
+                             (or (parse-percent-number (car parts)) 0.0)
+                             0.0))
+                    (opt-min (and (>= (length parts) 2)
+                                  (parse-opt-bound-pct (list-ref parts 1))))
+                    (opt-max (and (>= (length parts) 3)
+                                  (parse-opt-bound-pct (list-ref parts 2)))))
                (unless (or (string-null? name) (hash-ref seen name))
                  (hash-set! seen name #t)
                  (set! entries
-                   (cons (cons name (if (> val 1e-6) val 0.0))
+                   (cons (list name (if (> val 1e-6) val 0.0) opt-min opt-max)
                          entries)))))))
        (string-split raw #\;)))
     (reverse entries)))
@@ -330,10 +370,12 @@
     (for-each
      (lambda (spec)
        (let ((name (car spec))
-             (explicit (cdr spec)))
+             (explicit (list-ref spec 1))
+             (opt-min (list-ref spec 2))
+             (opt-max (list-ref spec 3)))
          (unless (hash-ref macro-table name)
-           ;; entry: (list explicit accounts-sum assigned-accts-rev covered-accts-rev)
-           (hash-set! macro-table name (list explicit 0.0 '() '()))
+           ;; entry: (list explicit accounts-sum assigned-accts-rev covered-accts-rev opt-min opt-max)
+           (hash-set! macro-table name (list explicit 0.0 '() '() opt-min opt-max))
            (set! ordered-names (cons name ordered-names)))))
      macro-specs)
 
@@ -350,13 +392,15 @@
             (begin
               (hash-set! acct->eff-macro (gncAccountGetGUID acct) eff-macro)
               (unless (hash-ref macro-table eff-macro)
-                (hash-set! macro-table eff-macro (list 0.0 0.0 '() '()))
+                (hash-set! macro-table eff-macro (list 0.0 0.0 '() '() #f #f))
                 (set! ordered-names (cons eff-macro ordered-names)))
               (let* ((entry (hash-ref macro-table eff-macro))
                      (explicit (list-ref entry 0))
                      (cur-sum (list-ref entry 1))
                      (assigned-rev (list-ref entry 2))
                      (covered-rev (list-ref entry 3))
+                     (opt-min (list-ref entry 4))
+                     (opt-max (list-ref entry 5))
                      (new-assigned
                       (if (and own-macro (not (equal? own-macro inherited-macro)))
                           (cons acct assigned-rev)
@@ -365,7 +409,9 @@
                            (list explicit
                                  (+ cur-sum direct)
                                  new-assigned
-                                 (cons acct covered-rev))))))
+                                 (cons acct covered-rev)
+                                 opt-min
+                                 opt-max)))))
         (for-each (cut walk <> eff-macro)
                   (gnc-account-get-children-sorted acct))))
 
@@ -381,8 +427,11 @@
                (accounts-sum (list-ref entry 1))
                (assigned-accts (reverse (list-ref entry 2)))
                (covered-accts (reverse (list-ref entry 3)))
+               (opt-min (list-ref entry 4))
+               (opt-max (list-ref entry 5))
                (effective (if (> explicit 1e-6) explicit accounts-sum)))
-          (make-macro-node name explicit accounts-sum effective
+          (make-macro-node name explicit opt-min opt-max
+                           accounts-sum effective
                            assigned-accts covered-accts
                            '() '() 0.0 0.0 0.0 0.0 0.0 0.0)))
       (reverse ordered-names))
@@ -1174,6 +1223,630 @@
       js-script
       "</script>\n"))))
 
+(define (make-optimization-frontier-widget wid report-title width height opt-result)
+  (let* ((width-css
+          (case (car width)
+            ((percent) (format #f "~a%" (cdr width)))
+            ((pixels) (format #f "~apx" (inexact->exact (round (cdr width)))))
+            (else "100%")))
+         (canvas-px
+          (max 280
+               (if (eq? (car height) 'pixels)
+                   (inexact->exact (round (* 0.85 (cdr height))))
+                   340)))
+         (names-vec (assoc-ref opt-result 'names))
+         (min-w-vec (assoc-ref opt-result 'minWeights))
+         (max-w-vec (assoc-ref opt-result 'maxWeights))
+         (payload
+          `((names . ,names-vec)
+            (periodsPerYear . ,(assoc-ref opt-result 'periodsPerYear))
+            (rfSource . ,(assoc-ref opt-result 'rfSource))
+            (rfAnnual . ,(assoc-ref opt-result 'rfAnnual))
+            (rfPeriod . ,(assoc-ref opt-result 'rfPeriod))
+            (muPeriod . ,(assoc-ref opt-result 'muPeriod))
+            (covMatrix . ,(assoc-ref opt-result 'covMatrix))
+            (minWeights . ,min-w-vec)
+            (maxWeights . ,max-w-vec)
+            (macroStats . ,(assoc-ref opt-result 'macroStats))
+            (strategies . ,(assoc-ref opt-result 'strategies))
+            (currentTarget . ,(assoc-ref opt-result 'currentTarget))
+            (currentActual . ,(assoc-ref opt-result 'currentActual))
+            (frontier . ,(assoc-ref opt-result 'frontier))
+            (labels . ((frontier . ,(G_ "Efficient Frontier"))
+                       (cdi . ,(G_ "CDI (Risk-Free)"))
+                       (fallbackRf . ,(G_ "Fallback Risk-Free Rate"))
+                       (macros . ,(G_ "Macro Classes"))
+                       (currentTarget . ,(G_ "Current Target"))
+                       (currentActual . ,(G_ "Current Actual"))
+                       (xAxis . ,(G_ "Annualized Volatility (%)"))
+                       (yAxis . ,(G_ "Annualized Return (%)"))
+                       (retLbl . ,(G_ "Return"))
+                       (volLbl . ,(G_ "Volatility"))
+                       (sharpeLbl . ,(G_ "Sharpe"))
+                       (divLbl . ,(G_ "Diversification"))
+                       (weightsLbl . ,(G_ "Weights"))
+                       (sumLabel . ,(G_ "Sum Min / Max"))
+                       (errRange . ,(G_ "Values must be between 0% and 100%."))
+                       (errMinGtMax . ,(G_ "Min % cannot exceed Max % for a macro class."))
+                       (errSumMin . ,(G_ "Sum of Min % bounds cannot exceed 100%."))
+                       (errSumMax . ,(G_ "Sum of Max % bounds must be at least 100%."))))))
+         (json-str (gnc:substring-replace
+                    (scm->json-string payload #:pretty #f)
+                    "</" "<\\/"))
+         (title-text (format #f (G_ "~a — Efficient Frontier & Strategies (vs CDI)")
+                             report-title))
+         (bounds-rows-html
+          (string-concatenate
+           (map
+            (lambda (idx)
+              (let ((mname (vector-ref names-vec idx))
+                    (lo-pct (* 100.0 (vector-ref min-w-vec idx)))
+                    (hi-pct (* 100.0 (vector-ref max-w-vec idx))))
+                (string-append
+                 "<tr>"
+                 "<td class='aa-b-name'>" (gnc:html-string-sanitize mname) "</td>"
+                 "<td class='aa-b-cell'><input type='number' class='aa-bound-input' data-bound='min' data-idx='"
+                 (number->string idx) "' min='0' max='100' step='1' value='"
+                 (format #f "~,1f" lo-pct) "' /></td>"
+                 "<td class='aa-b-cell'><input type='number' class='aa-bound-input' data-bound='max' data-idx='"
+                 (number->string idx) "' min='0' max='100' step='1' value='"
+                 (format #f "~,1f" hi-pct) "' /></td>"
+                 "</tr>\n")))
+            (iota (vector-length names-vec)))))
+         (js-script
+          (string-append
+           "(function() {\n"
+           "var assetAllocOptData = " json-str ";\n"
+           "// END_ASSET_ALLOC_OPT_DATA\n"
+           "var D = assetAllocOptData;\n"
+           "var wid = '" wid "';\n"
+           "var n = D.names.length;\n"
+           "var optChart = null;\n"
+           "function vecDot(a, b) {\n"
+           "  var s = 0.0; for (var i = 0; i < a.length; i++) s += a[i] * b[i]; return s;\n"
+           "}\n"
+           "function vecL2(a) { return Math.sqrt(Math.max(0.0, vecDot(a, a))); }\n"
+           "function vecLinfDiff(a, b) {\n"
+           "  var m = 0.0; for (var i = 0; i < a.length; i++) { var d = Math.abs(a[i] - b[i]); if (d > m) m = d; } return m;\n"
+           "}\n"
+           "function vecAddScaled(a, s, b) {\n"
+           "  var out = new Array(a.length); for (var i = 0; i < a.length; i++) out[i] = a[i] + s * b[i]; return out;\n"
+           "}\n"
+           "function matVecMul(m, w) {\n"
+           "  var out = new Array(m.length); for (var i = 0; i < m.length; i++) out[i] = vecDot(m[i], w); return out;\n"
+           "}\n"
+           "function quadForm(m, w) { return vecDot(w, matVecMul(m, w)); }\n"
+           "function matTrace(m) { var s = 0.0; for (var i = 0; i < m.length; i++) s += m[i][i]; return s; }\n"
+           "function regularizeCov(cov) {\n"
+           "  var k = cov.length, avgD = k > 0 ? matTrace(cov) / k : 0.0;\n"
+           "  var eps = 1e-10 * Math.max(1e-8, avgD);\n"
+           "  var out = new Array(k);\n"
+           "  for (var i = 0; i < k; i++) {\n"
+           "    out[i] = new Array(k);\n"
+           "    for (var j = 0; j < k; j++) {\n"
+           "      var sym = 0.5 * (cov[i][j] + cov[j][i]);\n"
+           "      out[i][j] = (i === j) ? (sym + eps) : sym;\n"
+           "    }\n"
+           "  }\n"
+           "  return out;\n"
+           "}\n"
+           "function clampVal(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }\n"
+           "function projectCappedSimplex(v, lo, hi) {\n"
+           "  var k = v.length;\n"
+           "  var low = v[0] - hi[0], high = v[0] - lo[0];\n"
+           "  for (var i = 1; i < k; i++) {\n"
+           "    if (v[i] - hi[i] < low) low = v[i] - hi[i];\n"
+           "    if (v[i] - lo[i] > high) high = v[i] - lo[i];\n"
+           "  }\n"
+           "  low -= 1.0; high += 1.0;\n"
+           "  var mid = 0.0;\n"
+           "  for (var it = 0; it < 64; it++) {\n"
+           "    mid = 0.5 * (low + high);\n"
+           "    var s = 0.0;\n"
+           "    for (var i = 0; i < k; i++) s += clampVal(v[i] - mid, lo[i], hi[i]);\n"
+           "    if (s > 1.0) low = mid; else high = mid;\n"
+           "  }\n"
+           "  var out = new Array(k), tot = 0.0;\n"
+           "  for (var i = 0; i < k; i++) { out[i] = clampVal(v[i] - mid, lo[i], hi[i]); tot += out[i]; }\n"
+           "  var rem = 1.0 - tot;\n"
+           "  for (var i = 0; i < k && Math.abs(rem) > 1e-12; i++) {\n"
+           "    var cand = clampVal(out[i] + rem, lo[i], hi[i]);\n"
+           "    rem -= (cand - out[i]); out[i] = cand;\n"
+           "  }\n"
+           "  return out;\n"
+           "}\n"
+           "function uniformW(k) { var w = new Array(k); for (var i = 0; i < k; i++) w[i] = 1.0 / k; return w; }\n"
+           "function pgdMin(objGrad, w0, lo, hi, maxIters, initStep) {\n"
+           "  var w = projectCappedSimplex(w0, lo, hi), step = initStep;\n"
+           "  for (var it = 0; it < maxIters; it++) {\n"
+           "    var res = objGrad(w), f = res.f, grad = res.grad;\n"
+           "    if (vecL2(grad) < 1e-15) break;\n"
+           "    var alpha = step, accepted = false;\n"
+           "    for (var bt = 0; bt < 35; bt++) {\n"
+           "      var cand = projectCappedSimplex(vecAddScaled(w, -alpha, grad), lo, hi);\n"
+           "      var fc = objGrad(cand).f;\n"
+           "      var lin = 1e-4 * vecDot(grad, vecAddScaled(cand, -1.0, w));\n"
+           "      if (fc - f <= lin || fc - f < -1e-15) {\n"
+           "        var diff = vecLinfDiff(cand, w);\n"
+           "        w = cand; accepted = true;\n"
+           "        if (diff < 1e-10) return w;\n"
+           "        step = Math.min(initStep * 8.0, alpha * 1.25);\n"
+           "        break;\n"
+           "      }\n"
+           "      alpha *= 0.5;\n"
+           "    }\n"
+           "    if (!accepted) break;\n"
+           "  }\n"
+           "  return w;\n"
+           "}\n"
+           "function optMinVariance(covRaw, lo, hi) {\n"
+           "  var cov = regularizeCov(covRaw), tr = Math.max(1e-12, matTrace(cov));\n"
+           "  return pgdMin(function(w) { var gw = matVecMul(cov, w); return { f: 0.5 * vecDot(w, gw), grad: gw }; },\n"
+           "                uniformW(cov.length), lo, hi, 800, 2.0 / tr);\n"
+           "}\n"
+           "function optGamma(mu, covRaw, gamma, lo, hi) {\n"
+           "  var cov = regularizeCov(covRaw), tr = Math.max(1e-12, matTrace(cov));\n"
+           "  return pgdMin(function(w) { var sw = matVecMul(cov, w); return { f: 0.5 * vecDot(w, sw) - gamma * vecDot(mu, w), grad: vecAddScaled(sw, -gamma, mu) }; },\n"
+           "                uniformW(cov.length), lo, hi, 800, 2.0 / tr);\n"
+           "}\n"
+           "function optRatioMax(a, covRaw, lo, hi) {\n"
+           "  var cov = regularizeCov(covRaw), k = cov.length;\n"
+           "  function evalR(w) { return vecDot(a, w) / Math.sqrt(Math.max(1e-18, quadForm(cov, w))); }\n"
+           "  function negGrad(w) {\n"
+           "    var sw = matVecMul(cov, w), e = vecDot(a, w), v = Math.max(1e-18, vecDot(w, sw)), s = Math.sqrt(v), v32 = v * s;\n"
+           "    var g = new Array(k);\n"
+           "    for (var i = 0; i < k; i++) g[i] = -(v * a[i] - e * sw[i]) / v32;\n"
+           "    return { f: -e / s, grad: g };\n"
+           "  }\n"
+           "  function runFrom(w0) {\n"
+           "    var w = projectCappedSimplex(w0, lo, hi), alpha = 0.5;\n"
+           "    for (var it = 0; it < 800; it++) {\n"
+           "      var res = negGrad(w), f = res.f, grad = res.grad, gn = vecL2(grad);\n"
+           "      if (gn < 1e-15) break;\n"
+           "      var dir = new Array(k); for (var i = 0; i < k; i++) dir[i] = grad[i] / gn;\n"
+           "      var aStep = alpha, accepted = false;\n"
+           "      for (var bt = 0; bt < 35; bt++) {\n"
+           "        var cand = projectCappedSimplex(vecAddScaled(w, -aStep, dir), lo, hi);\n"
+           "        var fc = negGrad(cand).f;\n"
+           "        if (fc < f - 1e-15 || fc - f <= 1e-5 * vecDot(grad, vecAddScaled(cand, -1.0, w))) {\n"
+           "          var diff = vecLinfDiff(cand, w); w = cand; accepted = true;\n"
+           "          if (diff < 1e-10 && it > 5) return w;\n"
+           "          alpha = Math.min(1.0, aStep * 1.3); break;\n"
+           "        }\n"
+           "        aStep *= 0.5;\n"
+           "      }\n"
+           "      if (!accepted) break;\n"
+           "    }\n"
+           "    return w;\n"
+           "  }\n"
+           "  var wMV = optMinVariance(cov, lo, hi), mx = Math.max(1e-12, vecL2(a)), sc = new Array(k);\n"
+           "  for (var i = 0; i < k; i++) sc[i] = 1000.0 * a[i] / mx;\n"
+           "  var cands = [projectCappedSimplex(sc, lo, hi), projectCappedSimplex(uniformW(k), lo, hi), wMV];\n"
+           "  for (var i = 0; i < k; i++) { var u = new Array(k); for (var j = 0; j < k; j++) u[j] = (i === j) ? 1000.0 : 0.0; cands.push(projectCappedSimplex(u, lo, hi)); }\n"
+           "  var pos = []; for (var i = 0; i < cands.length; i++) if (vecDot(a, cands[i]) > 1e-12) pos.push(cands[i]);\n"
+           "  var starts = pos.length ? pos : cands, best = cands[0], bestR = evalR(best);\n"
+           "  var allCands = cands.slice(0);\n"
+           "  for (var i = 0; i < Math.min(4, starts.length); i++) allCands.push(runFrom(starts[i]));\n"
+           "  for (var i = 0; i < allCands.length; i++) { var r = evalR(allCands[i]); if (r > bestR) { bestR = r; best = allCands[i]; } }\n"
+           "  return best;\n"
+           "}\n"
+           "function optMaxSharpe(mu, rf, cov, lo, hi) {\n"
+           "  var exc = new Array(mu.length); for (var i = 0; i < mu.length; i++) exc[i] = mu[i] - rf;\n"
+           "  return optRatioMax(exc, cov, lo, hi);\n"
+           "}\n"
+           "function optMaxDiv(covRaw, lo, hi) {\n"
+           "  var cov = regularizeCov(covRaw), k = cov.length, vols = new Array(k);\n"
+           "  for (var i = 0; i < k; i++) vols[i] = Math.sqrt(Math.max(1e-14, cov[i][i]));\n"
+           "  return optRatioMax(vols, cov, lo, hi);\n"
+           "}\n"
+           "function optRiskParity(covRaw, lo, hi) {\n"
+           "  var cov = regularizeCov(covRaw), k = cov.length, trc = 1.0 / k;\n"
+           "  var y = new Array(k), initY = 1.0 / Math.sqrt(Math.max(1e-12, matTrace(cov)));\n"
+           "  for (var i = 0; i < k; i++) y[i] = initY;\n"
+           "  for (var sw = 0; sw < 300; sw++) {\n"
+           "    var md = 0.0;\n"
+           "    for (var i = 0; i < k; i++) {\n"
+           "      var aii = cov[i][i], b = 0.0;\n"
+           "      for (var j = 0; j < k; j++) if (j !== i) b += cov[i][j] * y[j];\n"
+           "      var yn = (-b + Math.sqrt(Math.max(0.0, b * b + 4.0 * aii / k))) / (2.0 * aii);\n"
+           "      md = Math.max(md, Math.abs(yn - y[i])); y[i] = Math.max(1e-15, yn);\n"
+           "    }\n"
+           "    if (md < 1e-11) break;\n"
+           "  }\n"
+           "  var ysum = 0.0; for (var i = 0; i < k; i++) ysum += y[i];\n"
+           "  var wErc = new Array(k), inB = true;\n"
+           "  for (var i = 0; i < k; i++) { wErc[i] = y[i] / ysum; if (wErc[i] < lo[i] - 1e-9 || wErc[i] > hi[i] + 1e-9) inB = false; }\n"
+           "  if (inB) return projectCappedSimplex(wErc, lo, hi);\n"
+           "  function rcGrad(w) {\n"
+           "    var sw = matVecMul(cov, w), v = Math.max(1e-18, vecDot(w, sw)), rcD = new Array(k), obj = 0.0, sRW = 0.0;\n"
+           "    for (var i = 0; i < k; i++) { var wgi = w[i] * sw[i], ri = wgi / v - trc; rcD[i] = ri; obj += ri * ri; sRW += ri * wgi; }\n"
+           "    var grad = new Array(k);\n"
+           "    for (var c = 0; c < k; c++) {\n"
+           "      var gc = sw[c], colD = 0.0;\n"
+           "      for (var i = 0; i < k; i++) colD += rcD[i] * w[i] * cov[i][c];\n"
+           "      grad[c] = (2.0 / v) * ((rcD[c] * gc + colD) - (2.0 * gc / v) * sRW);\n"
+           "    }\n"
+           "    return { f: obj, grad: grad };\n"
+           "  }\n"
+           "  var w = projectCappedSimplex(wErc, lo, hi), alpha = 0.25;\n"
+           "  for (var it = 0; it < 500; it++) {\n"
+           "    var res = rcGrad(w), f = res.f, grad = res.grad, gn = vecL2(grad);\n"
+           "    if (gn < 1e-15) break;\n"
+           "    var dir = new Array(k); for (var i = 0; i < k; i++) dir[i] = grad[i] / gn;\n"
+           "    var aStep = alpha, accepted = false;\n"
+           "    for (var bt = 0; bt < 35; bt++) {\n"
+           "      var cand = projectCappedSimplex(vecAddScaled(w, -aStep, dir), lo, hi);\n"
+           "      var fc = rcGrad(cand).f;\n"
+           "      if (fc < f - 1e-15 || fc - f <= 1e-5 * vecDot(grad, vecAddScaled(cand, -1.0, w))) {\n"
+           "        var diff = vecLinfDiff(cand, w); w = cand; accepted = true;\n"
+           "        if (diff < 1e-10 && it > 5) return w;\n"
+           "        alpha = Math.min(1.0, aStep * 1.25); break;\n"
+           "      }\n"
+           "      aStep *= 0.5;\n"
+           "    }\n"
+           "    if (!accepted) break;\n"
+           "  }\n"
+           "  return w;\n"
+           "}\n"
+           "function metricsFor(w, mu, rfP, cov, P) {\n"
+           "  var annRet = P * vecDot(w, mu), rfAnn = P * rfP, sw = matVecMul(cov, w);\n"
+           "  var varP = Math.max(0.0, vecDot(w, sw)), annVol = Math.sqrt(P * varP);\n"
+           "  var sharpe = annVol > 1e-9 ? (annRet - rfAnn) / annVol : 0.0;\n"
+           "  var wSig = 0.0;\n"
+           "  for (var i = 0; i < w.length; i++) wSig += w[i] * Math.sqrt(P * Math.max(0.0, cov[i][i]));\n"
+           "  var divRatio = annVol > 1e-9 ? wSig / annVol : 1.0;\n"
+           "  return { weights: w, annReturn: annRet, annVol: annVol, sharpe: sharpe, divRatio: divRatio };\n"
+           "}\n"
+           "function computeFrontierJS(mu, cov, lo, hi, P, rfP) {\n"
+           "  var k = mu.length, wMin = optMinVariance(cov, lo, hi), mMin = metricsFor(wMin, mu, rfP, cov, P);\n"
+           "  var mx = Math.max(1e-12, vecL2(mu)), sc = new Array(k);\n"
+           "  for (var i = 0; i < k; i++) sc[i] = 1000.0 * mu[i] / mx;\n"
+           "  var wMax = projectCappedSimplex(sc, lo, hi), mMax = metricsFor(wMax, mu, rfP, cov, P);\n"
+           "  var spread = Math.max(1e-8, vecDot(wMax, mu) - vecDot(wMin, mu));\n"
+           "  var gScale = Math.max(1e-12, matTrace(cov) / Math.max(1, k)) / spread;\n"
+           "  var tGrid = [0.02,0.05,0.1,0.2,0.35,0.5,0.75,1.0,1.4,2.0,3.0,5.0,8.0,14.0,25.0,50.0,100.0,250.0,1000.0];\n"
+           "  var raw = [mMin];\n"
+           "  for (var i = 0; i < tGrid.length; i++) raw.push(metricsFor(optGamma(mu, cov, tGrid[i] * gScale, lo, hi), mu, rfP, cov, P));\n"
+           "  raw.push(mMax);\n"
+           "  raw.sort(function(a, b) {\n"
+           "    if (Math.abs(a.annVol - b.annVol) > 1e-7) return a.annVol - b.annVol;\n"
+           "    return a.annReturn - b.annReturn;\n"
+           "  });\n"
+           "  var out = [], bestRet = -1e18;\n"
+           "  for (var i = 0; i < raw.length; i++) {\n"
+           "    if (raw[i].annReturn >= bestRet - 1e-7) {\n"
+           "      var kr = Math.max(bestRet, raw[i].annReturn); bestRet = kr;\n"
+           "      var prev = out.length ? out[out.length - 1] : null;\n"
+           "      if (!prev || Math.abs(raw[i].annVol - prev.annVol) >= 1e-4 || Math.abs(kr - prev.annReturn) >= 1e-4) {\n"
+           "        out.push({ annVol: raw[i].annVol, annReturn: kr, sharpe: raw[i].sharpe, weights: raw[i].weights });\n"
+           "      }\n"
+           "    }\n"
+           "  }\n"
+           "  return out;\n"
+           "}\n"
+           "function pt(annVol, annRet, extra) {\n"
+           "  return { x: +(annVol * 100.0).toFixed(3), y: +(annRet * 100.0).toFixed(3), meta: extra || null };\n"
+           "}\n"
+           "function buildDatasets(frontierArr, stratsArr) {\n"
+           "  var frontierPts = [];\n"
+           "  for (var i = 0; i < frontierArr.length; i++) frontierPts.push(pt(frontierArr[i].annVol, frontierArr[i].annReturn, frontierArr[i]));\n"
+           "  var macroPts = [];\n"
+           "  for (var m = 0; m < D.macroStats.length; m++) {\n"
+           "    var ms = D.macroStats[m]; macroPts.push(pt(ms.annVol, ms.annReturn, { label: ms.name, sharpe: ms.sharpe }));\n"
+           "  }\n"
+           "  var rfLabel = (D.rfSource === 'cdi') ? D.labels.cdi : D.labels.fallbackRf;\n"
+           "  var datasets = [\n"
+           "    { label: D.labels.frontier, data: frontierPts, showLine: true, fill: false, borderColor: '#64748b', backgroundColor: '#64748b', borderWidth: 2, pointRadius: 2, pointHoverRadius: 4, tension: 0 },\n"
+           "    { label: rfLabel, data: [pt(0.0, D.rfAnnual, { label: rfLabel })], showLine: false, backgroundColor: '#f59e0b', borderColor: '#b45309', borderWidth: 2, pointStyle: 'star', pointRadius: 8, pointHoverRadius: 10 },\n"
+           "    { label: D.labels.macros, data: macroPts, showLine: false, backgroundColor: '#94a3b8', borderColor: '#475569', borderWidth: 1.5, pointStyle: 'circle', pointRadius: 5, pointHoverRadius: 7 },\n"
+           "    { label: D.labels.currentTarget, data: [pt(D.currentTarget.annVol, D.currentTarget.annReturn, D.currentTarget)], showLine: false, backgroundColor: '#0ea5e9', borderColor: '#0369a1', borderWidth: 2, pointStyle: 'rectRot', pointRadius: 7, pointHoverRadius: 9 },\n"
+           "    { label: D.labels.currentActual, data: [pt(D.currentActual.annVol, D.currentActual.annReturn, D.currentActual)], showLine: false, backgroundColor: '#14b8a6', borderColor: '#0f766e', borderWidth: 2, pointStyle: 'rect', pointRadius: 6, pointHoverRadius: 8 }\n"
+           "  ];\n"
+           "  var stratStyles = [\n"
+           "    { bg: '#2563eb', bd: '#1d4ed8', shape: 'triangle' },\n"
+           "    { bg: '#16a34a', bd: '#15803d', shape: 'circle' },\n"
+           "    { bg: '#9333ea', bd: '#7e22ce', shape: 'rectRounded' },\n"
+           "    { bg: '#ea580c', bd: '#c2410c', shape: 'crossRot' },\n"
+           "    { bg: '#6b7280', bd: '#374151', shape: 'dash' }\n"
+           "  ];\n"
+           "  for (var s = 0; s < stratsArr.length; s++) {\n"
+           "    var st = stratsArr[s], sty = stratStyles[s % stratStyles.length];\n"
+           "    datasets.push({ label: st.label, data: [pt(st.annVol, st.annReturn, st)], showLine: false, backgroundColor: sty.bg, borderColor: sty.bd, borderWidth: 2, pointStyle: sty.shape, pointRadius: 7, pointHoverRadius: 9 });\n"
+           "  }\n"
+           "  return datasets;\n"
+           "}\n"
+           "function updateStrategyTable(stratsArr) {\n"
+           "  var tbl = document.getElementById(wid + '-strat-tbl');\n"
+           "  if (!tbl) return;\n"
+           "  var tbody = tbl.querySelector('tbody');\n"
+           "  if (!tbody) return;\n"
+           "  var rows = tbody.querySelectorAll('tr');\n"
+           "  var cols = [D.currentTarget, D.currentActual].concat(stratsArr);\n"
+           "  for (var i = 0; i < n && i < rows.length; i++) {\n"
+           "    var cells = rows[i].querySelectorAll('td');\n"
+           "    for (var c = 0; c < cols.length && c + 1 < cells.length; c++) {\n"
+           "      cells[c + 1].textContent = (cols[c].weights[i] * 100.0).toFixed(2) + '%';\n"
+           "    }\n"
+           "  }\n"
+           "  var metricSpecs = [\n"
+           "    { off: n + 1, key: 'annReturn', fmt: function(v) { return (v * 100.0).toFixed(2) + '%'; } },\n"
+           "    { off: n + 2, key: 'annVol', fmt: function(v) { return (v * 100.0).toFixed(2) + '%'; } },\n"
+           "    { off: n + 3, key: 'sharpe', fmt: function(v) { return v.toFixed(2); } },\n"
+           "    { off: n + 4, key: 'divRatio', fmt: function(v) { return v.toFixed(2); } }\n"
+           "  ];\n"
+           "  for (var m = 0; m < metricSpecs.length; m++) {\n"
+           "    var sp = metricSpecs[m];\n"
+           "    if (sp.off < rows.length) {\n"
+           "      var mcells = rows[sp.off].querySelectorAll('td');\n"
+           "      for (var c = 0; c < cols.length && c + 1 < mcells.length; c++) {\n"
+           "        mcells[c + 1].textContent = sp.fmt(cols[c][sp.key]);\n"
+           "      }\n"
+           "    }\n"
+           "  }\n"
+           "}\n"
+           "function readBounds() {\n"
+           "  var card = document.getElementById(wid + '-card');\n"
+           "  var lo = new Array(n), hi = new Array(n);\n"
+           "  var minInputs = card.querySelectorAll(\"[data-bound='min']\");\n"
+           "  var maxInputs = card.querySelectorAll(\"[data-bound='max']\");\n"
+           "  for (var i = 0; i < n; i++) {\n"
+           "    lo[i] = parseFloat(minInputs[i].value);\n"
+           "    hi[i] = parseFloat(maxInputs[i].value);\n"
+           "  }\n"
+           "  return { loPct: lo, hiPct: hi };\n"
+           "}\n"
+           "function validateBounds(loPct, hiPct) {\n"
+           "  var sumLo = 0.0, sumHi = 0.0;\n"
+           "  for (var i = 0; i < n; i++) {\n"
+           "    if (isNaN(loPct[i]) || isNaN(hiPct[i]) || loPct[i] < 0 || hiPct[i] > 100) return { ok: false, msg: D.labels.errRange };\n"
+           "    if (loPct[i] > hiPct[i] + 1e-6) return { ok: false, msg: D.labels.errMinGtMax };\n"
+           "    sumLo += loPct[i]; sumHi += hiPct[i];\n"
+           "  }\n"
+           "  if (sumLo > 100.01) return { ok: false, msg: D.labels.errSumMin };\n"
+           "  if (sumHi < 99.99) return { ok: false, msg: D.labels.errSumMax };\n"
+           "  return { ok: true, msg: D.labels.sumLabel + ': ' + sumLo.toFixed(1) + '% / ' + sumHi.toFixed(1) + '%' };\n"
+           "}\n"
+           "function showStatus() {\n"
+           "  var b = readBounds(), v = validateBounds(b.loPct, b.hiPct);\n"
+           "  var stEl = document.getElementById(wid + '-bounds-status');\n"
+           "  var btn = document.getElementById(wid + '-recalc');\n"
+           "  if (stEl) { stEl.textContent = v.msg; stEl.className = v.ok ? 'aa-b-ok' : 'aa-b-err'; }\n"
+           "  if (btn) btn.disabled = !v.ok;\n"
+           "  return v.ok ? b : null;\n"
+           "}\n"
+           "function recalculate() {\n"
+           "  var b = showStatus(); if (!b) return;\n"
+           "  var lo = new Array(n), hi = new Array(n);\n"
+           "  for (var i = 0; i < n; i++) { lo[i] = b.loPct[i] / 100.0; hi[i] = b.hiPct[i] / 100.0; }\n"
+           "  var mu = D.muPeriod, rf = D.rfPeriod, cov = D.covMatrix, P = D.periodsPerYear;\n"
+           "  var wrap = function(orig, w) { var m = metricsFor(w, mu, rf, cov, P); m.key = orig.key; m.label = orig.label; return m; };\n"
+           "  var strats = [\n"
+           "    wrap(D.strategies[0], optMinVariance(cov, lo, hi)),\n"
+           "    wrap(D.strategies[1], optMaxSharpe(mu, rf, cov, lo, hi)),\n"
+           "    wrap(D.strategies[2], optRiskParity(cov, lo, hi)),\n"
+           "    wrap(D.strategies[3], optMaxDiv(cov, lo, hi)),\n"
+           "    D.strategies[4]\n"
+           "  ];\n"
+           "  var frontier = computeFrontierJS(mu, cov, lo, hi, P, rf);\n"
+           "  if (optChart) { optChart.data.datasets = buildDatasets(frontier, strats); optChart.update(); }\n"
+           "  updateStrategyTable(strats);\n"
+           "}\n"
+           "function setBoundsInputs(loArr, hiArr) {\n"
+           "  var card = document.getElementById(wid + '-card');\n"
+           "  var minInputs = card.querySelectorAll(\"[data-bound='min']\");\n"
+           "  var maxInputs = card.querySelectorAll(\"[data-bound='max']\");\n"
+           "  for (var i = 0; i < n; i++) {\n"
+           "    minInputs[i].value = (loArr[i] * 100.0).toFixed(1);\n"
+           "    maxInputs[i].value = (hiArr[i] * 100.0).toFixed(1);\n"
+           "  }\n"
+           "}\n"
+           "var card = document.getElementById(wid + '-card');\n"
+           "if (card) {\n"
+           "  var inputs = card.querySelectorAll('.aa-bound-input');\n"
+           "  for (var i = 0; i < inputs.length; i++) {\n"
+           "    inputs[i].oninput = showStatus;\n"
+           "    inputs[i].onkeydown = function(ev) { if (ev.key === 'Enter') recalculate(); };\n"
+           "  }\n"
+           "  var rcBtn = document.getElementById(wid + '-recalc');\n"
+           "  if (rcBtn) rcBtn.onclick = recalculate;\n"
+           "  var rstBtn = document.getElementById(wid + '-reset');\n"
+           "  if (rstBtn) rstBtn.onclick = function() { setBoundsInputs(D.minWeights, D.maxWeights); recalculate(); };\n"
+           "  var unBtn = document.getElementById(wid + '-unconstr');\n"
+           "  if (unBtn) unBtn.onclick = function() {\n"
+           "    var z = new Array(n), o = new Array(n); for (var i = 0; i < n; i++) { z[i] = 0.0; o[i] = 1.0; }\n"
+           "    setBoundsInputs(z, o); recalculate();\n"
+           "  };\n"
+           "}\n"
+           "showStatus();\n"
+           "var canvas = document.getElementById(wid + '-canvas');\n"
+           "if (!canvas || typeof Chart !== 'function') return;\n"
+           "optChart = new Chart(canvas.getContext('2d'), {\n"
+           "  type: 'scatter',\n"
+           "  data: { datasets: buildDatasets(D.frontier, D.strategies) },\n"
+           "  options: {\n"
+           "    responsive: true,\n"
+           "    maintainAspectRatio: false,\n"
+           "    animation: { duration: 150 },\n"
+           "    chartArea: { backgroundColor: '#fffdf6' },\n"
+           "    legend: { position: 'right', labels: { boxWidth: 12 } },\n"
+           "    tooltips: {\n"
+           "      mode: 'nearest',\n"
+           "      intersect: true,\n"
+           "      backgroundColor: 'rgba(36, 36, 36, 0.94)',\n"
+           "      xPadding: 10,\n"
+           "      yPadding: 10,\n"
+           "      bodySpacing: 3,\n"
+           "      callbacks: {\n"
+           "        title: function(items, data) {\n"
+           "          if (!items || !items.length) return '';\n"
+           "          var it = items[0], ds = data.datasets[it.datasetIndex], p = ds.data[it.index];\n"
+           "          if (p && p.meta && p.meta.label) return p.meta.label;\n"
+           "          return ds.label || '';\n"
+           "        },\n"
+           "        label: function(item, data) {\n"
+           "          var ds = data.datasets[item.datasetIndex], p = ds.data[item.index];\n"
+           "          var lines = [D.labels.retLbl + ': ' + p.y.toFixed(2) + '%', D.labels.volLbl + ': ' + p.x.toFixed(2) + '%'];\n"
+           "          if (p && p.meta && typeof p.meta.sharpe === 'number') lines.push(D.labels.sharpeLbl + ': ' + p.meta.sharpe.toFixed(2));\n"
+           "          if (p && p.meta && typeof p.meta.divRatio === 'number') lines.push(D.labels.divLbl + ': ' + p.meta.divRatio.toFixed(2));\n"
+           "          if (p && p.meta && p.meta.weights) {\n"
+           "            var wp = []; for (var k = 0; k < D.names.length; k++) wp.push(D.names[k] + ' ' + (p.meta.weights[k] * 100.0).toFixed(1) + '%');\n"
+           "            lines.push(D.labels.weightsLbl + ': ' + wp.join(', '));\n"
+           "          }\n"
+           "          return lines;\n"
+           "        }\n"
+           "      }\n"
+           "    },\n"
+           "    scales: {\n"
+           "      xAxes: [{ type: 'linear', position: 'bottom', scaleLabel: { display: true, labelString: D.labels.xAxis }, ticks: { beginAtZero: true, callback: function(v) { return v.toFixed(1) + '%'; } } }],\n"
+           "      yAxes: [{ type: 'linear', scaleLabel: { display: true, labelString: D.labels.yAxis }, ticks: { callback: function(v) { return v.toFixed(1) + '%'; } } }]\n"
+           "    }\n"
+           "  }\n"
+           "});\n"
+           "})();\n")))
+    (gnc:make-html-text
+     (string-append
+      (gnc:html-js-include "chartjs-2/Chart.bundle.min.js")
+      "<style type='text/css'>\n"
+      ".aa-opt-card { border:1px solid #d9dee3; border-radius:6px; background:#fffdf6; padding:12px 14px; margin:10px 0 14px 0; box-sizing:border-box; }\n"
+      ".aa-opt-title { font-weight:600; font-size:1.0em; color:#1f2937; margin-bottom:8px; }\n"
+      ".aa-bounds-box { background:#ffffff; border:1px solid #e2e8f0; border-radius:4px; padding:8px 10px; margin-bottom:10px; }\n"
+      ".aa-bounds-hdr { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; font-size:0.88em; }\n"
+      ".aa-bounds-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }\n"
+      ".aa-bounds-actions button { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#1f2937; padding:3px 9px; font-size:0.9em; cursor:pointer; }\n"
+      ".aa-bounds-actions button.primary { background:#2563eb; border-color:#1d4ed8; color:#ffffff; font-weight:600; }\n"
+      ".aa-bounds-actions button:disabled { opacity:0.5; cursor:not-allowed; }\n"
+      ".aa-bounds-tbl { width:auto; border-collapse:collapse; font-size:0.86em; }\n"
+      ".aa-bounds-tbl th { text-align:left; padding:3px 10px 3px 4px; color:#475569; border-bottom:1px solid #e2e8f0; }\n"
+      ".aa-bounds-tbl td { padding:3px 10px 3px 4px; }\n"
+      ".aa-bound-input { width:72px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:3px; text-align:right; }\n"
+      ".aa-b-ok { color:#15803d; font-size:0.92em; }\n"
+      ".aa-b-err { color:#b91c1c; font-weight:600; font-size:0.92em; }\n"
+      "</style>\n"
+      "<div class='aa-opt-card' id='" wid "-card' style='width:" width-css ";'>\n"
+      "  <div class='aa-opt-title'>" (gnc:html-string-sanitize title-text) "</div>\n"
+      "  <div class='aa-bounds-box'>\n"
+      "    <div class='aa-bounds-hdr'>\n"
+      "      <strong>" (gnc:html-string-sanitize (G_ "Macro Class Allocation Constraints (Min % - Max %)")) "</strong>\n"
+      "      <div class='aa-bounds-actions'>\n"
+      "        <span id='" wid "-bounds-status'></span>\n"
+      "        <button type='button' id='" wid "-recalc' class='primary'>" (gnc:html-string-sanitize (G_ "Recalculate")) "</button>\n"
+      "        <button type='button' id='" wid "-reset'>" (gnc:html-string-sanitize (G_ "Reset")) "</button>\n"
+      "        <button type='button' id='" wid "-unconstr'>" (gnc:html-string-sanitize (G_ "0%–100%")) "</button>\n"
+      "      </div>\n"
+      "    </div>\n"
+      "    <table class='aa-bounds-tbl'>\n"
+      "      <thead><tr><th>" (gnc:html-string-sanitize (G_ "Macro Class")) "</th><th>" (gnc:html-string-sanitize (G_ "Min (%)")) "</th><th>" (gnc:html-string-sanitize (G_ "Max (%)")) "</th></tr></thead>\n"
+      "      <tbody>\n"
+      bounds-rows-html
+      "      </tbody>\n"
+      "    </table>\n"
+      "  </div>\n"
+      "  <div style='position:relative;height:" (number->string canvas-px) "px;'>\n"
+      "    <canvas id='" wid "-canvas'></canvas>\n"
+      "  </div>\n"
+      "</div>\n"
+      "<script type='text/javascript'>\n"
+      js-script
+      "</script>\n"))))
+
+(define (compute-macro-optimization-context root active-macro-nodes dates-list
+                                            report-currency exchange-fn
+                                            opt-min-w-pct opt-max-w-pct
+                                            opt-fallback-rf-pct)
+  (if (< (length active-macro-nodes) 2)
+      `((result . ((ok . #f)
+                   (reason . insufficient-macros)
+                   (message . ,(G_ "Configure at least 2 macro classes to compute portfolio optimization strategies."))))
+        (excludedMacros . ())
+        (cdiNeedsFetch . #f)
+        (cacheDir . "")
+        (fromIso . "")
+        (toIso . "")
+        (macrosTargetSum . 0.0)
+        (macrosActualSum . 0.0))
+      (let* ((return-accts
+              (if root
+                  (filter (lambda (a)
+                            (memv (xaccAccountGetType a)
+                                  (list ACCT-TYPE-INCOME ACCT-TYPE-EXPENSE)))
+                          (gnc-account-get-descendants root))
+                  '()))
+             (return-acct-set (let ((h (make-hash-table)))
+                                (for-each (cut hash-set! h <> #t) return-accts)
+                                h))
+             (included '())
+             (excluded '()))
+        (for-each
+         (lambda (m)
+           (call-with-values
+               (lambda ()
+                 (gnc:compute-account-set-twr-series
+                  (macro-universe-accts m) dates-list report-currency
+                  exchange-fn return-acct-set))
+             (lambda (twr act)
+               (if twr
+                   (set! included (cons (list m twr act) included))
+                   (set! excluded (cons (macro-name m) excluded))))))
+         active-macro-nodes)
+        (set! included (reverse included))
+        (set! excluded (reverse excluded))
+        (let* ((iso-date (qof-date-format-get-string QOF-DATE-FORMAT-ISO))
+               (date-isos (map (cut gnc-print-time64 <> iso-date) dates-list))
+               (from-iso (car date-isos))
+               (to-iso (last date-isos))
+               (today-iso (gnc-print-time64 (gnc:get-today) iso-date))
+               (cache-dir (gnc:benchmark-cache-dir))
+               (cdi-path (string-append cache-dir "/CDI.csv"))
+               (cached (gnc:read-benchmark-cache cdi-path))
+               (f-start (car cached))
+               (f-end (cadr cached))
+               (rows (caddr cached))
+               (cdi-needs-fetch?
+                (gnc:benchmark-needs-fetch? f-start f-end from-iso to-iso today-iso))
+               (cdi-series (gnc:compute-cdi-return-series rows date-isos))
+               (inc-macros (map car included))
+               (tgt-raw (map macro-effective inc-macros))
+               (act-raw (map macro-actual-pct inc-macros))
+               (tgt-sum (fold + 0.0 tgt-raw))
+               (act-sum (fold + 0.0 act-raw))
+               (n-inc (length inc-macros))
+               (unif (if (> n-inc 0) (/ 1.0 n-inc) 1.0))
+               (cur-tgt-norm
+                (if (> tgt-sum 1e-6)
+                    (map (lambda (v) (/ v tgt-sum)) tgt-raw)
+                    (make-list n-inc unif)))
+               (cur-act-norm
+                (if (> act-sum 1e-6)
+                    (map (lambda (v) (/ v act-sum)) act-raw)
+                    (make-list n-inc unif)))
+               (min-w-list
+                (map (lambda (m)
+                       (/ (or (macro-opt-min m) opt-min-w-pct) 100.0))
+                     inc-macros))
+               (max-w-list
+                (map (lambda (m)
+                       (/ (or (macro-opt-max m) opt-max-w-pct) 100.0))
+                     inc-macros))
+               (res (gnc:portfolio-optimize-macro-classes
+                     (map macro-name inc-macros)
+                     (map cadr included)
+                     (map caddr included)
+                     dates-list
+                     cdi-series
+                     (/ opt-fallback-rf-pct 100.0)
+                     min-w-list
+                     max-w-list
+                     cur-tgt-norm
+                     cur-act-norm)))
+          `((result . ,res)
+            (excludedMacros . ,excluded)
+            (cdiNeedsFetch . ,cdi-needs-fetch?)
+            (cacheDir . ,cache-dir)
+            (fromIso . ,from-iso)
+            (toIso . ,to-iso)
+            (macrosTargetSum . ,tgt-sum)
+            (macrosActualSum . ,act-sum))))))
+
 (define (asset-allocation-renderer report-obj export-type)
 
   (define (get-option section name)
@@ -1199,6 +1872,10 @@
          (show-pie-chart? (get-option gnc:pagename-display optname-show-pie-chart))
          (show-time-chart? (get-option gnc:pagename-display optname-show-time-chart))
          (show-table? (get-option gnc:pagename-display optname-show-table))
+         (show-optimization? (get-option gnc:pagename-display optname-show-optimization))
+         (opt-min-w-pct (get-option pagename-optimization optname-opt-min-weight))
+         (opt-max-w-pct (get-option pagename-optimization optname-opt-max-weight))
+         (opt-fallback-rf-pct (get-option pagename-optimization optname-opt-fallback-rf))
          (chart-filter-mode (get-option gnc:pagename-display optname-chart-filter-mode))
          (chart-top-n (get-option gnc:pagename-display optname-chart-top-n))
          (chart-min-pct (get-option gnc:pagename-display optname-chart-min-pct))
@@ -1506,7 +2183,15 @@
                                         (length chart-nodes)
                                         (length chart-candidates)
                                         chart-min-pct))
-                               (else #f)))))
+                               (else #f))))
+                       (opt-ctx
+                        (and show-optimization?
+                             (pair? active-macro-nodes)
+                             (compute-macro-optimization-context
+                              root active-macro-nodes dates-list
+                              report-currency exchange-fn
+                              opt-min-w-pct opt-max-w-pct opt-fallback-rf-pct)))
+                       (opt-res (and opt-ctx (assoc-ref opt-ctx 'result))))
 
                   ;; 1. Interactive recursive drill-down Pie Chart (Actual + Target dual rings, Account Tree + Macro Classes)
                   (when show-pie-chart?
@@ -1724,6 +2409,220 @@
                                  (gnc:make-html-table-cell/markup "total-number-cell" "0.00%"))))
                         (gnc:html-document-add-object! document mtable))))
 
+                  ;; 2c. Macro Class Portfolio Optimization
+                  (when opt-ctx
+                    (gnc:html-document-add-object!
+                     document
+                     (gnc:make-html-text
+                      (gnc:html-markup "h3" (G_ "Macro Class Portfolio Optimization"))))
+                    (let* ((excluded-macros (assoc-ref opt-ctx 'excludedMacros))
+                           (cdi-needs-fetch? (assoc-ref opt-ctx 'cdiNeedsFetch))
+                           (cache-dir (assoc-ref opt-ctx 'cacheDir))
+                           (from-iso (assoc-ref opt-ctx 'fromIso))
+                           (to-iso (assoc-ref opt-ctx 'toIso))
+                           (macros-tgt-sum (assoc-ref opt-ctx 'macrosTargetSum))
+                           (macros-act-sum (assoc-ref opt-ctx 'macrosActualSum)))
+                      (when (and (not (eq? export-type 'csv))
+                                 (>= (length active-macro-nodes) 2))
+                        (let* ((fetch-url
+                                (gnc:make-report-action-anchor
+                                 report-obj
+                                 (lambda ()
+                                   (let ((msg (gnc:run-benchmark-fetch
+                                               cache-dir from-iso to-iso '("CDI"))))
+                                     (hashv-set! *cdi-fetch-status*
+                                                 (gnc:report-id report-obj)
+                                                 msg)))))
+                               (last-status (hashv-ref *cdi-fetch-status*
+                                                       (gnc:report-id report-obj)))
+                               (rf-msg
+                                (if (and opt-res (assoc-ref opt-res 'ok))
+                                    (let ((rf-pct (* 100.0 (assoc-ref opt-res 'rfAnnual)))
+                                          (nper (assoc-ref opt-res 'numPeriods)))
+                                      (if (equal? (assoc-ref opt-res 'rfSource) "cdi")
+                                          (if cdi-needs-fetch?
+                                              (format #f (G_ "Risk-free rate: CDI (~,2f% p.a. over ~a periods; cache partially outdated)")
+                                                      rf-pct nper)
+                                              (format #f (G_ "Risk-free rate: CDI (~,2f% p.a. over ~a periods)")
+                                                      rf-pct nper))
+                                          (format #f (G_ "CDI cache unavailable — using fallback Rf = ~,2f% p.a. over ~a periods")
+                                                  rf-pct nper)))
+                                    (if cdi-needs-fetch?
+                                        (G_ "CDI cache missing or outdated for this period.")
+                                        (G_ "CDI cache up to date for this period."))))
+                               (full-msg (if last-status
+                                             (string-append last-status " — " rf-msg)
+                                             rf-msg)))
+                          (gnc:html-document-add-object!
+                           document
+                           (gnc:make-html-text
+                            (gnc:html-markup/attr
+                             "div"
+                             "style='margin:6px 0 8px 0;padding:6px 10px;background:#f5f5f5;border:1px solid #ddd;border-radius:4px;font-size:0.9em;'"
+                             (gnc:html-markup/attr
+                              "a"
+                              (format #f "href=~s style='display:inline-block;padding:4px 10px;background:#0074D9;color:#ffffff;text-decoration:none;border-radius:3px;font-weight:bold;margin-right:10px;'"
+                                      fetch-url)
+                              (G_ "Fetch / Update CDI"))
+                             (gnc:html-markup/attr
+                              "span" "style='color:#333333;'"
+                              (gnc:html-string-sanitize full-msg)))))))
+
+                      (if (or (not opt-res) (not (assoc-ref opt-res 'ok)))
+                          (gnc:html-document-add-object!
+                           document
+                           (gnc:make-html-text
+                            (gnc:html-markup/attr
+                             "p"
+                             "style='margin:6px 0;padding:8px 12px;background:#fff8e1;border:1px solid #ffe082;border-radius:4px;'"
+                             (gnc:html-string-sanitize
+                              (or (and opt-res (assoc-ref opt-res 'message))
+                                  (G_ "Insufficient data for portfolio optimization."))))))
+                          (let* ((notes '())
+                                 (opt-names (vector->list (assoc-ref opt-res 'names)))
+                                 (strategies (vector->list (assoc-ref opt-res 'strategies)))
+                                 (cur-target (assoc-ref opt-res 'currentTarget))
+                                 (cur-actual (assoc-ref opt-res 'currentActual))
+                                 (macro-stats (vector->list (assoc-ref opt-res 'macroStats)))
+                                 (corr-mat (vector->list (assoc-ref opt-res 'corrMatrix))))
+                            (when (pair? excluded-macros)
+                              (set! notes
+                                (cons (format #f (G_ "Excluded macro classes without historical returns: ~a.")
+                                              (string-join excluded-macros ", "))
+                                      notes)))
+                            (when (< macros-tgt-sum 99.9)
+                              (set! notes
+                                (cons (format #f (G_ "Note: included macro classes cover ~,1f% of target portfolio (~,1f% actual); weights shown are normalized to 100% of those macro classes.")
+                                              macros-tgt-sum macros-act-sum)
+                                      notes)))
+                            (when (assoc-ref opt-res 'negativeExcess)
+                              (set! notes
+                                (cons (G_ "Note: all macro classes underperformed the risk-free rate in this period; Max Sharpe reflects minimum negative excess return per unit risk.")
+                                      notes)))
+                            (when (assoc-ref opt-res 'boundsAdjusted)
+                              (set! notes
+                                (cons (G_ "Note: configured Min/Max weight bounds were infeasible for this number of macro classes and were reset to 0%–100%.")
+                                      notes)))
+                            (when (assoc-ref opt-res 'usedFullPeriodFallback)
+                              (set! notes
+                                (cons (G_ "Note: fewer than 3 overlapping active periods existed across all macro classes; full selected interval was used.")
+                                      notes)))
+                            (when (pair? notes)
+                              (gnc:html-document-add-object!
+                               document
+                               (gnc:make-html-text
+                                (gnc:html-markup/attr
+                                 "p"
+                                 "style='margin:4px 0 8px 0;padding:6px 10px;background:#fff8e1;border:1px solid #ffe082;border-radius:4px;font-size:0.88em;'"
+                                 (gnc:html-string-sanitize (string-join (reverse notes) " "))))))
+
+                            (let ((opt-wid (symbol->string (gensym "allocopt"))))
+                              (gnc:html-document-add-object!
+                               document
+                               (make-optimization-frontier-widget
+                                opt-wid report-title width height opt-res))
+
+                              (let ((otable (gnc:make-html-table))
+                                    (all-cols (append (list cur-target cur-actual) strategies)))
+                                (gnc:html-table-set-style!
+                                 otable "table"
+                                 'attribute (list "id" (string-append opt-wid "-strat-tbl"))
+                                 'attribute (list "border" 0)
+                                 'attribute (list "cellspacing" 0)
+                                 'attribute (list "cellpadding" 4))
+                              (gnc:html-table-set-col-headers!
+                               otable
+                               (append
+                                (list (G_ "Macro Class")
+                                      (G_ "Current Target")
+                                      (G_ "Current Actual"))
+                                (map (cut assoc-ref <> 'label) strategies)))
+                              (for-each
+                               (lambda (idx mname)
+                                 (gnc:html-table-append-row!
+                                  otable
+                                  (cons mname
+                                        (map (lambda (col)
+                                               (let ((wvec (assoc-ref col 'weights)))
+                                                 (gnc:make-html-table-cell/markup
+                                                  "number-cell"
+                                                  (format #f "~,2f%" (* 100.0 (vector-ref wvec idx))))))
+                                             all-cols))))
+                               (iota (length opt-names))
+                               opt-names)
+                              (gnc:html-table-append-row/markup!
+                               otable "grand-total"
+                               (cons (gnc:make-html-table-cell/markup "total-label-cell" (G_ "Total"))
+                                     (map (lambda (_)
+                                            (gnc:make-html-table-cell/markup "total-number-cell" "100.00%"))
+                                          all-cols)))
+                              (for-each
+                               (lambda (row-spec)
+                                 (let ((row-lbl (car row-spec))
+                                       (field (cadr row-spec))
+                                       (fmt-fn (caddr row-spec)))
+                                   (gnc:html-table-append-row!
+                                    otable
+                                    (cons (gnc:make-html-table-cell/markup "total-label-cell" row-lbl)
+                                          (map (lambda (col)
+                                                 (gnc:make-html-table-cell/markup
+                                                  "number-cell"
+                                                  (fmt-fn (assoc-ref col field))))
+                                               all-cols)))))
+                               (list
+                                (list (G_ "Expected Return (% p.a.)") 'annReturn
+                                      (lambda (v) (format #f "~,2f%" (* 100.0 v))))
+                                (list (G_ "Volatility (% p.a.)") 'annVol
+                                      (lambda (v) (format #f "~,2f%" (* 100.0 v))))
+                                (list (G_ "Sharpe Ratio (vs CDI)") 'sharpe
+                                      (lambda (v) (format #f "~,2f" v)))
+                                (list (G_ "Diversification Ratio") 'divRatio
+                                      (lambda (v) (format #f "~,2f" v)))))
+                              (gnc:html-document-add-object! document otable)))
+
+                            (gnc:html-document-add-object!
+                             document
+                             (gnc:make-html-text
+                              (gnc:html-markup "h4" (G_ "Macro Class Historical Performance &amp; Correlations"))))
+                            (let ((ctable (gnc:make-html-table)))
+                              (gnc:html-table-set-style!
+                               ctable "table"
+                               'attribute (list "border" 0)
+                               'attribute (list "cellspacing" 0)
+                               'attribute (list "cellpadding" 4))
+                              (gnc:html-table-set-col-headers!
+                               ctable
+                               (append
+                                (list (G_ "Macro Class")
+                                      (G_ "Return (% p.a.)")
+                                      (G_ "Volatility (% p.a.)")
+                                      (G_ "Sharpe (vs CDI)"))
+                                (map (lambda (n) (format #f (G_ "Corr: ~a") n)) opt-names)))
+                              (for-each
+                               (lambda (ms crow)
+                                 (gnc:html-table-append-row!
+                                  ctable
+                                  (append
+                                   (list
+                                    (assoc-ref ms 'name)
+                                    (gnc:make-html-table-cell/markup
+                                     "number-cell"
+                                     (format #f "~,2f%" (* 100.0 (assoc-ref ms 'annReturn))))
+                                    (gnc:make-html-table-cell/markup
+                                     "number-cell"
+                                     (format #f "~,2f%" (* 100.0 (assoc-ref ms 'annVol))))
+                                    (gnc:make-html-table-cell/markup
+                                     "number-cell"
+                                     (format #f "~,2f" (assoc-ref ms 'sharpe))))
+                                   (map (lambda (cval)
+                                          (gnc:make-html-table-cell/markup
+                                           "number-cell"
+                                           (format #f "~,2f" cval)))
+                                        (vector->list crow)))))
+                               macro-stats
+                               corr-mat)
+                              (gnc:html-document-add-object! document ctable))))))
+
                   ;; 3. Over-time line chart: solid Actual % vs dashed Target % with matching color
                   (when (and show-time-chart? (pair? chart-plot-entries))
                     (let ((line-chart (gnc:make-html-chart))
@@ -1853,10 +2752,46 @@
                                                     (macro-diff-val m)
                                                     (macro-diff-pct-pts m)
                                                     (macro-rel-diff-pct m)))
-                                            active-macro-nodes))))))
+                                            active-macro-nodes)))))
+                           (opt-csv-rows
+                            (if (or (not opt-res) (not (assoc-ref opt-res 'ok)))
+                                '()
+                                (let* ((opt-names (vector->list (assoc-ref opt-res 'names)))
+                                       (strategies (vector->list (assoc-ref opt-res 'strategies)))
+                                       (cur-target (assoc-ref opt-res 'currentTarget))
+                                       (cur-actual (assoc-ref opt-res 'currentActual))
+                                       (all-cols (append (list cur-target cur-actual) strategies)))
+                                  (append
+                                   (if (and (null? table-nodes) (null? active-macro-nodes))
+                                       '()
+                                       (list '()))
+                                   (list
+                                    (append
+                                     (list (G_ "Macro Class Optimization")
+                                           (G_ "Current Target (%)")
+                                           (G_ "Current Actual (%)"))
+                                     (map (lambda (s)
+                                            (string-append (assoc-ref s 'label) " (%)"))
+                                          strategies)))
+                                   (map (lambda (idx mname)
+                                          (cons mname
+                                                (map (lambda (col)
+                                                       (* 100.0 (vector-ref (assoc-ref col 'weights) idx)))
+                                                     all-cols)))
+                                        (iota (length opt-names))
+                                        opt-names)
+                                   (list
+                                    (cons (G_ "Expected Return (% p.a.)")
+                                          (map (lambda (col) (* 100.0 (assoc-ref col 'annReturn))) all-cols))
+                                    (cons (G_ "Volatility (% p.a.)")
+                                          (map (lambda (col) (* 100.0 (assoc-ref col 'annVol))) all-cols))
+                                    (cons (G_ "Sharpe Ratio (vs CDI)")
+                                          (map (lambda (col) (assoc-ref col 'sharpe)) all-cols))
+                                    (cons (G_ "Diversification Ratio")
+                                          (map (lambda (col) (assoc-ref col 'divRatio)) all-cols))))))))
                       (gnc:html-document-set-export-string
                        document
-                       (gnc:lists->csv (append acct-csv-rows macro-csv-rows))))))))))))))))))
+                       (gnc:lists->csv (append acct-csv-rows macro-csv-rows opt-csv-rows))))))))))))))))))
 
     (unless (gnc:html-document-export-string document)
       (gnc:html-document-set-export-error document (G_ "No exportable data")))

@@ -26,6 +26,7 @@
 (use-modules (gnucash report))
 (use-modules (gnucash report stylesheets plain))
 (use-modules (gnucash reports standard asset-allocation))
+(use-modules (gnucash reports portfolio-opt))
 (use-modules (srfi srfi-1))
 (use-modules (srfi srfi-64))
 (use-modules (ice-9 format))
@@ -48,6 +49,7 @@
   (chart-filtering-test)
   (macro-classes-test)
   (recursive-pie-drilldown-test)
+  (portfolio-optimization-test)
   (csv-export-test)
   (test-end "test-asset-allocation"))
 
@@ -101,6 +103,20 @@
   (and node
        (find (lambda (c) (equal? (assoc-ref c "name") name))
              (vector->list (assoc-ref node "children")))))
+
+(define (extract-opt-data-json html-str)
+  (let* ((marker "var assetAllocOptData = ")
+         (idx (string-contains html-str marker)))
+    (and idx
+         (let* ((json-start (+ idx (string-length marker)))
+                (json-end (string-contains html-str "\n// END_ASSET_ALLOC_OPT_DATA" json-start)))
+           (and json-end
+                (let* ((raw-json (substring html-str json-start json-end))
+                       (trimmed-json (string-trim-right
+                                      raw-json
+                                      (lambda (c)
+                                        (or (char-whitespace? c) (char=? c #\;))))))
+                  (json-string->scm trimmed-json)))))))
 
 (define (find-table-row sxml row-name)
   (find
@@ -937,4 +953,325 @@
             (not (extract-pie-data-json html)))
           (test-equal "pie disabled still renders over-time line chart" 1 (length charts))
           (test-assert "pie disabled still renders table" (find-table-row sxml "Bonds")))))
+    (teardown)))
+
+(define (portfolio-optimization-test)
+  (test-group-with-cleanup "portfolio-optimization"
+    ;; 1. Analytical 2-asset math verification
+    (let* ((cov2 #(#(0.01 0.002) #(0.002 0.04)))
+           (mu2 #(0.06 0.14))
+           (rf2 0.04)
+           (w-mv (gnc:optimize-min-variance cov2 0.0 1.0))
+           (w-sh (gnc:optimize-max-sharpe mu2 rf2 cov2 0.0 1.0))
+           (w-rp (gnc:optimize-risk-parity cov2 0.0 1.0))
+           (w-md (gnc:optimize-max-diversification cov2 0.0 1.0))
+           (m-mv (gnc:portfolio-metrics w-mv mu2 rf2 cov2 1.0))
+           (m-sh (gnc:portfolio-metrics w-sh mu2 rf2 cov2 1.0))
+           (m-rp (gnc:portfolio-metrics w-rp mu2 rf2 cov2 1.0))
+           (m-md (gnc:portfolio-metrics w-md mu2 rf2 cov2 1.0))
+           (m-eq (gnc:portfolio-metrics #(0.5 0.5) mu2 rf2 cov2 1.0))
+           (rp-rc (assoc-ref m-rp 'riskContrib)))
+      (test-assert "Analytical Min Variance w1 ~= 0.8261"
+        (< (abs (- (vector-ref w-mv 0) (/ 0.038 0.046))) 1e-3))
+      (test-assert "Min Variance weights sum to 1"
+        (< (abs (- (+ (vector-ref w-mv 0) (vector-ref w-mv 1)) 1.0)) 1e-6))
+      (test-assert "Analytical Max Sharpe w1 ~= 0.3846"
+        (< (abs (- (vector-ref w-sh 0) (/ 0.6 1.56))) 1e-3))
+      (test-assert "Max Sharpe beats Min Variance and Equal Weight in Sharpe"
+        (and (>= (assoc-ref m-sh 'sharpe) (- (assoc-ref m-mv 'sharpe) 1e-6))
+             (>= (assoc-ref m-sh 'sharpe) (- (assoc-ref m-eq 'sharpe) 1e-6))))
+      (test-assert "Risk Parity equalizes risk contributions (~0.5 each)"
+        (and (< (abs (- (vector-ref rp-rc 0) (vector-ref rp-rc 1))) 1e-4)
+             (< (abs (- (+ (vector-ref w-rp 0) (vector-ref w-rp 1)) 1.0)) 1e-6)))
+      (test-assert "Max Diversification beats Equal Weight & Min Variance in divRatio"
+        (and (>= (assoc-ref m-md 'divRatio) (- (assoc-ref m-eq 'divRatio) 1e-6))
+             (>= (assoc-ref m-md 'divRatio) (- (assoc-ref m-mv 'divRatio) 1e-6)))))
+
+    ;; 2. Box constraints [0.20, 0.60] on 3 assets
+    (let* ((cov3 #(#(0.010 0.002 -0.001)
+                   #(0.002 0.040  0.005)
+                   #(-0.001 0.005 0.090)))
+           (mu3 #(0.06 0.12 0.18))
+           (rf3 0.05)
+           (all-w (list (gnc:optimize-min-variance cov3 0.20 0.60)
+                        (gnc:optimize-max-sharpe mu3 rf3 cov3 0.20 0.60)
+                        (gnc:optimize-risk-parity cov3 0.20 0.60)
+                        (gnc:optimize-max-diversification cov3 0.20 0.60))))
+      (for-each
+       (lambda (w)
+         (let ((wl (vector->list w)))
+           (test-assert "Constrained weights sum to 1"
+             (< (abs (- (apply + wl) 1.0)) 1e-6))
+           (test-assert "Constrained weights stay within [0.20, 0.60]"
+             (every (lambda (wi) (and (>= wi (- 0.20 1e-6)) (<= wi (+ 0.60 1e-6))))
+                    wl))))
+       all-w)
+
+      ;; Asymmetric per-asset vector bounds
+      (let* ((lo-vec #(0.10 0.25 0.05))
+             (hi-vec #(0.35 0.60 0.20))
+             (asym-w (list (gnc:optimize-min-variance cov3 lo-vec hi-vec)
+                           (gnc:optimize-max-sharpe mu3 rf3 cov3 lo-vec hi-vec)
+                           (gnc:optimize-risk-parity cov3 lo-vec hi-vec)
+                           (gnc:optimize-max-diversification cov3 lo-vec hi-vec))))
+        (for-each
+         (lambda (w)
+           (test-assert "Per-asset constrained weights sum to 1"
+             (< (abs (- (fold + 0.0 (vector->list w)) 1.0)) 1e-6))
+           (test-assert "Per-asset constrained weights obey individual [lo_i, hi_i]"
+             (every (lambda (i)
+                      (and (>= (vector-ref w i) (- (vector-ref lo-vec i) 1e-6))
+                           (<= (vector-ref w i) (+ (vector-ref hi-vec i) 1e-6))))
+                    '(0 1 2))))
+         asym-w)))
+
+    ;; 3. End-to-end GnuCash book with synthetic CDI.csv, TWR cash flows, 3 macro classes
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (comm-table (gnc-commodity-table-get-table book))
+           (brl (gnc-default-report-currency))
+           (stk-comm (gnc-commodity-new book "ACAO" "B3" "ACAO" "ACAO" 100))
+           (gold-comm (gnc-commodity-new book "OURO" "COMMODITY" "OURO" "OURO" 100))
+           (_1 (gnc-commodity-table-insert comm-table stk-comm))
+           (_2 (gnc-commodity-table-insert comm-table gold-comm))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "Selicados" (list (cons 'type ACCT-TYPE-BANK)))
+                            (list "Acoes"
+                                  (list (cons 'type ACCT-TYPE-STOCK)
+                                        (cons 'commodity stk-comm)))
+                            (list "Ouro"
+                                  (list (cons 'type ACCT-TYPE-STOCK)
+                                        (cons 'commodity gold-comm)))
+                            (list "Juros" (list (cons 'type ACCT-TYPE-INCOME)))
+                            (list "Dividendos" (list (cons 'type ACCT-TYPE-INCOME)))
+                            (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (selic (cdr (assoc "Selicados" accounts)))
+           (acoes (cdr (assoc "Acoes" accounts)))
+           (ouro (cdr (assoc "Ouro" accounts)))
+           (juros (cdr (assoc "Juros" accounts)))
+           (divs (cdr (assoc "Dividendos" accounts)))
+           (equity (cdr (assoc "Equity" accounts)))
+           (pricedb (gnc-pricedb-get-db book))
+           (add-price
+            (lambda (comm d m y val)
+              (let ((p (gnc-price-create book)))
+                (gnc-price-begin-edit p)
+                (gnc-price-set-commodity p comm)
+                (gnc-price-set-currency p brl)
+                (gnc-price-set-time64 p (gnc-dmy2time64 d m y))
+                (gnc-price-set-value p (/ (inexact->exact (round (* val 100))) 100))
+                (gnc-price-commit-edit p)
+                (gnc-pricedb-add-price pricedb p)
+                (gnc-price-unref p))))
+           (tmpdir (mkdtemp "/tmp/gnc-opt-test-XXXXXX"))
+           (cdi-path (string-append tmpdir "/CDI.csv"))
+           (old-env (getenv "GNC_BENCHMARK_CACHE_DIR")))
+
+      (dynamic-wind
+        (lambda () (setenv "GNC_BENCHMARK_CACHE_DIR" tmpdir))
+        (lambda ()
+          ;; Write synthetic daily CDI (~0.04% per day => ~0.84%/month => ~10.5% p.a.)
+          (call-with-output-file cdi-path
+            (lambda (port)
+              (display "# fetched: 2024-12-01..2025-07-10\n" port)
+              (display "date,value\n" port)
+              (for-each
+               (lambda (m)
+                 (for-each
+                  (lambda (d)
+                    (format port "2025-~2,'0d-~2,'0d,0.04\n" m d))
+                  '(2 3 4 5 6 8 9 10 11 12 14 15 16 17 18 20 21 22 23 25 27)))
+               '(1 2 3 4 5 6))))
+
+          ;; Initial capital on Jan 02, 2025 (from=BRL, to=shares @ 10.00/share)
+          (env-transfer env 02 01 2025 equity selic 1000)
+          (env-transfer-foreign env 02 01 2025 equity acoes 1000 100)
+          (env-transfer-foreign env 02 01 2025 equity ouro 1000 100)
+
+          ;; Initial prices
+          (add-price stk-comm 02 01 2025 10.0)
+          (add-price gold-comm 02 01 2025 10.0)
+
+          ;; Monthly Selic interest + negatively correlated Acoes / Ouro price moves
+          ;; Month 1 (Jan): Selic +0.9%, Acoes +8%, Ouro -4%
+          (env-transfer env 25 01 2025 juros selic 9)
+          (add-price stk-comm 29 01 2025 10.80)
+          (add-price gold-comm 29 01 2025 9.60)
+          ;; Month 2 (Feb): Selic +0.85%, Acoes -5%, Ouro +6%
+          (env-transfer env 25 02 2025 juros selic 9)
+          (add-price stk-comm 26 02 2025 10.26)
+          (add-price gold-comm 26 02 2025 10.18)
+          ;; Month 3 (Mar): external deposit to Acoes (50 shares @ 10.26 = 513 BRL; TWR must ignore it!) + dividend + Selic +0.9%, Acoes +7%, Ouro -3%
+          (env-transfer-foreign env 10 03 2025 equity acoes 513 50)
+          (env-transfer env 20 03 2025 divs selic 20)
+          (env-transfer env 25 03 2025 juros selic 9)
+          (add-price stk-comm 29 03 2025 10.98)
+          (add-price gold-comm 29 03 2025 9.87)
+          ;; Month 4 (Apr): Selic +0.9%, Acoes +4%, Ouro +1%
+          (env-transfer env 25 04 2025 juros selic 9)
+          (add-price stk-comm 29 04 2025 11.42)
+          (add-price gold-comm 29 04 2025 9.97)
+          ;; Month 5 (May): Selic +0.9%, Acoes -2%, Ouro +5%
+          (env-transfer env 25 05 2025 juros selic 9)
+          (add-price stk-comm 29 05 2025 11.19)
+          (add-price gold-comm 29 05 2025 10.47)
+          ;; Month 6 (Jun): Selic +0.9%, Acoes +6%, Ouro -2%
+          (env-transfer env 25 06 2025 juros selic 9)
+          (add-price stk-comm 29 06 2025 11.86)
+          (add-price gold-comm 29 06 2025 10.26)
+
+          (let ((options (gnc:make-report-options asset-allocation-uuid))
+                (alloc-val
+                 (alloc-spec (format #f "~a=0.00|Selicados" (gncAccountGetGUID selic))
+                             (format #f "~a=0.00|Acoes" (gncAccountGetGUID acoes))
+                             (format #f "~a=0.00|Ouro" (gncAccountGetGUID ouro)))))
+            (set-option! options "General" "Start Date"
+                         (cons 'absolute (gnc-dmy2time64 02 01 2025)))
+            (set-option! options "General" "End Date"
+                         (cons 'absolute (gnc-dmy2time64 30 06 2025)))
+            (set-option! options "General" "Step Size" 'MonthDelta)
+            (set-option! options "General" "Price Source" 'pricedb-before)
+            (set-option! options "Allocation" "Target Allocations" alloc-val)
+            (set-option! options "Macro Classes" "Macro Classes"
+                         "Selicados=40.00;Acoes=40.00;Ouro=20.00")
+            (let* ((html (gnc:options->render asset-allocation-uuid options
+                                              "test-asset-allocation" "opt-cdi"))
+                   (sxml (gnc:options->sxml asset-allocation-uuid options
+                                            "test-asset-allocation" "opt-cdi"
+                                            #:strip-tag "script"))
+                   (sxml-text (sxml->text sxml))
+                   (opt-data (extract-opt-data-json html))
+                   (strategies (vector->list (assoc-ref opt-data "strategies")))
+                   (find-strat (lambda (k)
+                                 (find (lambda (s) (equal? (assoc-ref s "key") k))
+                                       strategies)))
+                   (st-mv (find-strat "min-variance"))
+                   (st-sh (find-strat "max-sharpe"))
+                   (st-rp (find-strat "risk-parity"))
+                   (st-md (find-strat "max-div"))
+                   (st-eq (find-strat "equal-weight"))
+                   (template (gnc:find-report-template asset-allocation-uuid))
+                   (report-id (gnc:make-report asset-allocation-uuid options))
+                   (report-obj (gnc-report-find report-id))
+                   (doc ((gnc:report-template-export-thunk template) report-obj 'csv))
+                   (csv (gnc:html-document-export-string doc)))
+              (test-assert "Optimization XHTML parses cleanly" sxml)
+              (test-assert "assetAllocOptData JSON is present" opt-data)
+              (test-equal "Uses CDI benchmark as risk-free source"
+                "cdi" (assoc-ref opt-data "rfSource"))
+              (test-assert "CDI annualized rate > 5%"
+                (> (assoc-ref opt-data "rfAnnual") 0.05))
+              (test-equal "Computes all 5 optimization strategies" 5 (length strategies))
+              (test-assert "Frontier curve has >= 2 points"
+                (>= (vector-length (assoc-ref opt-data "frontier")) 2))
+              (for-each
+               (lambda (st)
+                 (let ((wl (vector->list (assoc-ref st "weights"))))
+                   (test-assert (format #f "~a weights sum to 1.0" (assoc-ref st "key"))
+                     (< (abs (- (apply + wl) 1.0)) 1e-5))))
+               strategies)
+              (test-assert "Min Variance has <= volatility than Equal Weight"
+                (<= (assoc-ref st-mv "annVol") (+ (assoc-ref st-eq "annVol") 1e-5)))
+              (test-assert "Max Sharpe beats Equal Weight and Min Variance in Sharpe"
+                (and (>= (assoc-ref st-sh "sharpe") (- (assoc-ref st-eq "sharpe") 1e-5))
+                     (>= (assoc-ref st-sh "sharpe") (- (assoc-ref st-mv "sharpe") 1e-5))))
+              (test-assert "Optimization tables appear in SXML"
+                (and (string-contains sxml-text "Macro Class Portfolio Optimization")
+                     (string-contains sxml-text "Min Variance")
+                     (string-contains sxml-text "Max Sharpe (CDI)")
+                     (string-contains sxml-text "Risk Parity (ERC)")
+                     (string-contains sxml-text "Sharpe Ratio (vs CDI)")
+                     (string-contains sxml-text "Corr: Acoes")))
+              (test-assert "Acoes/Ouro historical correlation is negative in table"
+                (let* ((ouro-corr-row
+                        (find (lambda (row)
+                                (and (pair? row)
+                                     (eq? (car row) 'tr)
+                                     (let ((cells ((sxpath '(td)) row)))
+                                       (and (= (length cells) 7)
+                                            (string-contains (sxml->text (car cells)) "Ouro")))))
+                              (reverse ((sxpath '(// table tbody tr)) sxml))))
+                       (ouro-cells (and ouro-corr-row
+                                        (map sxml->text ((sxpath '(td)) ouro-corr-row))))
+                       ;; Columns: Macro Class, Return, Vol, Sharpe, Corr:Selicados, Corr:Acoes, Corr:Ouro
+                       (corr-acoes (and ouro-cells (string->number (string-trim-both (list-ref ouro-cells 5)))))
+                       (corr-self (and ouro-cells (string->number (string-trim-both (list-ref ouro-cells 6))))))
+                  (and corr-acoes corr-self
+                       (< corr-acoes 0.0)
+                       (< (abs (- corr-self 1.0)) 1e-3))))
+              (test-assert "CSV export includes Macro Class Optimization section"
+                (and (string? csv)
+                     (string-contains csv "Macro Class Optimization")
+                     (string-contains csv "Max Sharpe (CDI) (%)")
+                     (string-contains csv "Sharpe Ratio (vs CDI)"))))
+
+            ;; Edge case: high fallback Rf (40%) when CDI cache is removed -> negativeExcess=#t, fallback source
+            (when (file-exists? cdi-path) (delete-file cdi-path))
+            (set-option! options "Optimization" "Fallback Risk-Free Rate (% p.a.)" 40.0)
+            (let* ((html-fb (gnc:options->render asset-allocation-uuid options
+                                                 "test-asset-allocation" "opt-fallback"))
+                   (sxml-fb (gnc:options->sxml asset-allocation-uuid options
+                                               "test-asset-allocation" "opt-fallback"
+                                               #:strip-tag "script"))
+                   (opt-fb (extract-opt-data-json html-fb)))
+              (test-assert "Missing CDI falls back cleanly"
+                (and opt-fb
+                     (equal? (assoc-ref opt-fb "rfSource") "fallback")
+                     (< (abs (- (assoc-ref opt-fb "rfAnnual") 0.40)) 1e-4)
+                     (string-contains (sxml->text sxml-fb) "Fetch / Update CDI"))))
+
+            ;; Edge case: disabling Show macro class optimization omits assetAllocOptData
+            (set-option! options "Display" "Show macro class optimization" #f)
+            (let ((html-off (gnc:options->render asset-allocation-uuid options
+                                                 "test-asset-allocation" "opt-disabled")))
+              (test-assert "Disabling Show macro class optimization omits opt JSON"
+                (not (extract-opt-data-json html-off))))
+
+            ;; 4. Per-macro Name=target|min|max option persistence & constraints
+            (set-option! options "Display" "Show macro class optimization" #t)
+            (set-option! options "Optimization" "Minimum Weight per Macro Class (%)" 0.0)
+            (set-option! options "Optimization" "Maximum Weight per Macro Class (%)" 100.0)
+            (set-option! options "Optimization" "Fallback Risk-Free Rate (% p.a.)" 10.5)
+            (set-option! options "Macro Classes" "Macro Classes"
+                         "Selicados=40.00|10.00|30.00;Acoes=40.00|35.00|70.00;Ouro=20.00||25.00")
+            (let* ((html-pm (gnc:options->render asset-allocation-uuid options
+                                                 "test-asset-allocation" "opt-per-macro"))
+                   (sxml-pm (gnc:options->sxml asset-allocation-uuid options
+                                               "test-asset-allocation" "opt-per-macro"
+                                               #:strip-tag "script"))
+                   (opt-pm (extract-opt-data-json html-pm))
+                   (min-ws (vector->list (assoc-ref opt-pm "minWeights")))
+                   (max-ws (vector->list (assoc-ref opt-pm "maxWeights")))
+                   (pm-strats (vector->list (assoc-ref opt-pm "strategies"))))
+              (test-assert "Per-macro constraints XHTML parses cleanly" sxml-pm)
+              (test-assert "HTML renders interactive per-macro <input> controls"
+                (= 6 (length ((sxpath '(// input)) sxml-pm))))
+              (test-assert "Per-macro minWeights decoded accurately"
+                (and (< (abs (- (list-ref min-ws 0) 0.10)) 1e-6)
+                     (< (abs (- (list-ref min-ws 1) 0.35)) 1e-6)
+                     (< (abs (- (list-ref min-ws 2) 0.00)) 1e-6)))
+              (test-assert "Per-macro maxWeights decoded accurately"
+                (and (< (abs (- (list-ref max-ws 0) 0.30)) 1e-6)
+                     (< (abs (- (list-ref max-ws 1) 0.70)) 1e-6)
+                     (< (abs (- (list-ref max-ws 2) 0.25)) 1e-6)))
+              (for-each
+               (lambda (st)
+                 (unless (equal? (assoc-ref st "key") "equal-weight")
+                   (let ((ws (vector->list (assoc-ref st "weights"))))
+                     (test-assert (format #f "~a respects per-macro bounds" (assoc-ref st "key"))
+                       (and (< (abs (- (fold + 0.0 ws) 1.0)) 1e-5)
+                            (every (lambda (i)
+                                     (and (>= (list-ref ws i) (- (list-ref min-ws i) 1e-5))
+                                          (<= (list-ref ws i) (+ (list-ref max-ws i) 1e-5))))
+                                   '(0 1 2)))))))
+               pm-strats))))
+        (lambda ()
+          (when (file-exists? cdi-path) (delete-file cdi-path))
+          (when (file-exists? tmpdir) (rmdir tmpdir))
+          (if old-env
+              (setenv "GNC_BENCHMARK_CACHE_DIR" old-env)
+              (unsetenv "GNC_BENCHMARK_CACHE_DIR")))))
     (teardown)))

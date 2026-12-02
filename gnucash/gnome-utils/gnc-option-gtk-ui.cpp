@@ -1965,8 +1965,18 @@ enum MacroClassColumns
     MACRO_COL_ACCTS_SUM_TEXT,
     MACRO_COL_EFFECTIVE_VAL,
     MACRO_COL_EFFECTIVE_TEXT,
+    MACRO_COL_OPT_MIN_TEXT,
+    MACRO_COL_OPT_MAX_TEXT,
     MACRO_COL_ACCOUNTS_DESC,
     NUM_MACRO_COLS
+};
+
+struct MacroClassEntry
+{
+    std::string name;
+    double explicit_target = 0.0;
+    double opt_min = -1.0; // < 0 means inherit default from Optimization tab
+    double opt_max = -1.0; // < 0 means inherit default from Optimization tab
 };
 
 std::string
@@ -2122,10 +2132,34 @@ serialize_allocation_entries(const std::map<std::string, double>& allocs,
     return oss.str();
 }
 
-std::vector<std::pair<std::string, double>>
+bool
+parse_user_percentage(const char* text, double& out_val);
+
+bool
+parse_optional_percentage(const char* text, double& out_val)
+{
+    if (!text)
+    {
+        out_val = -1.0;
+        return true;
+    }
+    std::string s = trim_ws(text);
+    if (s.empty())
+    {
+        out_val = -1.0;
+        return true;
+    }
+    double parsed = 0.0;
+    if (!parse_user_percentage(s.c_str(), parsed))
+        return false;
+    out_val = parsed;
+    return true;
+}
+
+std::vector<MacroClassEntry>
 parse_macro_classes_string(const std::string& raw)
 {
-    std::vector<std::pair<std::string, double>> result;
+    std::vector<MacroClassEntry> result;
     std::istringstream iss{raw};
     std::string token;
     while (std::getline(iss, token, ';'))
@@ -2137,41 +2171,76 @@ parse_macro_classes_string(const std::string& raw)
         std::string name = trim_ws(unescape_alloc_token(raw_name));
         if (name.empty())
             continue;
-        double val = 0.0;
+        MacroClassEntry entry;
+        entry.name = std::move(name);
         if (eq_pos != std::string::npos)
         {
-            std::string val_str = trim_ws(token.substr(eq_pos + 1));
-            if (!val_str.empty())
+            std::string rhs = token.substr(eq_pos + 1);
+            std::vector<std::string> parts;
+            size_t start = 0;
+            while (true)
             {
-                char* endptr = nullptr;
-                double parsed = g_ascii_strtod(val_str.c_str(), &endptr);
-                if (endptr && *endptr == '\0' && std::isfinite(parsed) &&
-                    parsed > 1e-6 && parsed <= 100.0)
-                    val = parsed;
+                auto p = rhs.find('|', start);
+                if (p == std::string::npos)
+                {
+                    parts.push_back(rhs.substr(start));
+                    break;
+                }
+                parts.push_back(rhs.substr(start, p - start));
+                start = p + 1;
+            }
+            if (!parts.empty())
+            {
+                double val = 0.0;
+                std::string val_str = trim_ws(parts[0]);
+                if (!val_str.empty() && parse_user_percentage(val_str.c_str(), val) && val > 1e-6)
+                    entry.explicit_target = val;
+            }
+            if (parts.size() >= 2)
+            {
+                double mv = -1.0;
+                if (parse_optional_percentage(parts[1].c_str(), mv))
+                    entry.opt_min = mv;
+            }
+            if (parts.size() >= 3)
+            {
+                double mv = -1.0;
+                if (parse_optional_percentage(parts[2].c_str(), mv))
+                    entry.opt_max = mv;
             }
         }
         bool dup = std::any_of(result.begin(), result.end(),
-                               [&name](const auto& p) { return p.first == name; });
+                               [&entry](const auto& p) { return p.name == entry.name; });
         if (!dup)
-            result.emplace_back(std::move(name), val);
+            result.push_back(std::move(entry));
     }
     return result;
 }
 
 std::string
-serialize_macro_classes(const std::vector<std::pair<std::string, double>>& list)
+serialize_macro_classes(const std::vector<MacroClassEntry>& list)
 {
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
     bool first = true;
-    for (const auto& [name, val] : list)
+    for (const auto& entry : list)
     {
-        if (name.empty())
+        if (entry.name.empty())
             continue;
         if (!first)
             oss << ';';
         first = false;
-        oss << escape_alloc_token(name) << '=' << format_allocation_number(val);
+        oss << escape_alloc_token(entry.name) << '='
+            << format_allocation_number(entry.explicit_target);
+        if (entry.opt_min >= 0.0 || entry.opt_max >= 0.0)
+        {
+            oss << '|';
+            if (entry.opt_min >= 0.0)
+                oss << format_allocation_number(entry.opt_min);
+            oss << '|';
+            if (entry.opt_max >= 0.0)
+                oss << format_allocation_number(entry.opt_max);
+        }
     }
     return oss.str();
 }
@@ -2318,7 +2387,7 @@ public:
     void set_ui_item_from_option(GncOption& option) noexcept override;
     void set_option_from_ui_item(GncOption& option) noexcept override;
 
-    const std::vector<std::pair<std::string, double>>& get_macro_list() const
+    const std::vector<MacroClassEntry>& get_macro_list() const
     {
         return m_macros;
     }
@@ -2330,6 +2399,10 @@ public:
                              GncOption* option);
     void on_explicit_cell_edited(const gchar* path_str, const gchar* new_text,
                                  GncOption* option);
+    void on_opt_min_cell_edited(const gchar* path_str, const gchar* new_text,
+                                GncOption* option);
+    void on_opt_max_cell_edited(const gchar* path_str, const gchar* new_text,
+                                GncOption* option);
     void on_add_clicked(GncOption* option);
     void on_remove_clicked(GncOption* option);
     void on_clear_targets_clicked(GncOption* option);
@@ -2346,7 +2419,7 @@ private:
     GtkLabel* m_status_label;
     GtkTreeViewColumn* m_name_col;
     GncOption* m_option;
-    std::vector<std::pair<std::string, double>> m_macros;
+    std::vector<MacroClassEntry> m_macros;
     std::map<std::string, MacroAccountSummary> m_summaries;
     double m_outside_macros_direct{0.0};
     bool m_syncing{false};
@@ -2507,7 +2580,7 @@ public:
     }
 
     void sync_from_macro_peer(
-        const std::vector<std::pair<std::string, double>>& macro_list,
+        const std::vector<MacroClassEntry>& macro_list,
         const std::string& renamed_from = "",
         const std::string& renamed_to = "")
     {
@@ -2533,17 +2606,17 @@ public:
         GtkTreeIter combo_iter;
         gtk_list_store_append(m_combo_store, &combo_iter);
         gtk_list_store_set(m_combo_store, &combo_iter, 0, _("(None)"), -1);
-        for (const auto& [name, val] : macro_list)
+        for (const auto& entry : macro_list)
         {
             gtk_list_store_append(m_combo_store, &combo_iter);
-            gtk_list_store_set(m_combo_store, &combo_iter, 0, name.c_str(), -1);
+            gtk_list_store_set(m_combo_store, &combo_iter, 0, entry.name.c_str(), -1);
         }
 
         /* Remove assignments pointing to deleted macro classes */
         for (auto it = m_account_macros.begin(); it != m_account_macros.end();)
         {
             bool exists = std::any_of(macro_list.begin(), macro_list.end(),
-                                      [&](const auto& p) { return p.first == it->second; });
+                                      [&](const auto& p) { return p.name == it->second; });
             if (!exists)
             {
                 it = m_account_macros.erase(it);
@@ -2557,14 +2630,14 @@ public:
         auto snapshot = compute_allocation_snapshot();
         m_macro_explicit_cache.clear();
         m_macro_effective_cache.clear();
-        for (const auto& [name, explicit_val] : macro_list)
+        for (const auto& entry : macro_list)
         {
-            m_macro_explicit_cache[name] = explicit_val;
+            m_macro_explicit_cache[entry.name] = entry.explicit_target;
             double acct_sum = 0.0;
-            if (auto sit = snapshot.summaries.find(name); sit != snapshot.summaries.end())
+            if (auto sit = snapshot.summaries.find(entry.name); sit != snapshot.summaries.end())
                 acct_sum = sit->second.accounts_sum;
-            m_macro_effective_cache[name] =
-                (explicit_val > 1e-6) ? explicit_val : acct_sum;
+            m_macro_effective_cache[entry.name] =
+                (entry.explicit_target > 1e-6) ? entry.explicit_target : acct_sum;
         }
         recompute_totals();
         refresh_macro_effective_cells();
@@ -2605,14 +2678,14 @@ private:
         const auto& macro_list = peer->get_macro_list();
         m_macro_explicit_cache.clear();
         m_macro_effective_cache.clear();
-        for (const auto& [name, explicit_val] : macro_list)
+        for (const auto& entry : macro_list)
         {
-            m_macro_explicit_cache[name] = explicit_val;
+            m_macro_explicit_cache[entry.name] = entry.explicit_target;
             double acct_sum = 0.0;
-            if (auto sit = snapshot.summaries.find(name); sit != snapshot.summaries.end())
+            if (auto sit = snapshot.summaries.find(entry.name); sit != snapshot.summaries.end())
                 acct_sum = sit->second.accounts_sum;
-            m_macro_effective_cache[name] =
-                (explicit_val > 1e-6) ? explicit_val : acct_sum;
+            m_macro_effective_cache[entry.name] =
+                (entry.explicit_target > 1e-6) ? entry.explicit_target : acct_sum;
         }
         recompute_totals();
         refresh_macro_effective_cells();
@@ -2999,17 +3072,17 @@ GncGtkMacroClassesUIItem::on_name_cell_edited(const gchar* path_str,
     if (trimmed.empty())
         return;
 
-    std::string old_name = m_macros[idx].first;
+    std::string old_name = m_macros[idx].name;
     if (trimmed == old_name)
         return;
 
     for (size_t i = 0; i < m_macros.size(); ++i)
     {
-        if (i != static_cast<size_t>(idx) && m_macros[i].first == trimmed)
+        if (i != static_cast<size_t>(idx) && m_macros[i].name == trimmed)
             return;
     }
 
-    m_macros[idx].first = trimmed;
+    m_macros[idx].name = trimmed;
     if (auto sit = m_summaries.find(old_name); sit != m_summaries.end())
     {
         m_summaries[trimmed] = std::move(sit->second);
@@ -3038,9 +3111,55 @@ GncGtkMacroClassesUIItem::on_explicit_cell_edited(const gchar* path_str,
     if (!parse_user_percentage(new_text, val))
         return;
 
-    m_macros[idx].second = val;
+    m_macros[idx].explicit_target = val;
     populate_list();
     notify_alloc_peer();
+    gnc_option_changed_widget_cb(get_widget(), option);
+}
+
+void
+GncGtkMacroClassesUIItem::on_opt_min_cell_edited(const gchar* path_str,
+                                                 const gchar* new_text,
+                                                 GncOption* option)
+{
+    auto path = gtk_tree_path_new_from_string(path_str);
+    if (!path)
+        return;
+    int* indices = gtk_tree_path_get_indices(path);
+    int idx = indices ? indices[0] : -1;
+    gtk_tree_path_free(path);
+    if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
+        return;
+
+    double val = -1.0;
+    if (!parse_optional_percentage(new_text, val))
+        return;
+
+    m_macros[idx].opt_min = val;
+    populate_list();
+    gnc_option_changed_widget_cb(get_widget(), option);
+}
+
+void
+GncGtkMacroClassesUIItem::on_opt_max_cell_edited(const gchar* path_str,
+                                                 const gchar* new_text,
+                                                 GncOption* option)
+{
+    auto path = gtk_tree_path_new_from_string(path_str);
+    if (!path)
+        return;
+    int* indices = gtk_tree_path_get_indices(path);
+    int idx = indices ? indices[0] : -1;
+    gtk_tree_path_free(path);
+    if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
+        return;
+
+    double val = -1.0;
+    if (!parse_optional_percentage(new_text, val))
+        return;
+
+    m_macros[idx].opt_max = val;
+    populate_list();
     gnc_option_changed_widget_cb(get_widget(), option);
 }
 
@@ -3050,7 +3169,7 @@ GncGtkMacroClassesUIItem::make_unique_macro_name() const
     const std::string base = _("New Macro Class");
     auto exists = [&](const std::string& candidate) {
         return std::any_of(m_macros.begin(), m_macros.end(),
-                           [&](const auto& p) { return p.first == candidate; });
+                           [&](const auto& p) { return p.name == candidate; });
     };
     if (!exists(base))
         return base;
@@ -3065,7 +3184,9 @@ GncGtkMacroClassesUIItem::make_unique_macro_name() const
 void
 GncGtkMacroClassesUIItem::on_add_clicked(GncOption* option)
 {
-    m_macros.emplace_back(make_unique_macro_name(), 0.0);
+    MacroClassEntry entry;
+    entry.name = make_unique_macro_name();
+    m_macros.push_back(std::move(entry));
     populate_list();
     notify_alloc_peer();
     gnc_option_changed_widget_cb(get_widget(), option);
@@ -3093,7 +3214,7 @@ GncGtkMacroClassesUIItem::on_remove_clicked(GncOption* option)
     if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
         return;
 
-    m_summaries.erase(m_macros[idx].first);
+    m_summaries.erase(m_macros[idx].name);
     m_macros.erase(m_macros.begin() + idx);
     populate_list();
     notify_alloc_peer();
@@ -3103,8 +3224,12 @@ GncGtkMacroClassesUIItem::on_remove_clicked(GncOption* option)
 void
 GncGtkMacroClassesUIItem::on_clear_targets_clicked(GncOption* option)
 {
-    for (auto& [name, val] : m_macros)
-        val = 0.0;
+    for (auto& entry : m_macros)
+    {
+        entry.explicit_target = 0.0;
+        entry.opt_min = -1.0;
+        entry.opt_max = -1.0;
+    }
     populate_list();
     notify_alloc_peer();
     gnc_option_changed_widget_cb(get_widget(), option);
@@ -3138,11 +3263,18 @@ void
 GncGtkMacroClassesUIItem::update_status_label()
 {
     double eff_sum = 0.0;
+    double opt_min_sum = 0.0;
     std::string violated_name;
     double violated_sum = 0.0;
     double violated_cap = 0.0;
-    for (const auto& [name, explicit_val] : m_macros)
+    std::string bounds_violated_name;
+    double bounds_min = 0.0;
+    double bounds_max = 0.0;
+
+    for (const auto& entry : m_macros)
     {
+        const auto& name = entry.name;
+        double explicit_val = entry.explicit_target;
         double acct_sum = 0.0;
         if (auto it = m_summaries.find(name); it != m_summaries.end())
             acct_sum = it->second.accounts_sum;
@@ -3151,6 +3283,15 @@ GncGtkMacroClassesUIItem::update_status_label()
             violated_name = name;
             violated_sum = acct_sum;
             violated_cap = explicit_val;
+        }
+        if (entry.opt_min >= 0.0)
+            opt_min_sum += entry.opt_min;
+        if (entry.opt_min >= 0.0 && entry.opt_max >= 0.0 &&
+            entry.opt_min > entry.opt_max + 0.01 && bounds_violated_name.empty())
+        {
+            bounds_violated_name = name;
+            bounds_min = entry.opt_min;
+            bounds_max = entry.opt_max;
         }
         eff_sum += (explicit_val > 1e-6) ? explicit_val : acct_sum;
     }
@@ -3170,6 +3311,26 @@ GncGtkMacroClassesUIItem::update_status_label()
             _("Accounts sum exceeds target in"), esc,
             vsum_str.c_str(), vcap_str.c_str());
         g_free(esc);
+    }
+    else if (!bounds_violated_name.empty())
+    {
+        std::string bmin_str = format_allocation_number(bounds_min);
+        std::string bmax_str = format_allocation_number(bounds_max);
+        gchar* esc = g_markup_escape_text(bounds_violated_name.c_str(), -1);
+        markup = g_strdup_printf(
+            "<span foreground='#c0392b'><b>%s: %zu  |  %s \"%s\": %s%% &gt; %s%%</b></span>",
+            _("Macro Classes"), m_macros.size(),
+            _("Opt Min exceeds Opt Max in"), esc,
+            bmin_str.c_str(), bmax_str.c_str());
+        g_free(esc);
+    }
+    else if (opt_min_sum > 100.01)
+    {
+        std::string msum_str = format_allocation_number(opt_min_sum);
+        markup = g_strdup_printf(
+            "<span foreground='#c0392b'><b>%s: %zu  |  %s: %s%% &gt; 100%%</b></span>",
+            _("Macro Classes"), m_macros.size(),
+            _("Sum of Opt Min bounds"), msum_str.c_str());
     }
     else if (std::fabs(grand_total - 100.0) <= 0.01)
     {
@@ -3193,8 +3354,10 @@ void
 GncGtkMacroClassesUIItem::populate_list()
 {
     gtk_list_store_clear(m_store);
-    for (const auto& [name, explicit_val] : m_macros)
+    for (const auto& entry : m_macros)
     {
+        const auto& name = entry.name;
+        double explicit_val = entry.explicit_target;
         double acct_sum = 0.0;
         std::string accts_desc = "—";
         if (auto it = m_summaries.find(name); it != m_summaries.end())
@@ -3224,6 +3387,12 @@ GncGtkMacroClassesUIItem::populate_list()
         auto explicit_text = format_pct_edit(explicit_val);
         auto sum_text = format_pct_display(acct_sum);
         auto eff_text = format_pct_display(effective);
+        auto opt_min_text = (entry.opt_min >= 0.0)
+                                ? format_allocation_number(entry.opt_min)
+                                : std::string{};
+        auto opt_max_text = (entry.opt_max >= 0.0)
+                                ? format_allocation_number(entry.opt_max)
+                                : std::string{};
 
         GtkTreeIter iter;
         gtk_list_store_append(m_store, &iter);
@@ -3235,6 +3404,8 @@ GncGtkMacroClassesUIItem::populate_list()
                            MACRO_COL_ACCTS_SUM_TEXT, sum_text.c_str(),
                            MACRO_COL_EFFECTIVE_VAL, effective,
                            MACRO_COL_EFFECTIVE_TEXT, eff_text.c_str(),
+                           MACRO_COL_OPT_MIN_TEXT, opt_min_text.c_str(),
+                           MACRO_COL_OPT_MAX_TEXT, opt_max_text.c_str(),
                            MACRO_COL_ACCOUNTS_DESC, accts_desc.c_str(),
                            -1);
     }
@@ -3291,6 +3462,32 @@ macro_explicit_cell_edited_cb(GtkCellRendererText* cell, gchar* path_str,
         dynamic_cast<GncGtkMacroClassesUIItem*>(option->get_ui_item());
     if (ui_item)
         ui_item->on_explicit_cell_edited(path_str, new_text, option);
+}
+
+static void
+macro_opt_min_cell_edited_cb(GtkCellRendererText* cell, gchar* path_str,
+                             gchar* new_text, gpointer data)
+{
+    auto option = static_cast<GncOption*>(data);
+    if (!option)
+        return;
+    auto ui_item =
+        dynamic_cast<GncGtkMacroClassesUIItem*>(option->get_ui_item());
+    if (ui_item)
+        ui_item->on_opt_min_cell_edited(path_str, new_text, option);
+}
+
+static void
+macro_opt_max_cell_edited_cb(GtkCellRendererText* cell, gchar* path_str,
+                             gchar* new_text, gpointer data)
+{
+    auto option = static_cast<GncOption*>(data);
+    if (!option)
+        return;
+    auto ui_item =
+        dynamic_cast<GncGtkMacroClassesUIItem*>(option->get_ui_item());
+    if (ui_item)
+        ui_item->on_opt_max_cell_edited(path_str, new_text, option);
 }
 
 static void
@@ -3575,6 +3772,8 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
                                     G_TYPE_STRING,
                                     G_TYPE_DOUBLE,
                                     G_TYPE_STRING,
+                                    G_TYPE_STRING,
+                                    G_TYPE_STRING,
                                     G_TYPE_STRING);
     auto tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
     g_object_unref(store);
@@ -3592,7 +3791,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
         nullptr);
     gtk_tree_view_column_set_expand(name_col, TRUE);
     gtk_tree_view_column_set_resizable(name_col, TRUE);
-    gtk_tree_view_column_set_min_width(name_col, 220);
+    gtk_tree_view_column_set_min_width(name_col, 200);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), name_col);
 
     /* Column 1: Explicit Target (%) (editable; 0 or empty inherits Accounts Sum) */
@@ -3608,7 +3807,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
         "text", MACRO_COL_EXPLICIT_TEXT,
         nullptr);
     gtk_tree_view_column_set_alignment(explicit_col, 1.0);
-    gtk_tree_view_column_set_min_width(explicit_col, 110);
+    gtk_tree_view_column_set_min_width(explicit_col, 100);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), explicit_col);
 
     /* Column 2: Sum of Assigned Account Effective Targets (%) */
@@ -3619,7 +3818,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
         "text", MACRO_COL_ACCTS_SUM_TEXT,
         nullptr);
     gtk_tree_view_column_set_alignment(sum_col, 1.0);
-    gtk_tree_view_column_set_min_width(sum_col, 130);
+    gtk_tree_view_column_set_min_width(sum_col, 120);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), sum_col);
 
     /* Column 3: Effective Target (%) = Target > 0 ? Target : Accounts Sum */
@@ -3633,10 +3832,42 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
         "text", MACRO_COL_EFFECTIVE_TEXT,
         nullptr);
     gtk_tree_view_column_set_alignment(eff_col, 1.0);
-    gtk_tree_view_column_set_min_width(eff_col, 140);
+    gtk_tree_view_column_set_min_width(eff_col, 130);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), eff_col);
 
-    /* Column 4: Assigned Accounts summary */
+    /* Column 4: Optional Optimization Minimum Weight (%) */
+    auto opt_min_renderer = gtk_cell_renderer_text_new();
+    g_object_set(G_OBJECT(opt_min_renderer),
+                 "editable", TRUE,
+                 "xalign", 1.0,
+                 nullptr);
+    g_signal_connect(G_OBJECT(opt_min_renderer), "edited",
+                     G_CALLBACK(macro_opt_min_cell_edited_cb), &option);
+    auto opt_min_col = gtk_tree_view_column_new_with_attributes(
+        _("Opt Min (%)"), opt_min_renderer,
+        "text", MACRO_COL_OPT_MIN_TEXT,
+        nullptr);
+    gtk_tree_view_column_set_alignment(opt_min_col, 1.0);
+    gtk_tree_view_column_set_min_width(opt_min_col, 95);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), opt_min_col);
+
+    /* Column 5: Optional Optimization Maximum Weight (%) */
+    auto opt_max_renderer = gtk_cell_renderer_text_new();
+    g_object_set(G_OBJECT(opt_max_renderer),
+                 "editable", TRUE,
+                 "xalign", 1.0,
+                 nullptr);
+    g_signal_connect(G_OBJECT(opt_max_renderer), "edited",
+                     G_CALLBACK(macro_opt_max_cell_edited_cb), &option);
+    auto opt_max_col = gtk_tree_view_column_new_with_attributes(
+        _("Opt Max (%)"), opt_max_renderer,
+        "text", MACRO_COL_OPT_MAX_TEXT,
+        nullptr);
+    gtk_tree_view_column_set_alignment(opt_max_col, 1.0);
+    gtk_tree_view_column_set_min_width(opt_max_col, 95);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), opt_max_col);
+
+    /* Column 6: Assigned Accounts summary */
     auto accts_renderer = gtk_cell_renderer_text_new();
     auto accts_col = gtk_tree_view_column_new_with_attributes(
         _("Assigned Accounts"), accts_renderer,
@@ -3644,7 +3875,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
         nullptr);
     gtk_tree_view_column_set_expand(accts_col, TRUE);
     gtk_tree_view_column_set_resizable(accts_col, TRUE);
-    gtk_tree_view_column_set_min_width(accts_col, 200);
+    gtk_tree_view_column_set_min_width(accts_col, 180);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), accts_col);
 
     auto frame = gtk_frame_new(_(option.get_name().c_str()));
@@ -3656,7 +3887,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
     gtk_container_add(GTK_CONTAINER(frame), vbox);
 
     auto help_label = gtk_label_new(
-        _("Define macro classes (virtual parents composing the 100% total) here, then assign accounts to them in the Allocation tab. The sum of account targets inside each macro class must be <= its Target (%), or leave Target empty/0 to inherit the sum."));
+        _("Define macro classes (virtual parents composing the 100% total) here, then assign accounts to them in the Allocation tab. The sum of account targets inside each macro class must be <= its Target (%), or leave Target empty/0 to inherit the sum. Optionally set Opt Min (%) / Opt Max (%) bounds per macro class for portfolio optimization (leave blank to use the Optimization tab defaults)."));
     gtk_label_set_line_wrap(GTK_LABEL(help_label), TRUE);
     gtk_widget_set_halign(help_label, GTK_ALIGN_START);
     gtk_label_set_xalign(GTK_LABEL(help_label), 0.0);
