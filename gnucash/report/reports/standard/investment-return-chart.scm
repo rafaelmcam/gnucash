@@ -28,6 +28,7 @@
 (use-modules (gnucash core-utils))
 (use-modules (gnucash app-utils))
 (use-modules (gnucash report))
+(use-modules (gnucash reports portfolio-opt))
 (use-modules (gnucash json parser))
 (use-modules (srfi srfi-1))
 (use-modules (srfi srfi-13))
@@ -64,6 +65,8 @@
 (define optname-fullname (N_ "Show long account names"))
 (define optname-show-total (N_ "Show Consolidated Portfolio"))
 (define optname-show-table (N_ "Show table"))
+(define optname-show-summary (N_ "Show risk and return summary"))
+(define optname-show-drawdown (N_ "Show drawdown chart"))
 (define optname-plot-width (N_ "Plot Width"))
 (define optname-plot-height (N_ "Plot Height"))
 (define optname-line-width (N_ "Line Width"))
@@ -134,6 +137,18 @@
     (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-table
       "c" (N_ "Display a table of the selected data.") #f)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-summary
+      "c1"
+      (N_ "Display a risk and return summary table (CAGR, MWRR/XIRR, Volatility, Sharpe, Sortino, % of CDI, Alpha/Beta, Max Drawdown).")
+      #t)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-drawdown
+      "c2"
+      (N_ "Display an underwater drawdown chart (% below historical peak).")
+      #t)
 
     (gnc:options-add-plot-size!
      options gnc:pagename-display
@@ -378,6 +393,51 @@
           (lambda (key . args)
             (format #f (G_ "Fetch error: ~a ~a") key args))))))
 
+(define (irc-valid-real? x)
+  (and (number? x) (real? x) (not (nan? x)) (not (inf? x))))
+
+(define (irc-float->monetary currency val)
+  (let ((scu (max 1 (gnc-commodity-get-fraction currency))))
+    (gnc:make-gnc-monetary currency
+                           (/ (inexact->exact (round (* val scu))) scu))))
+
+(define (irc-hex->rgba hex alpha)
+  (if (and (string? hex) (= (string-length hex) 7) (char=? (string-ref hex 0) #\#))
+      (let ((r (string->number (substring hex 1 3) 16))
+            (g (string->number (substring hex 3 5) 16))
+            (b (string->number (substring hex 5 7) 16)))
+        (if (and r g b)
+            (format #f "rgba(~a,~a,~a,~,2f)" r g b alpha)
+            "rgba(100,100,100,0.12)"))
+      "rgba(100,100,100,0.12)"))
+
+(define* (irc-fmt-pct val #:optional (bound-check? #t))
+  (if (and (irc-valid-real? val)
+           (or (not bound-check?) (<= (abs val) 99.99)))
+      (format #f "~,2f%" (* 100.0 val))
+      "—"))
+
+(define (irc-fmt-ratio val)
+  (if (and (irc-valid-real? val) (<= (abs val) 999.99))
+      (format #f "~,2f" val)
+      "—"))
+
+(define (irc-fmt-pct-cdi val)
+  (if (and (irc-valid-real? val) (<= (abs val) 999.99))
+      (format #f "~,1f%" (* 100.0 val))
+      "—"))
+
+(define (irc-fmt-recovery dd-info iso-fmt)
+  (let ((max-dd (or (assoc-ref dd-info 'max-drawdown) 0.0)))
+    (if (>= max-dd -1e-9)
+        "—"
+        (let ((dur (or (assoc-ref dd-info 'duration-days) 0))
+              (rec? (assoc-ref dd-info 'recovered?))
+              (rec-date (assoc-ref dd-info 'recovery-date)))
+          (if (and rec? rec-date)
+              (format #f "~ad (rec. ~a)" dur (gnc-print-time64 rec-date iso-fmt))
+              (format #f "~ad (unrecovered)" dur))))))
+
 (define (investment-return-renderer report-obj export-type)
 
   (define (get-option section name)
@@ -402,6 +462,8 @@
          (show-fullname? (get-option gnc:pagename-display optname-fullname))
          (show-total? (get-option gnc:pagename-display optname-show-total))
          (show-table? (get-option gnc:pagename-display optname-show-table))
+         (show-summary? (get-option gnc:pagename-display optname-show-summary))
+         (show-drawdown? (get-option gnc:pagename-display optname-show-drawdown))
          (height (get-option gnc:pagename-display optname-plot-height))
          (width (get-option gnc:pagename-display optname-plot-width))
          (line-width (get-option gnc:pagename-display optname-line-width))
@@ -490,7 +552,7 @@
              (from-iso (car date-isos))
              (to-iso (last date-isos))
              (today-iso (gnc-print-time64 (gnc:get-today) iso-date))
-             (cache-dir (gnc-build-userdata-path "benchmarks"))
+             (cache-dir (gnc:benchmark-cache-dir))
              (date-string-list (map qof-print-date dates-list))
              (topl-accounts (filter
                              (lambda (a)
@@ -714,7 +776,45 @@
                           (hashv-set! twr-by-date d (- new-growth 1.0))
                           (loop (cdr dates) (cdr vals) (cdr zero-holds)
                                 next-v-prev new-growth))))
-                    (map (cut hashv-ref twr-by-date <>) dates-list))))))
+                    (let ((twr-series (map (cut hashv-ref twr-by-date <>) dates-list))
+                          (val-by-date (make-hash-table)))
+                      (for-each (cut hashv-set! val-by-date <> <>)
+                                eval-dates values-list)
+                      (let* ((v0 (exact->inexact
+                                  (or (hashv-ref val-by-date t0)
+                                      (car values-list))))
+                             (vn (exact->inexact
+                                  (or (hashv-ref val-by-date tn)
+                                      (last values-list))))
+                             (cf-pairs
+                              (filter-map
+                               (lambda (d)
+                                 (let ((amt (exact->inexact
+                                             (or (hashv-ref cf-by-date d) 0))))
+                                   (and (not (zero? amt))
+                                        (cons d amt))))
+                               cf-dates))
+                             (net-cf (fold (lambda (p acc) (+ acc (cdr p)))
+                                           0.0 cf-pairs))
+                             (net-invested (+ v0 net-cf))
+                             (total-profit (- vn net-invested))
+                             (xirr-cfs
+                              (append
+                               (if (> (abs v0) 1e-9)
+                                   (list (cons t0 (- v0)))
+                                   '())
+                               (map (lambda (p) (cons (car p) (- (cdr p))))
+                                    cf-pairs)
+                               (if (> (abs vn) 1e-9)
+                                   (list (cons tn vn))
+                                   '())))
+                             (xirr (gnc:compute-xirr xirr-cfs)))
+                        (cons twr-series
+                              `((v0 . ,v0)
+                                (vn . ,vn)
+                                (net-invested . ,net-invested)
+                                (total-profit . ,total-profit)
+                                (xirr . ,xirr))))))))))
 
         (define (count-accounts current-depth accts)
           (fold
@@ -737,9 +837,10 @@
                 ((>= current-depth tree-depth)
                  (if (show-acct? a)
                      (let* ((target-accts (expand-account-subtree a))
-                            (twr (compute-twr-series target-accts)))
-                       (when twr
-                         (set! res (cons (list a target-accts twr) res))))
+                            (bundle (compute-twr-series target-accts)))
+                       (when bundle
+                         (set! res (cons (list a target-accts (car bundle) (cdr bundle))
+                                         res))))
                      (set! res
                        (append (reverse (traverse-accounts
                                          (1+ current-depth)
@@ -754,9 +855,10 @@
                            (if (and (null? selected-descendants) (pair? children))
                                (expand-account-subtree a)
                                (list a)))
-                          (twr (compute-twr-series target-accts)))
-                     (when twr
-                       (set! res (cons (list a target-accts twr) res)))))
+                          (bundle (compute-twr-series target-accts)))
+                     (when bundle
+                       (set! res (cons (list a target-accts (car bundle) (cdr bundle))
+                                       res)))))
                  (set! res
                    (append (reverse (traverse-accounts
                                      (1+ current-depth)
@@ -771,17 +873,19 @@
                 (if (null? accounts)
                     '()
                     (map (lambda (e)
-                           (list 'account (car e) (acct->name (car e)) (caddr e) (cadr e)))
+                           (list 'account (car e) (acct->name (car e))
+                                 (caddr e) (cadr e) (cadddr e)))
                          (traverse-accounts 1 topl-accounts))))
                (portfolio-entries
                 (if (and show-total? (> (length series-entries) 1))
                     (let* ((total-accts (delete-duplicates
                                          (append-map (cut list-ref <> 4) series-entries)
                                          equal?))
-                           (total-twr (compute-twr-series total-accts)))
-                      (if total-twr
+                           (total-bundle (compute-twr-series total-accts)))
+                      (if total-bundle
                           (append series-entries
-                                  (list (list 'total #f (G_ "Total Portfolio") total-twr total-accts)))
+                                  (list (list 'total #f (G_ "Total Portfolio")
+                                              (car total-bundle) total-accts (cdr total-bundle))))
                           series-entries))
                     series-entries))
                (missing-benchmarks '())
@@ -801,7 +905,8 @@
                                       (compute-price-benchmark-series rows date-isos))))
                      (when (benchmark-needs-fetch? f-start f-end from-iso to-iso today-iso)
                        (set! missing-benchmarks (cons label missing-benchmarks)))
-                     (and series (list 'benchmark #f label series '()))))
+                     (and series (list 'benchmark #f label series '()
+                                       `((bench-kind . ,kind))))))
                  enabled-benchmarks))
                (all-data (append portfolio-entries benchmark-entries)))
           (gnc:report-percent-done 85)
@@ -849,7 +954,38 @@
            (else
             (let* ((series-names (map caddr all-data))
                    (series-values (map cadddr all-data))
-                   (list-of-rows (apply zip series-values)))
+                   (list-of-rows (apply zip series-values))
+                   (series-colors (gnc:assign-colors (length all-data)))
+                   (cdi-entry
+                    (or (find (lambda (e)
+                                (and (eq? (car e) 'benchmark)
+                                     (eq? (assoc-ref (list-ref e 5) 'bench-kind) 'cdi)))
+                              benchmark-entries)
+                        #f))
+                   (rf-series
+                    (or (and cdi-entry (cadddr cdi-entry))
+                        (let* ((cdi-path (string-append cache-dir "/CDI.csv"))
+                               (cdi-cached (read-benchmark-cache cdi-path))
+                               (cdi-rows (caddr cdi-cached)))
+                          (and (pair? cdi-rows)
+                               (compute-cdi-return-series cdi-rows date-isos)))))
+                   (market-bench-entry
+                    (or (find (lambda (e) (string=? (caddr e) "IBOVESPA"))
+                              benchmark-entries)
+                        (find (lambda (e) (string=? (caddr e) (G_ "S&P 500 (BRL)")))
+                              benchmark-entries)
+                        (find (lambda (e)
+                                (and (eq? (car e) 'benchmark)
+                                     (not (eq? (assoc-ref (list-ref e 5) 'bench-kind)
+                                               'cdi))))
+                              benchmark-entries)))
+                   (market-bench-label (and market-bench-entry (caddr market-bench-entry)))
+                   (market-bench-series (and market-bench-entry (cadddr market-bench-entry)))
+                   (metrics-list
+                    (map (lambda (entry)
+                           (gnc:compute-return-risk-metrics
+                            (cadddr entry) dates-list rf-series market-bench-series))
+                         all-data)))
 
               (gnc:html-chart-set-type! chart 'line)
               (gnc:html-chart-set-title!
@@ -913,10 +1049,63 @@
                       'borderWidth line-width)))))
                all-data
                series-names
-               (gnc:assign-colors (length all-data)))
+               series-colors)
 
               (gnc:report-percent-done 95)
               (gnc:html-document-add-object! document chart)
+
+              (when (and show-drawdown? (not (eq? export-type 'csv)))
+                (let* ((dd-chart (gnc:make-html-chart))
+                       (dd-height
+                        (if (pair? height)
+                            (let ((unit (car height))
+                                  (val (cdr height)))
+                              (if (eq? unit 'percent)
+                                  (cons 'percent (max 45.0 (* 0.65 val)))
+                                  (cons 'pixels (max 220 (inexact->exact (round (* 0.65 val)))))))
+                            (cons 'percent 65.0))))
+                  (gnc:html-chart-set-type! dd-chart 'line)
+                  (gnc:html-chart-set-title!
+                   dd-chart (list (G_ "Underwater Drawdown")
+                                  (gnc-date-interval-format from-date-t64 to-date-t64)))
+                  (gnc:html-chart-set-width! dd-chart width)
+                  (gnc:html-chart-set-height! dd-chart dd-height)
+                  (gnc:html-chart-set-tooltip-mode!
+                   dd-chart (if tooltip-indexed 'index 'point))
+                  (gnc:html-chart-set-tooltip-non-zero-only!
+                   dd-chart tooltip-non-zero-only)
+                  (gnc:html-chart-set-tooltip-caretpadding-from-prefs!
+                   dd-chart #t tooltip-indexed)
+                  (gnc:html-chart-set-data-labels! dd-chart date-string-list)
+                  (gnc:html-chart-set-y-axis-label! dd-chart (G_ "Drawdown (%)"))
+                  (gnc:html-chart-set-grid?! dd-chart y-grid)
+                  (gnc:html-chart-set-format-style! dd-chart "percent")
+                  (gnc:html-chart-set-currency-iso!
+                   dd-chart (gnc-commodity-get-mnemonic report-currency))
+                  (gnc:html-chart-set-currency-symbol!
+                   dd-chart (gnc-commodity-get-nice-symbol report-currency))
+                  (gnc:html-chart-set! dd-chart '(options scales yAxes (0) ticks max) 0)
+                  (for-each
+                   (lambda (entry label color metrics)
+                     (let* ((kind (car entry))
+                            (dd-info (assoc-ref metrics 'drawdown))
+                            (dd-series (assoc-ref dd-info 'series)))
+                       (if (eq? kind 'benchmark)
+                           (gnc:html-chart-add-data-series!
+                            dd-chart label dd-series color
+                            'fill #f
+                            'borderWidth line-width
+                            'borderDash '(6 4))
+                           (gnc:html-chart-add-data-series!
+                            dd-chart label dd-series color
+                            'fill "origin"
+                            'backgroundColor (irc-hex->rgba color 0.12)
+                            'borderWidth line-width))))
+                   all-data
+                   series-names
+                   series-colors
+                   metrics-list)
+                  (gnc:html-document-add-object! document dd-chart)))
 
               (when show-table?
                 (let ((table (gnc:make-html-table)))
@@ -940,6 +1129,107 @@
                    date-string-list
                    list-of-rows)
                   (gnc:html-document-add-object! document table)))
+
+              (when (and show-summary? (not (eq? export-type 'csv)))
+                (let ((summary-table (gnc:make-html-table))
+                      (base-headers
+                       (list (G_ "Series")
+                             (G_ "TWR")
+                             (G_ "CAGR")
+                             (G_ "MWRR (XIRR)")
+                             (G_ "Net Invested")
+                             (G_ "Total Profit")
+                             (G_ "Volatility (Ann.)")
+                             (G_ "Sharpe")
+                             (G_ "Sortino")
+                             (G_ "% of CDI")))
+                      (bench-headers
+                       (if market-bench-label
+                           (list (format #f (G_ "Beta (vs ~a)") market-bench-label)
+                                 (G_ "Alpha (Ann.)"))
+                           '()))
+                      (tail-headers
+                       (list (G_ "Max Drawdown")
+                             (G_ "Drawdown Recovery"))))
+                  (gnc:html-document-add-object!
+                   document
+                   (gnc:make-html-text
+                    (gnc:html-markup/attr
+                     "h3"
+                     "style='margin-top:16px;margin-bottom:6px;'"
+                     (G_ "Risk and Return Summary"))))
+                  (gnc:html-table-set-style!
+                   summary-table "table"
+                   'attribute (list "id" "risk-return-summary-table")
+                   'attribute (list "border" 0)
+                   'attribute (list "cellspacing" 0)
+                   'attribute (list "cellpadding" 5)
+                   'attribute (list "style" "border-collapse:collapse;font-size:0.92em;margin-bottom:6px;width:100%;"))
+                  (gnc:html-table-set-col-headers!
+                   summary-table (append base-headers bench-headers tail-headers))
+                  (for-each
+                   (lambda (entry label metrics)
+                     (let* ((kind (car entry))
+                            (meta (list-ref entry 5))
+                            (is-port-total? (eq? kind 'total))
+                            (bench? (eq? kind 'benchmark))
+                            (lbl-tag (if is-port-total? "total-label-cell" "text-cell"))
+                            (num-tag (if is-port-total? "total-number-cell" "number-cell"))
+                            (num-cell (lambda (s)
+                                        (gnc:make-html-table-cell/markup num-tag s)))
+                            (mon-cell (lambda (v)
+                                        (if (and (not bench?) (irc-valid-real? v))
+                                            (gnc:make-html-table-cell/markup
+                                             num-tag
+                                             (irc-float->monetary report-currency v))
+                                            (gnc:make-html-table-cell/markup num-tag "—"))))
+                            (xirr (and (not bench?) (assoc-ref meta 'xirr)))
+                            (net-inv (and (not bench?) (assoc-ref meta 'net-invested)))
+                            (profit (and (not bench?) (assoc-ref meta 'total-profit)))
+                            (dd-info (assoc-ref metrics 'drawdown))
+                            (row-cells
+                             (append
+                              (list
+                               (gnc:make-html-table-cell/markup lbl-tag label)
+                               (num-cell (irc-fmt-pct (assoc-ref metrics 'total-return) #f))
+                               (num-cell (irc-fmt-pct (assoc-ref metrics 'cagr)))
+                               (num-cell (if bench? "—" (irc-fmt-pct xirr)))
+                               (mon-cell net-inv)
+                               (mon-cell profit)
+                               (num-cell (irc-fmt-pct (assoc-ref metrics 'volatility)))
+                               (num-cell (irc-fmt-ratio (assoc-ref metrics 'sharpe)))
+                               (num-cell (irc-fmt-ratio (assoc-ref metrics 'sortino)))
+                               (num-cell (irc-fmt-pct-cdi (assoc-ref metrics 'pct-of-cdi))))
+                              (if market-bench-label
+                                  (list
+                                   (num-cell (irc-fmt-ratio (assoc-ref metrics 'beta)))
+                                   (num-cell (irc-fmt-pct (assoc-ref metrics 'alpha))))
+                                  '())
+                              (list
+                               (num-cell (irc-fmt-pct (assoc-ref metrics 'max-drawdown) #f))
+                               (gnc:make-html-table-cell/markup
+                                lbl-tag
+                                (irc-fmt-recovery dd-info iso-date))))))
+                       (gnc:html-table-append-row! summary-table row-cells)))
+                   all-data
+                   series-names
+                   metrics-list)
+                  (gnc:html-document-add-object! document summary-table)
+                  (let ((rf-note (if rf-series
+                                     (G_ "Risk-free rate: CDI (cached)")
+                                     (G_ "Risk-free rate: 0.00% (CDI not cached for this period)")))
+                        (bench-note (if market-bench-label
+                                        (format #f (G_ " | Beta and Alpha computed against ~a.")
+                                                market-bench-label)
+                                        ""))
+                        (cf-note (G_ " | Net Invested = Starting Value + Net External Cash Flows; Total Profit = Ending Value - Net Invested.")))
+                    (gnc:html-document-add-object!
+                     document
+                     (gnc:make-html-text
+                      (gnc:html-markup/attr
+                       "div"
+                       "style='font-size:0.84em;color:#555555;margin-bottom:12px;'"
+                       (string-append rf-note bench-note cf-note)))))))
 
               (when (eq? export-type 'csv)
                 (gnc:html-document-set-export-string

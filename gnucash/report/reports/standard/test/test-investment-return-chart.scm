@@ -26,8 +26,10 @@
 (use-modules (gnucash report))
 (use-modules (gnucash report stylesheets plain))
 (use-modules (gnucash reports standard investment-return-chart))
+(use-modules (gnucash reports portfolio-opt))
 (use-modules (srfi srfi-1))
 (use-modules (srfi srfi-64))
+(use-modules (sxml xpath))
 (use-modules (tests test-engine-extras))
 (use-modules (tests srfi64-extras))
 (use-modules (tests test-report-extras))
@@ -55,6 +57,8 @@
   (benchmark-cdi-and-ticker-test)
   (report-action-anchor-test)
   (csv-export-test)
+  (xirr-and-risk-metrics-unit-test)
+  (phase2-summary-and-drawdown-report-test)
   (test-end "test-investment-return-chart"))
 
 (define (set-option! options section name value)
@@ -1303,4 +1307,261 @@
         (test-equal "csv output matches TWR series"
           "\"Date\",\"AAPL\"\n\"2020-01-01\",0.0\n\"2020-01-02\",10.0\n\"2020-01-03\",21.0"
           (gnc:html-document-export-string document))))
+    (teardown)))
+
+(define (approx=? a b tol)
+  (and (number? a) (number? b) (< (abs (- a b)) tol)))
+
+(define (xirr-and-risk-metrics-unit-test)
+  (test-group "xirr-and-risk-metrics-unit"
+    (let* ((d0 (gnc-dmy2time64 01 01 2020))
+           (d-mid (gnc-dmy2time64 01 07 2020))
+           (d-end (+ d0 (inexact->exact (round (* 365.25 86400))))))
+      ;; 1) Exact 1-year 20% return: -1000 -> +1200 => XIRR = 0.20
+      (let ((r1 (gnc:compute-xirr (list (cons d0 -1000.0) (cons d-end 1200.0)))))
+        (test-assert "1-year lump sum XIRR ~= 20%"
+          (approx=? r1 0.20 1e-5)))
+
+      ;; 2) Mid-year deposit (-1000 at t0, -1000 at t0+0.5y, +2420 at t0+1y):
+      ;; Solve NPV(r) = 0 and verify XIRR exceeds 21% simple total gain / avg capital
+      (let* ((cfs (list (cons d0 -1000.0) (cons d-mid -1000.0) (cons d-end 2420.0)))
+             (r2 (gnc:compute-xirr cfs)))
+        (test-assert "mid-year deposit XIRR exists and > 25%"
+          (and r2 (> r2 0.25) (< r2 0.35)))
+        (let* ((sec-yr (* 365.25 86400.0))
+               (npv (fold (lambda (p acc)
+                            (+ acc (* (cdr p)
+                                      (expt (+ 1.0 r2)
+                                            (- (/ (- (car p) d0) sec-yr))))))
+                          0.0 cfs)))
+          (test-assert "XIRR solves NPV ~= 0"
+            (< (abs npv) 1e-4))))
+
+      ;; 3) Degenerate inputs return #f
+      (test-equal "same-sign cashflows -> #f"
+        #f
+        (gnc:compute-xirr (list (cons d0 -1000.0) (cons d-end -500.0))))
+      (test-equal "single cashflow -> #f"
+        #f
+        (gnc:compute-xirr (list (cons d0 -1000.0))))
+      (test-equal "sub-day span -> #f"
+        #f
+        (gnc:compute-xirr (list (cons d0 -1000.0) (cons (+ d0 3600) 1100.0)))))
+
+    ;; 4) Drawdown series, recovery date & unrecovered case
+    (let* ((d0 (gnc-dmy2time64 01 01 2020))
+           (d1 (gnc-dmy2time64 01 02 2020))
+           (d2 (gnc-dmy2time64 01 03 2020))
+           (d3 (gnc-dmy2time64 01 04 2020))
+           (dates (list d0 d1 d2 d3))
+           ;; Wealth: 1.00 -> 1.20 (peak) -> 0.96 (-20% dd) -> 1.20 (recovered)
+           (dd-rec (gnc:compute-drawdown-series '(0.0 0.20 -0.04 0.20) dates)))
+      (test-assert "max drawdown is -20%"
+        (approx=? (assoc-ref dd-rec 'max-drawdown) -0.20 1e-9))
+      (test-equal "drawdown recovered? is #t"
+        #t (assoc-ref dd-rec 'recovered?))
+      (test-equal "peak-date is d1"
+        d1 (assoc-ref dd-rec 'peak-date))
+      (test-equal "trough-date is d2"
+        d2 (assoc-ref dd-rec 'trough-date))
+      (test-equal "recovery-date is d3"
+        d3 (assoc-ref dd-rec 'recovery-date))
+      (test-equal "duration-days matches d3 - d1"
+        (inexact->exact (round (/ (- d3 d1) 86400.0)))
+        (assoc-ref dd-rec 'duration-days))
+      (test-assert "drawdown series matches expected points"
+        (every (lambda (x y) (< (abs (- x y)) 1e-9))
+               (assoc-ref dd-rec 'series)
+               '(0.0 0.0 -0.20 0.0))))
+
+    (let* ((dates (list (gnc-dmy2time64 01 01 2020)
+                        (gnc-dmy2time64 01 02 2020)
+                        (gnc-dmy2time64 01 03 2020)))
+           (dd-unrec (gnc:compute-drawdown-series '(0.0 0.25 0.0) dates))
+           (dd-flat (gnc:compute-drawdown-series '(0.0 0.05 0.10) dates)))
+      (test-assert "unrecovered drawdown is -20%"
+        (approx=? (assoc-ref dd-unrec 'max-drawdown) -0.20 1e-9))
+      (test-equal "unrecovered recovered? is #f"
+        #f (assoc-ref dd-unrec 'recovered?))
+      (test-equal "unrecovered recovery-date is #f"
+        #f (assoc-ref dd-unrec 'recovery-date))
+      (test-assert "monotone rising series has 0 drawdown"
+        (approx=? (assoc-ref dd-flat 'max-drawdown) 0.0 1e-12)))
+
+    ;; 5) Return & risk metrics: Beta ~ 2.0, positive Alpha, CAGR, Sharpe, Sortino, % of CDI
+    (let* ((dates (map (lambda (m)
+                         (let ((yr (if (= m 13) 2021 2020))
+                               (mo (if (= m 13) 1 m)))
+                           (gnc-dmy2time64 01 mo yr)))
+                       (iota 13 1)))
+           ;; Step-level returns constructed via cumulative wealth:
+           ;; CDI: constant +1% per step
+           (build-twr (lambda (step-rets)
+                        (let loop ((rs step-rets) (w 1.0) (acc '(0.0)))
+                          (if (null? rs)
+                              (reverse acc)
+                              (let ((nw (* w (+ 1.0 (car rs)))))
+                                (loop (cdr rs) nw (cons (- nw 1.0) acc)))))))
+           (rf-steps (make-list 12 0.01))
+           (bench-steps '(0.03 -0.01 0.04 0.00 0.02 -0.02 0.05 0.01 0.03 -0.01 0.04 0.02))
+           ;; Portfolio excess = 2 * bench excess + 0.005 positive alpha each period
+           (port-steps (map (lambda (rb rf)
+                              (+ rf (* 2.0 (- rb rf)) 0.005))
+                            bench-steps rf-steps))
+           (rf-twr (build-twr rf-steps))
+           (bench-twr (build-twr bench-steps))
+           (port-twr (build-twr port-steps))
+           (m (gnc:compute-return-risk-metrics port-twr dates rf-twr bench-twr)))
+      (test-assert "Beta ~= 2.00"
+        (approx=? (assoc-ref m 'beta) 2.0 1e-6))
+      (test-assert "Alpha positive (~= 0.06 annualized)"
+        (and (assoc-ref m 'alpha) (> (assoc-ref m 'alpha) 0.05) (< (assoc-ref m 'alpha) 0.07)))
+      (test-assert "Volatility positive"
+        (and (assoc-ref m 'volatility) (> (assoc-ref m 'volatility) 0.05)))
+      (test-assert "Sharpe and Sortino positive"
+        (and (assoc-ref m 'sharpe) (> (assoc-ref m 'sharpe) 1.0)
+             (assoc-ref m 'sortino) (> (assoc-ref m 'sortino) 1.0)))
+      (test-assert "% of CDI > 1.0 (beats CDI)"
+        (and (assoc-ref m 'pct-of-cdi) (> (assoc-ref m 'pct-of-cdi) 1.5))))))
+
+(define (phase2-summary-and-drawdown-report-test)
+  (test-group-with-cleanup "phase2-summary-and-drawdown-report"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (USD (gnc-default-report-currency))
+           (comm-table (gnc-commodity-table-get-table book))
+           (STK (gnc-commodity-new book "TestFund" "B3" "TESTF" "" 1))
+           (structure
+            (list "Root" (list (cons 'type ACCT-TYPE-ASSET))
+                  (list "Bank" (list (cons 'type ACCT-TYPE-BANK)))
+                  (list "TestFund" (list (cons 'type ACCT-TYPE-STOCK)))
+                  (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY)))))
+           (account-alist (env-create-account-structure-alist env structure))
+           (bank (cdr (assoc "Bank" account-alist)))
+           (stk (cdr (assoc "TestFund" account-alist)))
+           (equity (cdr (assoc "Equity" account-alist)))
+           (bench-dir (gnc-build-userdata-path "benchmarks"))
+           (cdi-path (string-append bench-dir "/CDI.csv"))
+           (ibov-path (string-append bench-dir "/IBOVESPA.csv"))
+           (cdi-csv (string-append
+                     "# fetched: 2020-01-01..2021-01-01\n"
+                     "date,value\n"
+                     "2020-01-01,10.0\n"
+                     "2020-04-01,10.0\n"
+                     "2020-07-01,10.0\n"
+                     "2020-10-01,10.0\n"
+                     "2021-01-01,10.0\n"))
+           (ibov-csv (string-append
+                      "# fetched: 2020-01-01..2021-01-01\n"
+                      "date,value\n"
+                      "2020-01-01,100000\n"
+                      "2020-04-01,110000\n"
+                      "2020-07-01,95000\n"
+                      "2020-10-01,105000\n"
+                      "2021-01-01,115000\n")))
+      (gnc-commodity-table-insert comm-table STK)
+      (xaccAccountSetCommodity stk STK)
+      (env-transfer env 01 01 2020 equity bank 10000)
+
+      ;; Initial purchase: 10 shares @ $100 = $1,000 on 2020-01-01
+      (env-create-multisplit-transaction
+       env 01 01 2020
+       (list (vector bank -1000 -1000)
+             (vector stk   1000    10))
+       #:pricedb? #f)
+      ;; Q1 peak @ $120, Q2 dip @ $90 (-25% drawdown from peak!), deposit on 2020-07-01, Q3/Q4 rally @ $120 -> $150
+      (gnc-pricedb-create USD STK (gnc-dmy2time64 01 01 2020) 100)
+      (gnc-pricedb-create USD STK (gnc-dmy2time64 01 04 2020) 120)
+      (gnc-pricedb-create USD STK (gnc-dmy2time64 01 07 2020) 90)
+      ;; Deposit $1,800 @ $90 = 20 more shares on 2020-07-01
+      (env-create-multisplit-transaction
+       env 01 07 2020
+       (list (vector bank -1800 -1800)
+             (vector stk   1800    20))
+       #:pricedb? #f)
+      (gnc-pricedb-create USD STK (gnc-dmy2time64 01 10 2020) 120)
+      (gnc-pricedb-create USD STK (gnc-dmy2time64 01 01 2021) 150)
+
+      ;; Verify summary table + underwater drawdown chart (2 canvases total)
+      (with-temp-file cdi-path cdi-csv
+        (lambda ()
+          (with-temp-file ibov-path ibov-csv
+            (lambda ()
+              (let ((options (gnc:make-report-options investment-return-chart-uuid)))
+                (set-option! options gnc:pagename-general "Start Date"
+                             (cons 'absolute (gnc-dmy2time64 01 01 2020)))
+                (set-option! options gnc:pagename-general "End Date"
+                             (cons 'absolute (gnc-dmy2time64 01 01 2021)))
+                (set-option! options gnc:pagename-general "Step Size" 'QuarterDelta)
+                (set-option! options gnc:pagename-general "Price Source" 'pricedb-before)
+                (set-option! options gnc:pagename-accounts "Accounts" (list stk))
+                (set-option! options gnc:pagename-accounts "Levels of Subaccounts" 'all)
+                (set-option! options gnc:pagename-display "Show table" #f)
+                (set-option! options gnc:pagename-display "Show risk and return summary" #t)
+                (set-option! options gnc:pagename-display "Show drawdown chart" #t)
+                (set-option! options "Benchmarks" "Show CDI" #t)
+                (set-option! options "Benchmarks" "Show IBOVESPA" #t)
+
+                (let* ((sxml (gnc:options->sxml investment-return-chart-uuid options
+                                               "test-investment-return-chart"
+                                               "phase2-summary-dd" #:strip-tag "script"))
+                       (canvases ((sxpath '(// canvas)) sxml))
+                       (summary-tables ((sxpath '(// (table (@ (equal? (id "risk-return-summary-table"))))))
+                                        sxml))
+                       (headers (sxml->table-row-col sxml 1 0 #f))
+                       (row-stk (sxml->table-row-col sxml 1 1 #f))
+                       (row-cdi (sxml->table-row-col sxml 1 2 #f))
+                       (row-ibov (sxml->table-row-col sxml 1 3 #f)))
+                  (test-equal "renders 2 canvas charts (TWR + Underwater Drawdown)"
+                    2 (length canvases))
+                  (test-equal "renders #risk-return-summary-table"
+                    1 (length summary-tables))
+                  (test-equal "summary table includes expected columns"
+                    '("Series" "TWR" "CAGR" "MWRR (XIRR)" "Net Invested"
+                      "Total Profit" "Volatility (Ann.)" "Sharpe" "Sortino"
+                      "% of CDI" "Beta (vs IBOVESPA)" "Alpha (Ann.)"
+                      "Max Drawdown" "Drawdown Recovery")
+                    headers)
+                  (test-equal "TestFund series label"
+                    "TestFund" (list-ref row-stk 0))
+                  ;; TWR = 50.00%, MWRR != TWR (capital weighted into Q3/Q4 rally -> higher XIRR)
+                  (test-equal "TestFund TWR is 50.00%"
+                    "50.00%" (list-ref row-stk 1))
+                  (test-assert "TestFund MWRR (XIRR) differs from TWR and is positive"
+                    (and (not (string=? (list-ref row-stk 3) "—"))
+                         (not (string=? (list-ref row-stk 3) "50.00%"))))
+                  ;; Net Invested = $1000 + $1800 = $2,800.00; Ending = 30 * 150 = $4,500; Profit = $1,700.00
+                  (test-assert "Net Invested displays $2,800.00"
+                    (string-contains (list-ref row-stk 4) "2,800.00"))
+                  (test-assert "Total Profit displays $1,700.00"
+                    (string-contains (list-ref row-stk 5) "1,700.00"))
+                  ;; Max Drawdown from $120 peak (Q1) to $90 trough (Q2) = -25.00%
+                  (test-equal "TestFund Max Drawdown is -25.00%"
+                    "-25.00%" (list-ref row-stk 12))
+                  (test-assert "TestFund Drawdown Recovery shows recovered date 2020-10-01"
+                    (string-contains (list-ref row-stk 13) "rec. 2020-10-01"))
+                  ;; Benchmark row suppresses MWRR/Net Invested/Total Profit
+                  (test-equal "CDI benchmark has dash for MWRR/Net Invested/Total Profit"
+                    '("—" "—" "—")
+                    (list (list-ref row-cdi 3) (list-ref row-cdi 4) (list-ref row-cdi 5)))
+                  (test-equal "IBOVESPA row label present"
+                    "IBOVESPA" (list-ref row-ibov 0)))
+
+                ;; Turning off Show drawdown chart leaves only 1 canvas
+                (set-option! options gnc:pagename-display "Show drawdown chart" #f)
+                (let* ((sxml-nodd (gnc:options->sxml investment-return-chart-uuid options
+                                                    "test-investment-return-chart"
+                                                    "phase2-no-dd" #:strip-tag "script"))
+                       (canvases ((sxpath '(// canvas)) sxml-nodd)))
+                  (test-equal "disabling Show drawdown chart leaves 1 canvas"
+                    1 (length canvases)))
+
+                ;; Turning off Show risk and return summary removes summary table
+                (set-option! options gnc:pagename-display "Show risk and return summary" #f)
+                (let* ((sxml-nosum (gnc:options->sxml investment-return-chart-uuid options
+                                                     "test-investment-return-chart"
+                                                     "phase2-no-summary" #:strip-tag "script"))
+                       (tables ((sxpath '(// table)) sxml-nosum)))
+                  (test-equal "disabling Show risk and return summary removes table"
+                    0 (length tables)))))))))
     (teardown)))
