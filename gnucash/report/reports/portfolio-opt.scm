@@ -28,6 +28,7 @@
 (use-modules (gnucash core-utils))
 (use-modules (gnucash app-utils))
 (use-modules (gnucash report))
+(use-modules (gnucash json builder))
 (use-modules (gnucash json parser))
 (use-modules (srfi srfi-1))
 (use-modules (srfi srfi-13))
@@ -67,6 +68,11 @@
 (export gnc:ledoit-wolf-shrinkage)
 (export gnc:black-litterman-posterior)
 (export gnc:compute-historical-drift-series)
+(export gnc:macro-classes-cache-dir)
+(export gnc:save-book-macro-classes!)
+(export gnc:load-book-macro-classes)
+(export gnc:resolve-macro-class-account-groups)
+(export gnc:compute-return-attribution)
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Shared Benchmark / CDI Helpers
@@ -2330,3 +2336,267 @@ tracking error over time from actual weight series vs target weights."
                     (loop (1+ t)
                           (cons turnover drift-acc)
                           (if has-cov? (cons te te-acc) te-acc))))))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Macro Class Persistence, Resolution & Carino Attribution (Phase 5)
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define *aa-report-uuid* "4e9a1c7d3b2f48e6a501c9d2b7f4831a")
+
+(define (gnc:macro-classes-cache-dir)
+  (let ((env-dir (getenv "GNC_MACRO_CLASSES_DIR")))
+    (cond
+     ((and env-dir (not (string-null? env-dir))) env-dir)
+     ((equal? (getenv "GNC_UNINSTALLED") "YES")
+      (string-append (or (getenv "TMPDIR") "/tmp") "/gnucash-test-macro-classes"))
+     (else (gnc-build-userdata-path "macro-classes")))))
+
+(define (ensure-dir-recursive dir)
+  (unless (or (string-null? dir) (string=? dir "/") (file-exists? dir))
+    (ensure-dir-recursive (dirname dir))
+    (catch #t
+      (lambda () (mkdir dir))
+      (lambda _ #f))))
+
+(define (unescape-mc-token str)
+  (let ((len (string-length str)))
+    (let loop ((i 0) (acc '()))
+      (cond
+       ((>= i len) (list->string (reverse acc)))
+       ((and (char=? (string-ref str i) #\%) (<= (+ i 3) len))
+        (let ((code (string-downcase (substring str (+ i 1) (+ i 3)))))
+          (cond
+           ((string=? code "25") (loop (+ i 3) (cons #\% acc)))
+           ((string=? code "3b") (loop (+ i 3) (cons #\; acc)))
+           ((string=? code "3d") (loop (+ i 3) (cons #\= acc)))
+           ((string=? code "7c") (loop (+ i 3) (cons #\| acc)))
+           (else (loop (+ i 1) (cons (string-ref str i) acc))))))
+       (else
+        (loop (+ i 1) (cons (string-ref str i) acc)))))))
+
+(define (gnc:save-book-macro-classes! root macro-classes-str alloc-str)
+  "Persist Macro Classes and Target Allocations for root account's book in user cache."
+  (let ((mc (string-trim-both (or macro-classes-str "")))
+        (al (or alloc-str "")))
+    (if (or (not root) (null? root) (string-null? mc))
+        #f
+        (catch #t
+          (lambda ()
+            (let* ((dir (gnc:macro-classes-cache-dir))
+                   (rguid (gncAccountGetGUID root))
+                   (path (string-append dir "/" rguid ".json"))
+                   (tmp (string-append path ".tmp." (number->string (getpid))))
+                   (json (scm->json-string
+                          `((macroClasses . ,mc)
+                            (targetAllocations . ,al))
+                          #:pretty #f)))
+              (ensure-dir-recursive dir)
+              (call-with-output-file tmp
+                (lambda (p) (display json p)))
+              (rename-file tmp path)
+              #t))
+          (lambda _ #f)))))
+
+(define (gnc:load-book-macro-classes root)
+  "Load persisted Macro Classes & Target Allocations for root's book, or scan
+saved Asset Allocation custom reports as fallback. Returns (cons mc . al) or #f."
+  (or
+   (and root (not (null? root))
+        (catch #t
+          (lambda ()
+            (let* ((dir (gnc:macro-classes-cache-dir))
+                   (path (string-append dir "/" (gncAccountGetGUID root) ".json")))
+              (if (not (file-exists? path))
+                  #f
+                  (let* ((txt (call-with-input-file path read-all-from-port))
+                         (parsed (json-string->scm txt))
+                         (mc (string-trim-both (or (assoc-ref parsed "macroClasses") "")))
+                         (al (or (assoc-ref parsed "targetAllocations") "")))
+                    (and (not (string-null? mc))
+                         (cons mc al))))))
+          (lambda _ #f)))
+   (catch #t
+     (lambda ()
+       (let loop ((guids (gnc:custom-report-template-guids)))
+         (if (null? guids)
+             #f
+             (let ((guid (car guids)))
+               (if (gnc:report-template-is-custom/template-guid? guid *aa-report-uuid*)
+                   (let* ((opts (gnc:make-report-options guid))
+                          (mc (string-trim-both
+                               (or (and opts
+                                        (gnc-optiondb-lookup-value opts "Macro Classes" "Macro Classes"))
+                                   "")))
+                          (al (or (and opts
+                                       (gnc-optiondb-lookup-value opts "Allocation" "Target Allocations"))
+                                  "")))
+                     (if (not (string-null? mc))
+                         (cons mc al)
+                         (loop (cdr guids))))
+                   (loop (cdr guids)))))))
+     (lambda _ #f))))
+
+(define (gnc:resolve-macro-class-account-groups root macro-classes-str alloc-str investment-types)
+  "Resolve ordered list of (macro-name . accts-list) from persisted strings."
+  (if (or (not root) (null? root) (not (string? macro-classes-str)))
+      '()
+      (let ((seen-mc (make-hash-table))
+            (macro-names '())
+            (guid->acct (make-hash-table))
+            (acct->macro (make-hash-table))
+            (macro->accts (make-hash-table)))
+        (for-each
+         (lambda (token)
+           (let ((trimmed (string-trim-both token)))
+             (unless (string-null? trimmed)
+               (let* ((eq-idx (string-index trimmed #\=))
+                      (raw-name (if eq-idx (substring trimmed 0 eq-idx) trimmed))
+                      (name (string-trim-both (unescape-mc-token raw-name))))
+                 (unless (or (string-null? name) (hash-ref seen-mc name))
+                   (hash-set! seen-mc name #t)
+                   (set! macro-names (cons name macro-names)))))))
+         (string-split macro-classes-str #\;))
+        (set! macro-names (reverse macro-names))
+
+        (for-each
+         (lambda (a) (hash-set! guid->acct (gncAccountGetGUID a) a))
+         (gnc-account-get-descendants root))
+
+        (when (string? alloc-str)
+          (for-each
+           (lambda (token)
+             (let ((trimmed (string-trim-both token)))
+               (unless (string-null? trimmed)
+                 (let ((eq-idx (string-index trimmed #\=)))
+                   (when (and eq-idx (> eq-idx 0))
+                     (let* ((guid (string-trim-both (substring trimmed 0 eq-idx)))
+                            (rhs (substring trimmed (+ eq-idx 1)))
+                            (pipe-idx (string-index rhs #\|))
+                            (mname (if pipe-idx
+                                       (string-trim-both
+                                        (unescape-mc-token (substring rhs (+ pipe-idx 1))))
+                                       ""))
+                            (acct (hash-ref guid->acct guid)))
+                       (when (and acct (not (string-null? mname))
+                                  (hash-ref seen-mc mname))
+                         (hash-set! acct->macro acct mname))))))))
+           (string-split alloc-str #\;)))
+
+        (let walk ((acct root) (inherited #f))
+          (let ((eff (or (hash-ref acct->macro acct) inherited)))
+            (when (and eff
+                       (not (equal? acct root))
+                       (memv (xaccAccountGetType acct) investment-types))
+              (hash-set! macro->accts eff
+                         (cons acct (or (hash-ref macro->accts eff) '()))))
+            (for-each
+             (lambda (child) (walk child eff))
+             (gnc-account-get-children-sorted acct))))
+
+        (filter-map
+         (lambda (mname)
+           (let ((accts (delete-duplicates
+                         (reverse (or (hash-ref macro->accts mname) '()))
+                         equal?)))
+             (and (pair? accts) (cons mname accts))))
+         macro-names))))
+
+(define (carino-k r)
+  (let ((rp (exact->inexact r)))
+    (cond
+     ((<= (+ 1.0 rp) 1e-12) 1.0)
+     ((< (abs rp) 1e-9) 1.0)
+     (else (/ (log (+ 1.0 rp)) rp)))))
+
+(define (gnc:compute-return-attribution sleeve-names sleeve-twrs sleeve-val-series
+                                         sleeve-profits total-twr)
+  "Compute Carino (1999) multi-period additive return attribution across >= 2 sleeves.
+Returns alist with sleeves, totalReturn, contribSum, residual, and totalProfit, or #f."
+  (let ((n (length sleeve-names))
+        (m (if (list? total-twr) (- (length total-twr) 1) 0)))
+    (if (or (< n 2)
+            (< m 1)
+            (not (= (length sleeve-twrs) n))
+            (not (= (length sleeve-val-series) n))
+            (not (= (length sleeve-profits) n))
+            (any (lambda (s) (< (length s) (1+ m))) sleeve-twrs)
+            (any (lambda (v) (< (length v) (1+ m))) sleeve-val-series))
+        #f
+        (let* ((tot-vec (list->vector (map exact->inexact total-twr)))
+               (twr-vecs (list->vector
+                          (map (lambda (s) (list->vector (map exact->inexact s)))
+                               sleeve-twrs)))
+               (val-vecs (list->vector
+                          (map (lambda (v) (list->vector (map exact->inexact v)))
+                               sleeve-val-series)))
+               (tot-ret (- (/ (+ 1.0 (vector-ref tot-vec m))
+                              (max 1e-12 (+ 1.0 (vector-ref tot-vec 0))))
+                           1.0))
+               (k-big (carino-k tot-ret))
+               (contribs (make-vector n 0.0))
+               (w-sums (make-vector n 0.0)))
+          (let loop-t ((t 1))
+            (when (<= t m)
+              (let* ((tp-prev (+ 1.0 (vector-ref tot-vec (- t 1))))
+                     (tp-cur (+ 1.0 (vector-ref tot-vec t)))
+                     (rp (if (> tp-prev 1e-12) (- (/ tp-cur tp-prev) 1.0) 0.0))
+                     (at (if (> (abs k-big) 1e-12) (/ (carino-k rp) k-big) 1.0))
+                     (vprev-sum
+                      (let ls ((i 0) (s 0.0))
+                        (if (>= i n) s
+                            (ls (1+ i) (+ s (max 0.0 (vector-ref (vector-ref val-vecs i) (- t 1))))))))
+                     (vcur-sum
+                      (let ls ((i 0) (s 0.0))
+                        (if (>= i n) s
+                            (ls (1+ i) (+ s (max 0.0 (vector-ref (vector-ref val-vecs i) t))))))))
+                (let loop-i ((i 0))
+                  (when (< i n)
+                    (let* ((wi (cond
+                                ((> vprev-sum 1e-9)
+                                 (/ (max 0.0 (vector-ref (vector-ref val-vecs i) (- t 1))) vprev-sum))
+                                ((> vcur-sum 1e-9)
+                                 (/ (max 0.0 (vector-ref (vector-ref val-vecs i) t)) vcur-sum))
+                                (else 0.0)))
+                           (si-prev (+ 1.0 (vector-ref (vector-ref twr-vecs i) (- t 1))))
+                           (si-cur (+ 1.0 (vector-ref (vector-ref twr-vecs i) t)))
+                           (ri (if (> si-prev 1e-12) (- (/ si-cur si-prev) 1.0) 0.0)))
+                      (vector-set! contribs i (+ (vector-ref contribs i) (* at wi ri)))
+                      (vector-set! w-sums i (+ (vector-ref w-sums i) wi)))
+                    (loop-i (1+ i)))))
+              (loop-t (1+ t))))
+          (let* ((end-sum
+                  (let ls ((i 0) (s 0.0))
+                    (if (>= i n) s
+                        (ls (1+ i) (+ s (max 0.0 (vector-ref (vector-ref val-vecs i) m)))))))
+                 (profits-vec (list->vector (map exact->inexact sleeve-profits)))
+                 (names-vec (list->vector sleeve-names))
+                 (sleeve-alists
+                  (map
+                   (lambda (i)
+                     (let* ((svec (vector-ref twr-vecs i))
+                            (stwr (- (/ (+ 1.0 (vector-ref svec m))
+                                        (max 1e-12 (+ 1.0 (vector-ref svec 0))))
+                                     1.0))
+                            (avg-w (/ (vector-ref w-sums i) m))
+                            (end-w (if (> end-sum 1e-9)
+                                       (/ (max 0.0 (vector-ref (vector-ref val-vecs i) m)) end-sum)
+                                       0.0))
+                            (c (vector-ref contribs i))
+                            (share (if (> (abs tot-ret) 1e-6) (/ c tot-ret) #f)))
+                       `((name . ,(vector-ref names-vec i))
+                         (avgWeight . ,avg-w)
+                         (endWeight . ,end-w)
+                         (sleeveTwr . ,stwr)
+                         (contribution . ,c)
+                         (shareOfReturn . ,share)
+                         (profit . ,(vector-ref profits-vec i)))))
+                   (iota n)))
+                 (contrib-sum (let ls ((i 0) (s 0.0))
+                                (if (>= i n) s (ls (1+ i) (+ s (vector-ref contribs i))))))
+                 (residual (- tot-ret contrib-sum))
+                 (tot-profit (fold + 0.0 sleeve-profits)))
+            `((sleeves . ,sleeve-alists)
+              (totalReturn . ,tot-ret)
+              (contribSum . ,contrib-sum)
+              (residual . ,residual)
+              (totalProfit . ,tot-profit)))))))

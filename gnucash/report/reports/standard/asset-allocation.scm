@@ -3675,6 +3675,11 @@
                               total-end-val contrib-cash contrib-min-order
                               contrib-strategy opt-res macro-tree-data))))
 
+                  (when (and (not (eq? export-type 'csv))
+                             (pair? active-macro-nodes)
+                             (not (string-null? (string-trim-both (or macro-classes-str "")))))
+                    (gnc:save-book-macro-classes! root macro-classes-str alloc-str))
+
                   ;; 1. Interactive recursive drill-down Pie Chart (Actual + Target dual rings, Account Tree + Macro Classes)
                   (when show-pie-chart?
                     (let* ((account-pie-tree

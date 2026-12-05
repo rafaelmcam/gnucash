@@ -59,6 +59,7 @@
 (define optname-price-source (N_ "Price Source"))
 
 (define optname-accounts (N_ "Accounts"))
+(define optname-group-by-macros (N_ "Group by Asset Allocation Macro Classes"))
 (define optname-levels (N_ "Levels of Subaccounts"))
 (define optname-return-accounts (N_ "Income/Expense Accounts in Return"))
 
@@ -69,6 +70,7 @@
 (define optname-show-drawdown (N_ "Show drawdown chart"))
 (define optname-rolling-window (N_ "Rolling return window"))
 (define optname-show-heatmap (N_ "Show monthly returns heatmap"))
+(define optname-show-attribution (N_ "Show return attribution"))
 (define optname-plot-width (N_ "Plot Width"))
 (define optname-plot-height (N_ "Plot Height"))
 (define optname-line-width (N_ "Line Width"))
@@ -114,6 +116,12 @@
        investment-account-types
        (gnc-account-get-descendants-sorted (gnc-get-current-root-account)))
       investment-account-types)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-accounts optname-group-by-macros
+      "b"
+      (N_ "Group and compare Time-Weighted Return curves by the Macro Classes configured in the Asset Allocation report.")
+      #f)
 
     (gnc:options-add-account-levels!
      options gnc:pagename-accounts optname-levels "c"
@@ -168,6 +176,12 @@
       gnc:pagename-display optname-show-heatmap
       "c4"
       (N_ "Display a monthly calendar-year returns heatmap table (available on Monthly or finer step sizes).")
+      #t)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-attribution
+      "c5"
+      (N_ "Decompose the consolidated portfolio return across accounts or macro classes using Carino multi-period attribution (requires 2 or more series).")
       #t)
 
     (gnc:options-add-plot-size!
@@ -512,6 +526,21 @@
            cell "td" 'attribute (list "style" (string-append base-css colors-css)))
           cell))))
 
+(define (irc-attrib-signed-pct-cell val)
+  (if (not (irc-valid-real? val))
+      (gnc:make-html-table-cell/markup "number-cell" "—")
+      (let* ((pct (* 100.0 val))
+             (clean (if (< (abs pct) 0.005) 0.0 pct))
+             (sign (if (> clean 0.0) "+" ""))
+             (color (cond ((> clean 0.005) "#114b1f")
+                          ((< clean -0.005) "#7a111a")
+                          (else "#333333")))
+             (cell (gnc:make-html-table-cell (format #f "~a~,2f%" sign clean))))
+        (gnc:html-table-cell-set-style!
+         cell "td" 'attribute
+         (list "style" (format #f "text-align:right;font-weight:bold;color:~a;" color)))
+        cell)))
+
 (define (investment-return-renderer report-obj export-type)
 
   (define (get-option section name)
@@ -530,6 +559,7 @@
          (report-title (get-option gnc:pagename-general gnc:optname-reportname))
 
          (accounts (get-option gnc:pagename-accounts optname-accounts))
+         (group-by-macros? (get-option gnc:pagename-accounts optname-group-by-macros))
          (account-levels (get-option gnc:pagename-accounts optname-levels))
          (return-accounts (get-option gnc:pagename-accounts optname-return-accounts))
 
@@ -540,6 +570,7 @@
          (show-drawdown? (get-option gnc:pagename-display optname-show-drawdown))
          (rolling-window (get-option gnc:pagename-display optname-rolling-window))
          (show-heatmap? (get-option gnc:pagename-display optname-show-heatmap))
+         (show-attribution? (get-option gnc:pagename-display optname-show-attribution))
          (height (get-option gnc:pagename-display optname-plot-height))
          (width (get-option gnc:pagename-display optname-plot-width))
          (line-width (get-option gnc:pagename-display optname-line-width))
@@ -576,6 +607,19 @@
                  custom-tickers))
            (lambda (a b) (string=? (cadr a) (cadr b)))))
 
+         (root-acct (gnc-get-current-root-account))
+         (saved-macros (and group-by-macros?
+                            (gnc:load-book-macro-classes root-acct)))
+         (macro-groups (if saved-macros
+                           (gnc:resolve-macro-class-account-groups
+                            root-acct
+                            (car saved-macros)
+                            (cdr saved-macros)
+                            investment-account-types)
+                           '()))
+         (macro-grouping-active? (and group-by-macros? (pair? macro-groups)))
+         (macro-fallback? (and group-by-macros? (null? macro-groups)))
+
          (document (gnc:make-html-document))
          (chart (gnc:make-html-chart)))
 
@@ -594,7 +638,7 @@
       (if show-fullname? gnc-account-get-full-name xaccAccountGetName))
 
     (cond
-     ((and (null? accounts) (null? enabled-benchmarks))
+     ((and (not macro-grouping-active?) (null? accounts) (null? enabled-benchmarks))
       (gnc:html-document-add-object!
        document
        (gnc:html-make-no-account-warning
@@ -610,9 +654,11 @@
 
      (else
       (let* ((all-candidate-accounts
-              (if (null? accounts)
-                  '()
-                  (gnc-accounts-and-all-descendants accounts)))
+              (if macro-grouping-active?
+                  (delete-duplicates (append-map cdr macro-groups) equal?)
+                  (if (null? accounts)
+                      '()
+                      (gnc-accounts-and-all-descendants accounts))))
              (commodity-list (gnc:accounts-get-commodities
                               all-candidate-accounts
                               report-currency))
@@ -887,12 +933,18 @@
                                (if (> (abs vn) 1e-9)
                                    (list (cons tn vn))
                                    '())))
+                             (values-at-dates
+                              (map (lambda (d)
+                                     (exact->inexact
+                                      (or (hashv-ref val-by-date d) 0.0)))
+                                   dates-list))
                              (xirr (gnc:compute-xirr xirr-cfs)))
                         (cons twr-series
                               `((v0 . ,v0)
                                 (vn . ,vn)
                                 (net-invested . ,net-invested)
                                 (total-profit . ,total-profit)
+                                (values-at-dates . ,values-at-dates)
                                 (xirr . ,xirr)
                                 (xirr-cfs . ,xirr-cfs))))))))))
 
@@ -950,23 +1002,36 @@
         (gnc:report-percent-done 15)
         (set! work-to-do (count-accounts 1 topl-accounts))
         (let* ((series-entries
-                (if (null? accounts)
-                    '()
-                    (map (lambda (e)
-                           (list 'account (car e) (acct->name (car e))
-                                 (caddr e) (cadr e) (cadddr e)))
-                         (traverse-accounts 1 topl-accounts))))
+                (cond
+                 (macro-grouping-active?
+                  (filter-map
+                   (lambda (mg)
+                     (let* ((mname (car mg))
+                            (maccts (cdr mg))
+                            (bundle (compute-twr-series maccts)))
+                       (and bundle
+                            (list 'macro #f mname (car bundle) maccts (cdr bundle)))))
+                   macro-groups))
+                 ((null? accounts) '())
+                 (else
+                  (map (lambda (e)
+                         (list 'account (car e) (acct->name (car e))
+                               (caddr e) (cadr e) (cadddr e)))
+                       (traverse-accounts 1 topl-accounts)))))
+               (total-accts
+                (if (> (length series-entries) 1)
+                    (delete-duplicates
+                     (append-map (cut list-ref <> 4) series-entries)
+                     equal?)
+                    '()))
+               (raw-total-bundle
+                (and (pair? total-accts)
+                     (compute-twr-series total-accts)))
                (portfolio-entries
-                (if (and show-total? (> (length series-entries) 1))
-                    (let* ((total-accts (delete-duplicates
-                                         (append-map (cut list-ref <> 4) series-entries)
-                                         equal?))
-                           (total-bundle (compute-twr-series total-accts)))
-                      (if total-bundle
-                          (append series-entries
-                                  (list (list 'total #f (G_ "Total Portfolio")
-                                              (car total-bundle) total-accts (cdr total-bundle))))
-                          series-entries))
+                (if (and show-total? raw-total-bundle)
+                    (append series-entries
+                            (list (list 'total #f (G_ "Total Portfolio")
+                                        (car raw-total-bundle) total-accts (cdr raw-total-bundle))))
                     series-entries))
                (missing-benchmarks '())
                (benchmark-entries
@@ -1035,6 +1100,15 @@
                          (if real-return? (list "IPCA") '()))
                  string=?)))
           (gnc:report-percent-done 85)
+
+          (when (and macro-fallback? (not (eq? export-type 'csv)))
+            (gnc:html-document-add-object!
+             document
+             (gnc:make-html-text
+              (gnc:html-markup/attr
+               "div"
+               "style='margin-bottom:8px;padding:6px 10px;background:#fff8e1;border:1px solid #ffe082;border-radius:4px;font-size:0.9em;color:#5d4037;'"
+               (G_ "No Asset Allocation Macro Classes found for this book. Open and configure the Asset Allocation report first - displaying selected accounts instead.")))))
 
           (when (and (pair? banner-benchmarks) (not (eq? export-type 'csv)))
             (let* ((fetch-specs banner-benchmarks)
@@ -1526,6 +1600,128 @@
                             (append (list yr-cell) m-cells (list ann-cell) extra-cells))))
                        hm-matrix)
                       (gnc:html-document-add-object! document hm-table)))))
+
+              (when (and show-attribution?
+                         (not (eq? export-type 'csv))
+                         raw-total-bundle)
+                (let* ((sleeve-entries
+                        (filter (lambda (e) (memq (car e) '(account macro)))
+                                all-data))
+                       (eff-total-twr
+                        (let ((raw-twr (car raw-total-bundle)))
+                          (if real-active?
+                              (gnc:deflate-twr-series raw-twr ipca-series)
+                              raw-twr)))
+                       (attrib-res
+                        (and (>= (length sleeve-entries) 2)
+                             (gnc:compute-return-attribution
+                              (map caddr sleeve-entries)
+                              (map cadddr sleeve-entries)
+                              (map (lambda (e)
+                                     (or (assoc-ref (list-ref e 5) 'values-at-dates)
+                                         (make-list (length dates-list) 0.0)))
+                                   sleeve-entries)
+                              (map (lambda (e)
+                                     (or (assoc-ref (list-ref e 5) 'total-profit) 0.0))
+                                   sleeve-entries)
+                              eff-total-twr))))
+                  (when attrib-res
+                    (let* ((sleeves (assoc-ref attrib-res 'sleeves))
+                           (tot-ret (assoc-ref attrib-res 'totalReturn))
+                           (residual (assoc-ref attrib-res 'residual))
+                           (tot-profit (assoc-ref attrib-res 'totalProfit))
+                           (atbl (gnc:make-html-table))
+                           (sleeve-col-title
+                            (if macro-grouping-active?
+                                (G_ "Macro Class")
+                                (G_ "Account"))))
+                      (gnc:html-document-add-object!
+                       document
+                       (gnc:make-html-text
+                        (gnc:html-markup/attr
+                         "h3"
+                         "style='margin-top:16px;margin-bottom:6px;'"
+                         (format #f (G_ "Performance Attribution (Return Contribution)~a")
+                                 (if real-active? (G_ " (Real / IPCA)") "")))))
+                      (gnc:html-table-set-style!
+                       atbl "table"
+                       'attribute (list "id" "return-attribution-table")
+                       'attribute (list "border" 0)
+                       'attribute (list "cellspacing" 0)
+                       'attribute (list "cellpadding" 5)
+                       'attribute (list "style" "border-collapse:collapse;font-size:0.92em;margin-bottom:6px;width:100%;"))
+                      (gnc:html-table-set-col-headers!
+                       atbl
+                       (list sleeve-col-title
+                             (G_ "Avg Weight")
+                             (G_ "End Weight")
+                             (G_ "Sleeve TWR")
+                             (G_ "Return Contribution")
+                             (G_ "Share of Return")
+                             (G_ "Total Profit")))
+                      (for-each
+                       (lambda (sl)
+                         (let* ((sname (assoc-ref sl 'name))
+                                (avg-w (assoc-ref sl 'avgWeight))
+                                (end-w (assoc-ref sl 'endWeight))
+                                (stwr (assoc-ref sl 'sleeveTwr))
+                                (contrib (assoc-ref sl 'contribution))
+                                (share (assoc-ref sl 'shareOfReturn))
+                                (profit (assoc-ref sl 'profit)))
+                           (gnc:html-table-append-row!
+                            atbl
+                            (list
+                             (gnc:make-html-table-cell/markup "text-cell" sname)
+                             (gnc:make-html-table-cell/markup "number-cell" (irc-fmt-pct avg-w #f))
+                             (gnc:make-html-table-cell/markup "number-cell" (irc-fmt-pct end-w #f))
+                             (gnc:make-html-table-cell/markup "number-cell" (irc-fmt-pct stwr #f))
+                             (irc-attrib-signed-pct-cell contrib)
+                             (gnc:make-html-table-cell/markup "number-cell" (irc-fmt-pct share #f))
+                             (gnc:make-html-table-cell/markup
+                              "number-cell"
+                              (irc-float->monetary report-currency profit))))))
+                       sleeves)
+                      (when (>= (abs residual) 0.0005)
+                        (let ((res-share (if (> (abs tot-ret) 1e-6)
+                                             (/ residual tot-ret)
+                                             #f)))
+                          (gnc:html-table-append-row!
+                           atbl
+                           (list
+                            (gnc:make-html-table-cell/markup
+                             "text-cell" (G_ "Intra-period Timing"))
+                            (gnc:make-html-table-cell/markup "number-cell" "—")
+                            (gnc:make-html-table-cell/markup "number-cell" "—")
+                            (gnc:make-html-table-cell/markup "number-cell" "—")
+                            (irc-attrib-signed-pct-cell residual)
+                            (gnc:make-html-table-cell/markup
+                             "number-cell" (irc-fmt-pct res-share #f))
+                            (gnc:make-html-table-cell/markup "number-cell" "—")))))
+                      (gnc:html-table-append-row/markup!
+                       atbl "grand-total"
+                       (list
+                        (gnc:make-html-table-cell/markup
+                         "total-label-cell" (G_ "Total Portfolio"))
+                        (gnc:make-html-table-cell/markup "total-number-cell" "100.00%")
+                        (gnc:make-html-table-cell/markup "total-number-cell" "100.00%")
+                        (gnc:make-html-table-cell/markup
+                         "total-number-cell" (irc-fmt-pct tot-ret #f))
+                        (gnc:make-html-table-cell/markup
+                         "total-number-cell" (irc-fmt-pct tot-ret #f))
+                        (gnc:make-html-table-cell/markup
+                         "total-number-cell"
+                         (if (> (abs tot-ret) 1e-6) "100.00%" "—"))
+                        (gnc:make-html-table-cell/markup
+                         "total-number-cell"
+                         (irc-float->monetary report-currency tot-profit))))
+                      (gnc:html-document-add-object! document atbl)
+                      (gnc:html-document-add-object!
+                       document
+                       (gnc:make-html-text
+                        (gnc:html-markup/attr
+                         "div"
+                         "style='font-size:0.84em;color:#555555;margin-bottom:12px;'"
+                         (G_ "Multi-period additive attribution computed using Carino (1999) logarithmic linking over evaluation intervals."))))))))
 
               (when (eq? export-type 'csv)
                 (gnc:html-document-set-export-string

@@ -26,6 +26,7 @@
 (use-modules (gnucash report))
 (use-modules (gnucash report stylesheets plain))
 (use-modules (gnucash reports standard investment-return-chart))
+(use-modules (gnucash reports standard asset-allocation))
 (use-modules (gnucash reports portfolio-opt))
 (use-modules (srfi srfi-1))
 (use-modules (srfi srfi-64))
@@ -62,6 +63,8 @@
   (phase2-summary-and-drawdown-report-test)
   (phase3-math-unit-test)
   (phase3-ipca-rolling-heatmap-report-test)
+  (phase5-attribution-unit-test)
+  (phase5-macro-grouping-and-attribution-report-test)
   (test-end "test-investment-return-chart"))
 
 (define (set-option! options section name value)
@@ -1789,4 +1792,203 @@
                     "12.65%" (list-ref row-stk 1))
                   (test-assert "Real 2020 heatmap Jan < nominal 1.00% (~0.50%)"
                     (string=? (list-ref hm-2020-real 1) "0.50%")))))))))
+    (teardown)))
+
+(define (phase5-attribution-unit-test)
+  (test-group "phase5-attribution-unit"
+    ;; Analytical 2-sleeve, 2-period Carino attribution:
+    ;; Sleeve A: 600 -> 660 (+10%) -> 660 (0%), TWR = +10%, Profit = 60
+    ;; Sleeve B: 400 -> 400 (0%) -> 440 (+10%), TWR = +10%, Profit = 40
+    ;; Total:    1000 -> 1060 (+6.00%) -> 1100 (+3.773585% step, +10.00% cum)
+    (let* ((twr-a '(0.0 0.10 0.10))
+           (twr-b '(0.0 0.00 0.10))
+           (twr-p '(0.0 0.06 0.10))
+           (val-a '(600.0 660.0 660.0))
+           (val-b '(400.0 400.0 440.0))
+           (res (gnc:compute-return-attribution
+                 '("Equities" "Bonds")
+                 (list twr-a twr-b)
+                 (list val-a val-b)
+                 '(60.0 40.0)
+                 twr-p)))
+      (test-assert "Carino attribution result is returned" res)
+      (let* ((sleeves (assoc-ref res 'sleeves))
+             (sa (car sleeves))
+             (sb (cadr sleeves))
+             (ca (assoc-ref sa 'contribution))
+             (cb (assoc-ref sb 'contribution))
+             (resid (assoc-ref res 'residual))
+             (tot (assoc-ref res 'totalReturn))
+             (tot-p (assoc-ref res 'totalProfit)))
+        (test-assert "Carino contributions sum exactly to 10.00% total return"
+          (approx=? (+ ca cb) tot 1e-9))
+        (test-assert "Carino residual is 0"
+          (approx=? resid 0.0 1e-9))
+        (test-assert "Total profit is $100"
+          (approx=? tot-p 100.0 1e-9))
+        ;; Equities weight is ~60% (t=1: 0.60 * 0.10), Bonds weight at t=2 is 400/1060
+        (test-assert "Equities contribution ~= +6.11%"
+          (and (> ca 0.060) (< ca 0.063)))
+        (test-assert "Bonds contribution ~= +3.89%"
+          (and (> cb 0.037) (< cb 0.040)))
+        (test-assert "End weights match 660/1100=60% and 440/1100=40%"
+          (and (approx=? (assoc-ref sa 'endWeight) 0.60 1e-9)
+               (approx=? (assoc-ref sb 'endWeight) 0.40 1e-9)))))
+
+    ;; Single sleeve returns #f
+    (test-equal "Attribution with < 2 sleeves returns #f"
+      #f
+      (gnc:compute-return-attribution
+       '("OnlyOne") '((0.0 0.10)) '((100.0 110.0)) '(10.0) '(0.0 0.10)))))
+
+(define (phase5-macro-grouping-and-attribution-report-test)
+  (test-group-with-cleanup "phase5-macro-grouping-and-attribution-report"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (USD (gnc-default-report-currency))
+           (comm-table (gnc-commodity-table-get-table book))
+           (STKA (gnc-commodity-new book "StockA" "B3" "STKA" "" 1))
+           (STKB (gnc-commodity-new book "StockB" "B3" "STKB" "" 1))
+           (BOND (gnc-commodity-new book "BondC"  "B3" "BNDC" "" 1))
+           (structure
+            (list "Root" (list (cons 'type ACCT-TYPE-ASSET))
+                  (list "Bank" (list (cons 'type ACCT-TYPE-BANK)))
+                  (list "StocksA" (list (cons 'type ACCT-TYPE-STOCK)))
+                  (list "StocksB" (list (cons 'type ACCT-TYPE-STOCK)))
+                  (list "Bonds" (list (cons 'type ACCT-TYPE-STOCK)))
+                  (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY)))))
+           (account-alist (env-create-account-structure-alist env structure))
+           (root (gnc-get-current-root-account))
+           (bank (cdr (assoc "Bank" account-alist)))
+           (stka (cdr (assoc "StocksA" account-alist)))
+           (stkb (cdr (assoc "StocksB" account-alist)))
+           (bonds (cdr (assoc "Bonds" account-alist)))
+           (equity (cdr (assoc "Equity" account-alist)))
+           (cache-file (string-append (gnc:macro-classes-cache-dir) "/"
+                                      (gncAccountGetGUID root) ".json")))
+      (gnc-commodity-table-insert comm-table STKA)
+      (gnc-commodity-table-insert comm-table STKB)
+      (gnc-commodity-table-insert comm-table BOND)
+      (xaccAccountSetCommodity stka STKA)
+      (xaccAccountSetCommodity stkb STKB)
+      (xaccAccountSetCommodity bonds BOND)
+      (env-transfer env 01 01 2020 equity bank 10000)
+
+      ;; Purchase initial positions on 2020-01-01:
+      ;; StocksA: $400 (4 shares @ 100), StocksB: $200 (2 shares @ 100), Bonds: $400 (4 shares @ 100)
+      (env-create-multisplit-transaction
+       env 01 01 2020
+       (list (vector bank -400 -400) (vector stka 400 4)) #:pricedb? #f)
+      (env-create-multisplit-transaction
+       env 01 01 2020
+       (list (vector bank -200 -200) (vector stkb 200 2)) #:pricedb? #f)
+      (env-create-multisplit-transaction
+       env 01 01 2020
+       (list (vector bank -400 -400) (vector bonds 400 4)) #:pricedb? #f)
+
+      (gnc-pricedb-create USD STKA  (gnc-dmy2time64 01 01 2020) 100)
+      (gnc-pricedb-create USD STKB  (gnc-dmy2time64 01 01 2020) 100)
+      (gnc-pricedb-create USD BOND  (gnc-dmy2time64 01 01 2020) 100)
+      ;; Month 1 (2020-02-01): Equities +10% (440 + 220 = 660), Bonds 0% (400) -> Port 1060 (+6.00%)
+      (gnc-pricedb-create USD STKA  (gnc-dmy2time64 01 02 2020) 110)
+      (gnc-pricedb-create USD STKB  (gnc-dmy2time64 01 02 2020) 110)
+      (gnc-pricedb-create USD BOND  (gnc-dmy2time64 01 02 2020) 100)
+      ;; Month 2 (2020-03-01): Equities 0% (660), Bonds +10% (440) -> Port 1100 (+10.00%)
+      (gnc-pricedb-create USD STKA  (gnc-dmy2time64 01 03 2020) 110)
+      (gnc-pricedb-create USD STKB  (gnc-dmy2time64 01 03 2020) 110)
+      (gnc-pricedb-create USD BOND  (gnc-dmy2time64 01 03 2020) 110)
+
+      ;; Step A: Run Asset Allocation report with Macro Classes Equities & FixedIncome so config persists
+      (let ((aa-opts (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! aa-opts "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2020)))
+        (set-option! aa-opts "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 01 03 2020)))
+        (set-option! aa-opts "General" "Step Size" 'MonthDelta)
+        (set-option! aa-opts "General" "Price Source" 'pricedb-before)
+        (set-option! aa-opts "Macro Classes" "Macro Classes"
+                     "Equities=60.00;FixedIncome=40.00")
+        (set-option! aa-opts "Allocation" "Target Allocations"
+                     (string-append
+                      (format #f "~a=40.00|Equities;" (gncAccountGetGUID stka))
+                      (format #f "~a=20.00|Equities;" (gncAccountGetGUID stkb))
+                      (format #f "~a=40.00|FixedIncome" (gncAccountGetGUID bonds))))
+        (test-assert "Asset Allocation renders and persists Macro Classes for book"
+          (gnc:options->sxml asset-allocation-uuid aa-opts
+                             "test-investment-return-chart" "phase5-aa-save"
+                             #:strip-tag "script")))
+
+      ;; Step B: Run Investment Return Chart with Group by Asset Allocation Macro Classes = #t
+      (let ((options (gnc:make-report-options investment-return-chart-uuid)))
+        (set-option! options gnc:pagename-general "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2020)))
+        (set-option! options gnc:pagename-general "End Date"
+                     (cons 'absolute (gnc-dmy2time64 01 03 2020)))
+        (set-option! options gnc:pagename-general "Step Size" 'MonthDelta)
+        (set-option! options gnc:pagename-general "Price Source" 'pricedb-before)
+        (set-option! options gnc:pagename-accounts "Accounts" (list stka stkb bonds))
+        (set-option! options gnc:pagename-accounts "Group by Asset Allocation Macro Classes" #t)
+        (set-option! options gnc:pagename-accounts "Levels of Subaccounts" 'all)
+        (set-option! options gnc:pagename-display "Show table" #f)
+        (set-option! options gnc:pagename-display "Show Consolidated Portfolio" #t)
+        (set-option! options gnc:pagename-display "Show risk and return summary" #t)
+        (set-option! options gnc:pagename-display "Show monthly returns heatmap" #f)
+        (set-option! options gnc:pagename-display "Show return attribution" #t)
+
+        (let* ((sxml (gnc:options->sxml investment-return-chart-uuid options
+                                       "test-investment-return-chart" "phase5-macro-attrib"
+                                       #:strip-tag "script"))
+               (sum-headers (sxml->table-row-col sxml 1 0 #f))
+               (sum-row1 (sxml->table-row-col sxml 1 1 #f))
+               (sum-row2 (sxml->table-row-col sxml 1 2 #f))
+               (sum-row3 (sxml->table-row-col sxml 1 3 #f))
+               (attr-tbls ((sxpath '(// (table (@ (equal? (id "return-attribution-table"))))))
+                           sxml))
+               (attr-headers (sxml->table-row-col sxml 2 0 #f))
+               (attr-r1 (sxml->table-row-col sxml 2 1 #f))
+               (attr-r2 (sxml->table-row-col sxml 2 2 #f))
+               (attr-tot (sxml->table-row-col sxml 2 -1 #f)))
+          (test-equal "Summary table shows Equities, FixedIncome, Total Portfolio"
+            '("Equities" "FixedIncome" "Total Portfolio")
+            (list (car sum-row1) (car sum-row2) (car sum-row3)))
+          (test-equal "Equities Macro TWR is 10.00%" "10.00%" (cadr sum-row1))
+          (test-equal "FixedIncome Macro TWR is 10.00%" "10.00%" (cadr sum-row2))
+          (test-equal "Total Portfolio TWR is 10.00%" "10.00%" (cadr sum-row3))
+          (test-equal "Renders #return-attribution-table" 1 (length attr-tbls))
+          (test-equal "Attribution table first column header is Macro Class"
+            "Macro Class" (car attr-headers))
+          (test-equal "Attribution lists Equities & FixedIncome & Total Portfolio"
+            '("Equities" "FixedIncome" "Total Portfolio")
+            (list (car attr-r1) (car attr-r2) (car attr-tot)))
+          (test-equal "Attribution Equities end weight is 60.00%" "60.00%" (list-ref attr-r1 2))
+          (test-equal "Attribution Equities contribution is +6.11%" "+6.11%" (list-ref attr-r1 4))
+          (test-equal "Attribution FixedIncome contribution is +3.89%" "+3.89%" (list-ref attr-r2 4))
+          (test-equal "Attribution Total Portfolio contribution matches 10.00%"
+            "10.00%" (list-ref attr-tot 4)))
+
+        ;; Disabling Show return attribution removes #return-attribution-table
+        (set-option! options gnc:pagename-display "Show return attribution" #f)
+        (let* ((sxml-noattr (gnc:options->sxml investment-return-chart-uuid options
+                                              "test-investment-return-chart" "phase5-no-attrib"
+                                              #:strip-tag "script"))
+               (attr-tbls ((sxpath '(// (table (@ (equal? (id "return-attribution-table"))))))
+                           sxml-noattr)))
+          (test-equal "Disabling Show return attribution removes table" 0 (length attr-tbls)))
+
+        ;; Disabling Macro grouping reverts to individual account sleeves (Account attribution)
+        (set-option! options gnc:pagename-accounts "Group by Asset Allocation Macro Classes" #f)
+        (set-option! options gnc:pagename-display "Show return attribution" #t)
+        (let* ((sxml-acct (gnc:options->sxml investment-return-chart-uuid options
+                                            "test-investment-return-chart" "phase5-acct-attrib"
+                                            #:strip-tag "script"))
+               (attr-headers (sxml->table-row-col sxml-acct 2 0 #f))
+               (attr-r1 (sxml->table-row-col sxml-acct 2 1 #f))
+               (attr-r2 (sxml->table-row-col sxml-acct 2 2 #f))
+               (attr-r3 (sxml->table-row-col sxml-acct 2 3 #f)))
+          (test-equal "Unchecked Macro grouping sets Attribution header to Account"
+            "Account" (car attr-headers))
+          (test-equal "Account attribution covers Bonds, StocksA, StocksB"
+            '("Bonds" "StocksA" "StocksB")
+            (list (car attr-r1) (car attr-r2) (car attr-r3)))))
+      (when (file-exists? cache-file) (delete-file cache-file)))
     (teardown)))
