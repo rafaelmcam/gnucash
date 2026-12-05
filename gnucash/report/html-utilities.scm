@@ -36,6 +36,7 @@
 (use-modules (gnucash report html-table))
 (use-modules (ice-9 match))
 (use-modules (web uri))
+(use-modules (gnucash json parser))
 
 (export gnc:html-make-empty-cell)
 (export gnc:html-make-empty-cells)
@@ -46,6 +47,7 @@
 (export gnc:report-anchor-text)
 (export gnc:make-report-anchor)
 (export gnc:make-report-action-anchor)
+(export gnc:report-apply-live-options-json)
 (export gnc:html-account-anchor)
 (export gnc:html-split-anchor)
 (export gnc:html-transaction-anchor)
@@ -207,6 +209,41 @@
          (gnc:report-set-dirty?! src-report #t)
          src-id)))
       (_ (gnc:error "invalid src-id " src-id " id " id) #f))))
+
+(define (gnc:report-apply-live-options-json json-str)
+  (and (string? json-str)
+       (catch #t
+         (lambda ()
+           (let* ((parsed (json-string->scm json-str))
+                  (report-id (and (list? parsed) (assoc-ref parsed "reportId")))
+                  (report (and (integer? report-id) (gnc-report-find report-id)))
+                  (raw-updates (and report (assoc-ref parsed "updates")))
+                  (updates (cond
+                            ((vector? raw-updates) (vector->list raw-updates))
+                            ((list? raw-updates) raw-updates)
+                            (else '()))))
+             (if (and report (not (null? updates)))
+                 (let* ((options (gnc:report-options report))
+                        (db (gnc:optiondb options))
+                        (applied? #f))
+                   (for-each
+                    (lambda (u)
+                      (when (list? u)
+                        (let ((section (assoc-ref u "section"))
+                              (name (assoc-ref u "name"))
+                              (val-pair (assoc "value" u)))
+                          (when (and (string? section)
+                                     (string? name)
+                                     val-pair
+                                     (gnc-lookup-option db section name))
+                            (gnc-set-option db section name (cdr val-pair))
+                            (set! applied? #t)))))
+                    updates)
+                   (when applied?
+                     (gnc:report-set-needs-save?! report #t))
+                   applied?)
+                 #f)))
+         (lambda _ #f))))
 
 ;; returns the account name as html-text and anchor to the register.
 (define (gnc:html-account-anchor acct)

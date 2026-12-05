@@ -22,6 +22,7 @@
 (use-modules (gnucash core-utils))
 (use-modules (gnucash engine))
 (use-modules (gnucash app-utils))
+(use-modules (gnucash json builder))
 (use-modules (gnucash json parser))
 (use-modules (gnucash report))
 (use-modules (gnucash report stylesheets plain))
@@ -52,6 +53,7 @@
   (portfolio-optimization-test)
   (contribution-allocator-test)
   (phase4-robust-opt-and-drift-test)
+  (live-options-persistence-test)
   (csv-export-test)
   (test-end "test-asset-allocation"))
 
@@ -1845,4 +1847,163 @@
             (not (find (lambda (d)
                          (equal? (assoc-ref d "label") "Portfolio Drift (Turnover %)"))
                        line-ds-sm))))))
+    (teardown)))
+
+(define (live-options-persistence-test)
+  (test-group "Live HTML options persistence for Save Config"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "Stocks")
+                            (list "Bonds")
+                            (list "Income" (list (cons 'type ACCT-TYPE-INCOME)))
+                            (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (st-acct (cdr (assoc "Stocks" accounts)))
+           (bd-acct (cdr (assoc "Bonds" accounts)))
+           (inc-acct (cdr (assoc "Income" accounts)))
+           (equity (cdr (assoc "Equity" accounts))))
+      (env-transfer env 02 01 2025 equity st-acct 500)
+      (env-transfer env 02 01 2025 equity bd-acct 500)
+      (env-transfer env 15 02 2025 inc-acct st-acct 30)
+      (env-transfer env 15 02 2025 inc-acct bd-acct 5)
+      (env-transfer env 15 03 2025 st-acct inc-acct 15)
+      (env-transfer env 15 03 2025 inc-acct bd-acct 8)
+      (env-transfer env 15 04 2025 inc-acct st-acct 40)
+      (env-transfer env 15 04 2025 inc-acct bd-acct 4)
+      (env-transfer env 15 05 2025 inc-acct st-acct 10)
+      (env-transfer env 15 05 2025 inc-acct bd-acct 6)
+
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 05 2025)))
+        (set-option! options "General" "Step Size" 'MonthDelta)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec (alloc-macro-pair st-acct 40.0 "Stocks")
+                                 (alloc-macro-pair bd-acct 60.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes" "Stocks=40.00;Fixed=60.00")
+
+        (let* ((rid (gnc:make-report asset-allocation-uuid options))
+               (report-obj (gnc-report-find rid))
+               (db (gnc:optiondb (gnc:report-options report-obj)))
+               (html-init (gnc:report-render-html report-obj #t))
+               (contrib-init (extract-contrib-data-json html-init))
+               (opt-init (extract-opt-data-json html-init)))
+          (test-equal "Initial Contribution Target Source defaults to configured"
+            'configured
+            (gnc-optiondb-lookup-value (gnc:report-options report-obj)
+                                       "Allocation" "Contribution Target Source"))
+          (test-assert "Rendered HTML includes WebKit gncReportOption sync hook"
+            (and (string? html-init)
+                 (string-contains html-init "gncReportOption")))
+          (test-equal "Initial contribution JSON carries reportId and configured target source"
+            rid (assoc-ref contrib-init "reportId"))
+          (test-equal "Initial targetSource in contrib JSON is configured"
+            "configured" (assoc-ref contrib-init "initialTargetSource"))
+          (test-equal "Initial optimization JSON carries reportId"
+            rid (assoc-ref opt-init "reportId"))
+          (test-equal "Initial optimization JSON carries both macroSpecs"
+            2 (vector-length (assoc-ref opt-init "macroSpecs")))
+
+          ;; Clear needs-save before testing invalid and valid live-option updates
+          (gnc:report-set-needs-save?! report-obj #f)
+          (test-assert "Malformed JSON safely returns #f without marking needs-save"
+            (and (not (gnc:report-apply-live-options-json "{not-json"))
+                 (not (gnc:report-needs-save? report-obj))))
+          (test-assert "Unknown reportId safely returns #f"
+            (not (gnc:report-apply-live-options-json
+                  (scm->json-string
+                   `((reportId . 999999)
+                     (updates . #(((section . "Allocation")
+                                   (name . "Contribution Cash Amount")
+                                   (value . 500.0)))))))))
+
+          ;; Apply updates for all 7 interactive fields
+          (let ((payload
+                 (scm->json-string
+                  `((reportId . ,rid)
+                    (updates . #(((section . "Allocation")
+                                  (name . "Rebalance Band (% pts)")
+                                  (value . 3.5))
+                                 ((section . "Allocation")
+                                  (name . "Rebalance Band (% of Target)")
+                                  (value . 12.5))
+                                 ((section . "Allocation")
+                                  (name . "Contribution Cash Amount")
+                                  (value . 2500.0))
+                                 ((section . "Allocation")
+                                  (name . "Contribution Minimum Order")
+                                  (value . 300.0))
+                                 ((section . "Allocation")
+                                  (name . "Contribution Strategy")
+                                  (value . "waterfill-l2"))
+                                 ((section . "Allocation")
+                                  (name . "Contribution Target Source")
+                                  (value . "min-variance"))
+                                 ((section . "Macro Classes")
+                                  (name . "Macro Classes")
+                                  (value . "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0"))))))))
+            (test-assert "gnc:report-apply-live-options-json succeeds"
+              (gnc:report-apply-live-options-json payload))
+            (test-assert "Report marked needs-save after live JS option sync"
+              (gnc:report-needs-save? report-obj))
+
+            ;; Verify GncOptionDB reflects all 7 updated options
+            (let ((ropts (gnc:report-options report-obj)))
+              (test-assert "Band +-pp persisted"
+                (< (abs (- (gnc-optiondb-lookup-value ropts "Allocation" "Rebalance Band (% pts)") 3.5)) 1e-6))
+              (test-assert "Band +- % target persisted"
+                (< (abs (- (gnc-optiondb-lookup-value ropts "Allocation" "Rebalance Band (% of Target)") 12.5)) 1e-6))
+              (test-assert "Contribution Cash Amount persisted"
+                (< (abs (- (gnc-optiondb-lookup-value ropts "Allocation" "Contribution Cash Amount") 2500.0)) 1e-6))
+              (test-assert "Contribution Minimum Order persisted"
+                (< (abs (- (gnc-optiondb-lookup-value ropts "Allocation" "Contribution Minimum Order") 300.0)) 1e-6))
+              (test-equal "Contribution Strategy persisted"
+                'waterfill-l2 (gnc-optiondb-lookup-value ropts "Allocation" "Contribution Strategy"))
+              (test-equal "Contribution Target Source persisted"
+                'min-variance (gnc-optiondb-lookup-value ropts "Allocation" "Contribution Target Source"))
+              (test-equal "Macro Classes min/max bounds persisted"
+                "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0"
+                (gnc-optiondb-lookup-value ropts "Macro Classes" "Macro Classes")))
+
+            ;; Verify Save Config serialization outputs all persisted options
+            (let ((saved-str (gnc:report-serialize report-obj)))
+              (test-assert "gnc:report-serialize captures all updated live fields"
+                (and (string? saved-str)
+                     (string-contains saved-str "3.5")
+                     (string-contains saved-str "12.5")
+                     (string-contains saved-str "2500.0")
+                     (string-contains saved-str "300.0")
+                     (string-contains saved-str "waterfill-l2")
+                     (string-contains saved-str "min-variance")
+                     (string-contains saved-str "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0"))))
+
+            ;; Re-render report and verify HTML inputs & JSON reflect persisted values
+            (gnc:report-set-dirty?! report-obj #t)
+            (let* ((html-after (gnc:report-render-html report-obj #f))
+                   (contrib-after (extract-contrib-data-json html-after))
+                   (opt-after (extract-opt-data-json html-after)))
+              (test-assert "Re-rendered HTML pre-populates band, cash, min-order inputs and selected options"
+                (and (string-contains html-after "value='3.5'")
+                     (string-contains html-after "value='12.5'")
+                     (string-contains html-after "value='2500.00'")
+                     (string-contains html-after "value='300.00'")
+                     (string-contains html-after "<option value='waterfill-l2' selected='selected'>")
+                     (string-contains html-after "<option value='min-variance' selected='selected'>")))
+              (test-assert "Re-rendered contrib JSON reflects 2500 cash, 300 minOrder, waterfill-l2, min-variance"
+                (and (< (abs (- (assoc-ref contrib-after "initialCash") 2500.0)) 1e-6)
+                     (< (abs (- (assoc-ref contrib-after "initialMinOrder") 300.0)) 1e-6)
+                     (equal? "waterfill-l2" (assoc-ref contrib-after "initialStrategy"))
+                     (equal? "min-variance" (assoc-ref contrib-after "initialTargetSource"))))
+              (test-assert "Re-rendered opt JSON reflects persisted minWeights/maxWeights"
+                (let ((lo (assoc-ref opt-after "minWeights"))
+                      (hi (assoc-ref opt-after "maxWeights")))
+                  (and (< (abs (- (vector-ref lo 0) 0.15)) 1e-6)
+                       (< (abs (- (vector-ref lo 1) 0.25)) 1e-6)
+                       (< (abs (- (vector-ref hi 0) 0.75)) 1e-6)
+                       (< (abs (- (vector-ref hi 1) 0.85)) 1e-6)))))))))
     (teardown)))

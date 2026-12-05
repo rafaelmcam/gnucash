@@ -104,6 +104,9 @@ static void webkit_resource_load_started_cb (WebKitWebView *web_view,
                                              WebKitWebResource *resource,
                                              WebKitURIRequest *request,
                                              gpointer data);
+static void webkit_report_option_message_cb (WebKitUserContentManager *manager,
+                                             WebKitJavascriptResult *js_result,
+                                             gpointer user_data);
 static gchar* handle_embedded_object( GncHtmlWebkit* self, gchar* html_str );
 static void impl_webkit_show_url( GncHtml* self, URLType type,
                                   const gchar* location, const gchar* label,
@@ -199,6 +202,15 @@ gnc_html_webkit_init( GncHtmlWebkit* self )
      g_signal_connect (priv->web_view, "resource-load-started",
                        G_CALLBACK (webkit_resource_load_started_cb),
                        self);
+     if (WebKitUserContentManager *content_mgr =
+         webkit_web_view_get_user_content_manager (priv->web_view))
+     {
+          webkit_user_content_manager_register_script_message_handler (
+               content_mgr, "gncReportOption");
+          g_signal_connect (content_mgr, "script-message-received::gncReportOption",
+                            G_CALLBACK (webkit_report_option_message_cb),
+                            self);
+     }
      gnc_prefs_register_cb (GNC_PREFS_GROUP_GENERAL_REPORT,
                             GNC_PREF_RPT_DFLT_ZOOM,
                             reinterpret_cast<gpointer>(impl_webkit_default_zoom_changed),
@@ -234,6 +246,16 @@ gnc_html_webkit_dispose( GObject* obj )
 
      if ( priv->web_view != nullptr )
      {
+          if (WebKitUserContentManager *content_mgr =
+              webkit_web_view_get_user_content_manager (priv->web_view))
+          {
+               g_signal_handlers_disconnect_by_func (
+                    content_mgr,
+                    reinterpret_cast<gpointer>(webkit_report_option_message_cb),
+                    self);
+               webkit_user_content_manager_unregister_script_message_handler (
+                    content_mgr, "gncReportOption");
+          }
           gtk_container_remove (GTK_CONTAINER(priv->base.container),
                                 GTK_WIDGET(priv->web_view));
 
@@ -621,6 +643,28 @@ webkit_decide_policy_cb (WebKitWebView *web_view,
      return perform_navigation_policy (
       web_view, (WebKitNavigationPolicyDecision*) decision,
       GNC_HTML (user_data));
+}
+
+static void
+webkit_report_option_message_cb (WebKitUserContentManager *manager,
+                                 WebKitJavascriptResult *js_result,
+                                 gpointer user_data)
+{
+     if (!js_result)
+          return;
+     JSCValue *val = webkit_javascript_result_get_js_value (js_result);
+     if (!val || !jsc_value_is_string (val))
+          return;
+     gchar *json_payload = jsc_value_to_string (val);
+     if (!json_payload)
+          return;
+
+     SCM proc = scm_c_public_ref ("gnucash report html-utilities",
+                                  "gnc:report-apply-live-options-json");
+     if (scm_is_true (scm_procedure_p (proc)))
+          scm_call_1 (proc, scm_from_utf8_string (json_payload));
+
+     g_free (json_payload);
 }
 
 static void

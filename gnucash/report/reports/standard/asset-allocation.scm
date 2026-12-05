@@ -48,6 +48,7 @@
 (define optname-levels (N_ "Levels of Subaccounts"))
 (define optname-contribution-cash (N_ "Contribution Cash Amount"))
 (define optname-contribution-strategy (N_ "Contribution Strategy"))
+(define optname-contribution-target-source (N_ "Contribution Target Source"))
 (define optname-contribution-min-order (N_ "Contribution Minimum Order"))
 (define optname-band-abs-pp (N_ "Rebalance Band (% pts)"))
 (define optname-band-rel-pct (N_ "Rebalance Band (% of Target)"))
@@ -160,6 +161,19 @@
        (vector 'waterfill-l2 (G_ "Absolute Water-Filling (Min % pts Error)"))
        (vector 'min-active-risk (G_ "Min Active Risk (Covariance-Weighted)"))
        (vector 'proportional (G_ "Proportional to Target Deficit"))))
+
+    (gnc-register-multichoice-option options
+      pagename-allocation optname-contribution-target-source
+      "d0" (N_ "Target weights used by the Contribution Planner (configured targets or an optimization strategy).")
+      "configured"
+      (list
+       (vector 'configured (G_ "Configured Targets"))
+       (vector 'min-variance (G_ "Min Variance"))
+       (vector 'max-sharpe (G_ "Max Sharpe"))
+       (vector 'risk-parity (G_ "Risk Parity"))
+       (vector 'max-div (G_ "Max Diversification"))
+       (vector 'black-litterman (G_ "Black-Litterman"))
+       (vector 'equal-weight (G_ "Equal Weight (1/N)"))))
 
     (gnc-register-number-range-option options
       pagename-allocation optname-contribution-min-order
@@ -1501,9 +1515,19 @@
     (if (> diff-pp 0.0) 'over 'under))
    (else 'ok)))
 
+(define (js-report-option-sync-snippet)
+  (string-append
+   "function syncReportOptions(reportId, updates) {\n"
+   "  if (typeof reportId !== 'number' || !updates || !updates.length) return;\n"
+   "  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.gncReportOption) {\n"
+   "    window.webkit.messageHandlers.gncReportOption.postMessage(JSON.stringify({ reportId: reportId, updates: updates }));\n"
+   "  }\n"
+   "}\n"))
+
 (define (make-macro-allocation-tree-table-widget wid report-title end-date report-currency
                                                  width total-end-val total-allocation
-                                                 macro-tree-data band-abs-pp band-rel-pct)
+                                                 macro-tree-data band-abs-pp band-rel-pct
+                                                 report-id)
   (let* ((width-css
           (case (car width)
             ((percent) (format #f "~a%" (cdr width)))
@@ -1669,6 +1693,11 @@
          (js-script
           (string-append
            "(function() {\n"
+           (js-report-option-sync-snippet)
+           "var reportId = " (if (integer? report-id) (number->string report-id) "null") ";\n"
+           "var OPT_SEC = " (scm->json-string pagename-allocation) ";\n"
+           "var OPT_BAND_ABS = " (scm->json-string optname-band-abs-pp) ";\n"
+           "var OPT_BAND_REL = " (scm->json-string optname-band-rel-pct) ";\n"
            "var tbl = document.getElementById('" wid "-tbl');\n"
            "if (!tbl) return;\n"
            "var tbody = tbl.querySelector('tbody');\n"
@@ -1757,8 +1786,16 @@
            "  syncVisibility();\n"
            "};\n"
            "if (oobBtn) oobBtn.onclick = function() { oobOnly = !oobOnly; refreshBands(); syncVisibility(); };\n"
-           "if (absEl) { absEl.oninput = function() { refreshBands(); syncVisibility(); }; }\n"
-           "if (relEl) { relEl.oninput = function() { refreshBands(); syncVisibility(); }; }\n"
+           "function syncBands() {\n"
+           "  var absB = absEl ? Math.max(0.0, parseFloat((absEl.value || '0').replace(',', '.')) || 0.0) : 0.0;\n"
+           "  var relB = relEl ? Math.max(0.0, parseFloat((relEl.value || '0').replace(',', '.')) || 0.0) : 0.0;\n"
+           "  syncReportOptions(reportId, [\n"
+           "    { section: OPT_SEC, name: OPT_BAND_ABS, value: absB },\n"
+           "    { section: OPT_SEC, name: OPT_BAND_REL, value: relB }\n"
+           "  ]);\n"
+           "}\n"
+           "if (absEl) { absEl.oninput = function() { refreshBands(); syncVisibility(); syncBands(); }; absEl.onchange = syncBands; }\n"
+           "if (relEl) { relEl.oninput = function() { refreshBands(); syncVisibility(); syncBands(); }; relEl.onchange = syncBands; }\n"
            "refreshBands();\n"
            "syncVisibility();\n"
            "})();\n")))
@@ -1841,7 +1878,7 @@
       js-script
       "</script>\n"))))
 
-(define (make-optimization-frontier-widget wid report-title width height opt-result)
+(define (make-optimization-frontier-widget wid report-title width height opt-result report-id macro-specs)
   (let* ((width-css
           (case (car width)
             ((percent) (format #f "~a%" (cdr width)))
@@ -1856,7 +1893,17 @@
          (min-w-vec (assoc-ref opt-result 'minWeights))
          (max-w-vec (assoc-ref opt-result 'maxWeights))
          (payload
-          `((names . ,names-vec)
+          `((reportId . ,(if (integer? report-id) report-id #f))
+            (macroOptionSection . ,pagename-macro-classes)
+            (macroOptionName . ,optname-macro-classes)
+            (macroSpecs . ,(list->vector
+                            (map (lambda (m)
+                                   `((name . ,(list-ref m 0))
+                                     (targetPct . ,(list-ref m 1))
+                                     (optMin . ,(or (list-ref m 2) #f))
+                                     (optMax . ,(or (list-ref m 3) #f))))
+                                 (or macro-specs '()))))
+            (names . ,names-vec)
             (periodsPerYear . ,(assoc-ref opt-result 'periodsPerYear))
             (rfSource . ,(assoc-ref opt-result 'rfSource))
             (rfAnnual . ,(assoc-ref opt-result 'rfAnnual))
@@ -2253,6 +2300,35 @@
            "  if (btn) btn.disabled = !v.ok;\n"
            "  return v.ok ? b : null;\n"
            "}\n"
+           (js-report-option-sync-snippet)
+           "function escapeMacroToken(s) {\n"
+           "  return String(s || '').replace(/%/g, '%25').replace(/;/g, '%3b').replace(/=/g, '%3d').replace(/\\|/g, '%7c');\n"
+           "}\n"
+           "function serializeMacroSpecs(loPct, hiPct) {\n"
+           "  if (!D.macroSpecs || !D.macroSpecs.length) return null;\n"
+           "  var idxByName = {};\n"
+           "  for (var i = 0; i < D.names.length; i++) idxByName[D.names[i]] = i;\n"
+           "  var tokens = [];\n"
+           "  for (var j = 0; j < D.macroSpecs.length; j++) {\n"
+           "    var ms = D.macroSpecs[j];\n"
+           "    var idx = idxByName.hasOwnProperty(ms.name) ? idxByName[ms.name] : -1;\n"
+           "    var minV = idx >= 0 ? loPct[idx] : ms.optMin;\n"
+           "    var maxV = idx >= 0 ? hiPct[idx] : ms.optMax;\n"
+           "    var minOk = typeof minV === 'number' && !isNaN(minV) && minV >= 0 && minV <= 100;\n"
+           "    var maxOk = typeof maxV === 'number' && !isNaN(maxV) && maxV >= 0 && maxV <= 100;\n"
+           "    var tgtStr = Number(ms.targetPct || 0).toFixed(2);\n"
+           "    var rhs = (minOk || maxOk) ? (tgtStr + '|' + (minOk ? minV.toFixed(1) : '') + '|' + (maxOk ? maxV.toFixed(1) : '')) : tgtStr;\n"
+           "    tokens.push(escapeMacroToken(ms.name) + '=' + rhs);\n"
+           "  }\n"
+           "  return tokens.join(';');\n"
+           "}\n"
+           "function syncMacroBounds() {\n"
+           "  var b = showStatus(); if (!b) return;\n"
+           "  var serialized = serializeMacroSpecs(b.loPct, b.hiPct);\n"
+           "  if (typeof serialized === 'string') {\n"
+           "    syncReportOptions(D.reportId, [{ section: D.macroOptionSection, name: D.macroOptionName, value: serialized }]);\n"
+           "  }\n"
+           "}\n"
            "function recalculate() {\n"
            "  var b = showStatus(); if (!b) return;\n"
            "  var lo = new Array(n), hi = new Array(n);\n"
@@ -2284,17 +2360,18 @@
            "if (card) {\n"
            "  var inputs = card.querySelectorAll('.aa-bound-input');\n"
            "  for (var i = 0; i < inputs.length; i++) {\n"
-           "    inputs[i].oninput = showStatus;\n"
-           "    inputs[i].onkeydown = function(ev) { if (ev.key === 'Enter') recalculate(); };\n"
+           "    inputs[i].oninput = syncMacroBounds;\n"
+           "    inputs[i].onchange = syncMacroBounds;\n"
+           "    inputs[i].onkeydown = function(ev) { if (ev.key === 'Enter') { recalculate(); syncMacroBounds(); } };\n"
            "  }\n"
            "  var rcBtn = document.getElementById(wid + '-recalc');\n"
-           "  if (rcBtn) rcBtn.onclick = recalculate;\n"
+           "  if (rcBtn) rcBtn.onclick = function() { recalculate(); syncMacroBounds(); };\n"
            "  var rstBtn = document.getElementById(wid + '-reset');\n"
-           "  if (rstBtn) rstBtn.onclick = function() { setBoundsInputs(D.minWeights, D.maxWeights); recalculate(); };\n"
+           "  if (rstBtn) rstBtn.onclick = function() { setBoundsInputs(D.minWeights, D.maxWeights); recalculate(); syncMacroBounds(); };\n"
            "  var unBtn = document.getElementById(wid + '-unconstr');\n"
            "  if (unBtn) unBtn.onclick = function() {\n"
            "    var z = new Array(n), o = new Array(n); for (var i = 0; i < n; i++) { z[i] = 0.0; o[i] = 1.0; }\n"
-           "    setBoundsInputs(z, o); recalculate();\n"
+           "    setBoundsInputs(z, o); recalculate(); syncMacroBounds();\n"
            "  };\n"
            "}\n"
            "showStatus();\n"
@@ -2419,7 +2496,7 @@
 
 (define (build-contribution-context active-macro-nodes outside-macros-direct
                                     total-end-val contrib-cash contrib-min-order
-                                    contrib-strategy opt-res macro-tree-data)
+                                    contrib-strategy contrib-target-source opt-res macro-tree-data)
   (let* ((base-names (map macro-name active-macro-nodes))
          (base-actuals (map macro-actual-val active-macro-nodes))
          (base-targets (map (lambda (m) (/ (macro-effective m) 100.0))
@@ -2435,6 +2512,12 @@
          (targets (if include-other?
                       (append base-targets (list (/ outside-macros-direct 100.0)))
                       base-targets))
+         (tgt-sum (fold + 0.0 targets))
+         (configured-weights-vec
+          (list->vector
+           (if (> tgt-sum 1e-9)
+               (map (lambda (t) (/ t tgt-sum)) targets)
+               (make-list (max 1 (length targets)) (/ 1.0 (max 1 (length targets)))))))
          (opt-ok? (and opt-res
                        (assoc-ref opt-res 'ok)
                        (equal? base-names (vector->list (assoc-ref opt-res 'names)))))
@@ -2448,8 +2531,22 @@
                        (weights . ,(assoc-ref st 'weights))))
                    (vector->list (assoc-ref opt-res 'strategies)))
               '()))
+         (target-source-str
+          (cond ((symbol? contrib-target-source) (symbol->string contrib-target-source))
+                ((string? contrib-target-source) contrib-target-source)
+                (else "configured")))
+         (matched-opt
+          (and opt-ok?
+               (not (string=? target-source-str "configured"))
+               (find (lambda (ot) (equal? (assoc-ref ot 'key) target-source-str))
+                     opt-targets)))
+         (effective-targets
+          (if matched-opt
+              (let ((wlist (vector->list (assoc-ref matched-opt 'weights))))
+                (if include-other? (append wlist (list 0.0)) wlist))
+              targets))
          (alloc (gnc:allocate-contribution-with-min-order
-                 contrib-strategy actuals targets contrib-cash contrib-min-order
+                 contrib-strategy actuals effective-targets contrib-cash contrib-min-order
                  cov-mat ppy))
          (macro-amts (assoc-ref alloc 'amounts))
          (sub-accounts-by-macro
@@ -2489,7 +2586,8 @@
             names))))
     `((names . ,(list->vector names))
       (actuals . ,(list->vector actuals))
-      (targets . ,(list->vector (vector->list (assoc-ref alloc 'targetWeights))))
+      (targets . ,configured-weights-vec)
+      (targetSource . ,(if matched-opt target-source-str "configured"))
       (hasCov . ,(if cov-mat #t #f))
       (covMatrix . ,(or cov-mat #()))
       (periodsPerYear . ,ppy)
@@ -2497,7 +2595,7 @@
       (subAccounts . ,sub-accounts-by-macro)
       (alloc . ,alloc))))
 
-(define (make-contribution-allocator-widget wid report-currency width contrib-ctx)
+(define (make-contribution-allocator-widget wid report-currency width contrib-ctx report-id)
   (let* ((width-css
           (case (car width)
             ((percent) (format #f "~a%" (cdr width)))
@@ -2513,6 +2611,7 @@
          (sub-accounts-vec (assoc-ref contrib-ctx 'subAccounts))
          (alloc (assoc-ref contrib-ctx 'alloc))
          (cur-strat (assoc-ref alloc 'strategy))
+         (cur-target-src (or (assoc-ref contrib-ctx 'targetSource) "configured"))
          (cash (assoc-ref alloc 'cash))
          (min-order (or (assoc-ref alloc 'minOrder) 0.0))
          (total-before (assoc-ref alloc 'totalBefore))
@@ -2533,7 +2632,13 @@
          (cur-iso (gnc-commodity-get-mnemonic report-currency))
          (cur-sym (gnc-commodity-get-nice-symbol report-currency))
          (payload
-          `((currencyIso . ,cur-iso)
+          `((reportId . ,(if (integer? report-id) report-id #f))
+            (optionMeta . ((section . ,pagename-allocation)
+                           (cashName . ,optname-contribution-cash)
+                           (minOrderName . ,optname-contribution-min-order)
+                           (strategyName . ,optname-contribution-strategy)
+                           (targetSourceName . ,optname-contribution-target-source)))
+            (currencyIso . ,cur-iso)
             (currencySymbol . ,cur-sym)
             (names . ,names-vec)
             (actuals . ,actuals-vec)
@@ -2546,6 +2651,7 @@
             (initialCash . ,cash)
             (initialMinOrder . ,min-order)
             (initialStrategy . ,cur-strat)
+            (initialTargetSource . ,cur-target-src)
             (labels . ((title . ,(G_ "Macro Class Contribution Planner"))
                        (cashLabel . ,(G_ "Contribution Cash"))
                        (exactBtn . ,(G_ "Exact Rebalance"))
@@ -2587,6 +2693,9 @@
                      ">" (gnc:html-string-sanitize lbl) "</option>\n")))
                 strat-options)))
          (opt-target-list (vector->list opt-targets))
+         (has-matched-target-src?
+          (any (lambda (ot) (equal? (assoc-ref ot 'key) cur-target-src))
+               opt-target-list))
          (target-select-html
           (if (null? opt-target-list)
               ""
@@ -2594,14 +2703,18 @@
                "<label class='aa-contrib-ctrl'>"
                (gnc:html-string-sanitize (G_ "Target Weights"))
                " <select id='" wid "-target-src'>\n"
-               "<option value='configured' selected='selected'>"
+               "<option value='configured'"
+               (if (not has-matched-target-src?) " selected='selected'" "")
+               ">"
                (gnc:html-string-sanitize (G_ "Configured Targets")) "</option>\n"
                (string-concatenate
                 (map (lambda (ot)
                        (let ((k (assoc-ref ot 'key))
                              (lbl (assoc-ref ot 'label)))
                          (string-append
-                          "<option value='" (gnc:html-string-sanitize k) "'>"
+                          "<option value='" (gnc:html-string-sanitize k) "'"
+                          (if (equal? k cur-target-src) " selected='selected'" "")
+                          ">"
                           (gnc:html-string-sanitize lbl) "</option>\n")))
                      opt-target-list))
                "</select></label>\n")))
@@ -3041,16 +3154,36 @@
            "  updateSubToggleLabel();\n"
            "}\n"
            "var card = document.getElementById(wid + '-card');\n"
+           (js-report-option-sync-snippet)
+           "function syncContribOptions() {\n"
+           "  if (!D.optionMeta) return;\n"
+           "  var cashEl = document.getElementById(wid + '-cash');\n"
+           "  var minEl = document.getElementById(wid + '-min-order');\n"
+           "  var stratEl = document.getElementById(wid + '-strategy');\n"
+           "  var tgtEl = document.getElementById(wid + '-target-src');\n"
+           "  var updates = [];\n"
+           "  if (cashEl) {\n"
+           "    var rc = parseFloat((cashEl.value || '').replace(',', '.'));\n"
+           "    updates.push({ section: D.optionMeta.section, name: D.optionMeta.cashName, value: (!isNaN(rc) && rc > 0.0) ? rc : 0.0 });\n"
+           "  }\n"
+           "  if (minEl) {\n"
+           "    var rm = parseFloat((minEl.value || '0').replace(',', '.'));\n"
+           "    updates.push({ section: D.optionMeta.section, name: D.optionMeta.minOrderName, value: (!isNaN(rm) && rm > 0.0) ? rm : 0.0 });\n"
+           "  }\n"
+           "  if (stratEl && stratEl.value) updates.push({ section: D.optionMeta.section, name: D.optionMeta.strategyName, value: stratEl.value });\n"
+           "  if (tgtEl && tgtEl.value) updates.push({ section: D.optionMeta.section, name: D.optionMeta.targetSourceName, value: tgtEl.value });\n"
+           "  syncReportOptions(D.reportId, updates);\n"
+           "}\n"
            "if (card) {\n"
            "  var cashEl = document.getElementById(wid + '-cash');\n"
            "  var minEl = document.getElementById(wid + '-min-order');\n"
            "  var stratEl = document.getElementById(wid + '-strategy');\n"
            "  var tgtEl = document.getElementById(wid + '-target-src');\n"
            "  var subBtn = document.getElementById(wid + '-toggle-subs');\n"
-           "  if (cashEl) { cashEl.oninput = updateUI; cashEl.onchange = updateUI; }\n"
-           "  if (minEl) { minEl.oninput = updateUI; minEl.onchange = updateUI; }\n"
-           "  if (stratEl) stratEl.onchange = updateUI;\n"
-           "  if (tgtEl) tgtEl.onchange = updateUI;\n"
+           "  if (cashEl) { cashEl.oninput = function() { updateUI(); syncContribOptions(); }; cashEl.onchange = function() { updateUI(); syncContribOptions(); }; }\n"
+           "  if (minEl) { minEl.oninput = function() { updateUI(); syncContribOptions(); }; minEl.onchange = function() { updateUI(); syncContribOptions(); }; }\n"
+           "  if (stratEl) stratEl.onchange = function() { updateUI(); syncContribOptions(); };\n"
+           "  if (tgtEl) tgtEl.onchange = function() { updateUI(); syncContribOptions(); };\n"
            "  if (subBtn) subBtn.onclick = function() {\n"
            "    var anyClosed = false;\n"
            "    for (var i = 0; i < n; i++) if (D.subAccounts[i] && D.subAccounts[i].length && !subOpen[i]) { anyClosed = true; break; }\n"
@@ -3068,6 +3201,7 @@
            "      else val = Math.max(0.0, vTot * parseFloat(p));\n"
            "      if (cashEl) cashEl.value = val.toFixed(2);\n"
            "      updateUI();\n"
+           "      syncContribOptions();\n"
            "    };\n"
            "  }\n"
            "}\n"
@@ -3294,10 +3428,12 @@
          (account-levels (get-option pagename-allocation optname-levels))
          (contrib-cash (get-option pagename-allocation optname-contribution-cash))
          (contrib-strategy (get-option pagename-allocation optname-contribution-strategy))
+         (contrib-target-source (get-option pagename-allocation optname-contribution-target-source))
          (contrib-min-order (get-option pagename-allocation optname-contribution-min-order))
          (band-abs-pp (get-option pagename-allocation optname-band-abs-pp))
          (band-rel-pct (get-option pagename-allocation optname-band-rel-pct))
          (macro-classes-str (get-option pagename-macro-classes optname-macro-classes))
+         (report-id (and report-obj (gnc:report-id report-obj)))
 
          (show-fullname? (get-option gnc:pagename-display optname-fullname))
          (show-pie-chart? (get-option gnc:pagename-display optname-show-pie-chart))
@@ -3673,7 +3809,7 @@
                              (build-contribution-context
                               active-macro-nodes outside-macros-direct
                               total-end-val contrib-cash contrib-min-order
-                              contrib-strategy opt-res macro-tree-data))))
+                              contrib-strategy contrib-target-source opt-res macro-tree-data))))
 
                   (when (and (not (eq? export-type 'csv))
                              (pair? active-macro-nodes)
@@ -3722,7 +3858,8 @@
                       (symbol->string (gensym "alloctbl"))
                       report-title (last dates-list) report-currency
                       width total-end-val total-allocation
-                      macro-tree-data band-abs-pp band-rel-pct)))
+                      macro-tree-data band-abs-pp band-rel-pct
+                      report-id)))
 
                   ;; 2c. Macro Class Contribution Planner
                   (when contrib-ctx
@@ -3734,7 +3871,7 @@
                      document
                      (make-contribution-allocator-widget
                       (symbol->string (gensym "alloccontrib"))
-                      report-currency width contrib-ctx)))
+                      report-currency width contrib-ctx report-id)))
 
                   ;; 2d. Macro Class Portfolio Optimization
                   (when (and show-optimization? opt-ctx)
@@ -3856,7 +3993,8 @@
                               (gnc:html-document-add-object!
                                document
                                (make-optimization-frontier-widget
-                                opt-wid report-title width height opt-res))
+                                opt-wid report-title width height opt-res
+                                report-id macro-specs))
 
                               (let ((otable (gnc:make-html-table))
                                     (all-cols (append (list cur-target cur-actual) strategies)))
