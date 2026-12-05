@@ -1297,11 +1297,30 @@
                      (>= (assoc-ref st-sh "sharpe") (- (assoc-ref st-mv "sharpe") 1e-5))))
               (test-assert "Optimization tables appear in SXML"
                 (and (string-contains sxml-text "Macro Class Portfolio Optimization")
+                     (string-contains sxml-text "Risk Contribution (% of Portfolio Variance)")
                      (string-contains sxml-text "Min Variance")
                      (string-contains sxml-text "Max Sharpe (CDI)")
                      (string-contains sxml-text "Risk Parity (ERC)")
                      (string-contains sxml-text "Sharpe Ratio (vs CDI)")
                      (string-contains sxml-text "Corr: Acoes")))
+              (test-assert "Risk Contribution table shows ~33.33% for Risk Parity column"
+                (let* ((rtbls ((sxpath '(// table)) sxml))
+                       (risk-tbl
+                        (find (lambda (tbl)
+                                (let* ((attrs (assq '@ (cdr tbl)))
+                                       (id-e (and attrs (assq 'id (cdr attrs)))))
+                                  (and id-e (string-contains (cadr id-e) "-risk-tbl"))))
+                              rtbls))
+                       (r-rows (and risk-tbl ((sxpath '(tbody tr)) risk-tbl))))
+                  (and risk-tbl
+                       (>= (length r-rows) 3)
+                       ;; Column 0: Macro, 1: CurTgt, 2: CurAct, 3: MinVar, 4: MaxSharpe, 5: RiskParity
+                       (every (lambda (i)
+                                (let* ((cells (map sxml->text ((sxpath '(td)) (list-ref r-rows i))))
+                                       (rp-str (string-trim-both (list-ref cells 5)))
+                                       (rp-num (string->number (string-trim-right rp-str #\%))))
+                                  (and rp-num (< (abs (- rp-num 33.33)) 0.1))))
+                              '(0 1 2)))))
               (test-assert "Acoes/Ouro historical correlation is negative in table"
                 (let* ((ouro-corr-row
                         (find (lambda (row)
@@ -1319,9 +1338,10 @@
                   (and corr-acoes corr-self
                        (< corr-acoes 0.0)
                        (< (abs (- corr-self 1.0)) 1e-3))))
-              (test-assert "CSV export includes Macro Class Optimization section"
+              (test-assert "CSV export includes Macro Class Optimization & Risk Contribution sections"
                 (and (string? csv)
                      (string-contains csv "Macro Class Optimization")
+                     (string-contains csv "Risk Contribution (% of Variance)")
                      (string-contains csv "Max Sharpe (CDI) (%)")
                      (string-contains csv "Sharpe Ratio (vs CDI)"))))
 
@@ -1446,6 +1466,26 @@
                   (< (assoc-ref after 'rmse) 1e-6)))))
        '(waterfill-relative waterfill-l2 proportional)))
 
+    ;; 1b. Minimum Order pruning & 2-level sub-account allocation unit tests
+    (let* ((v #(6000.0 2700.0 1300.0))
+           (t #(0.50 0.30 0.20))
+           (res-min (gnc:allocate-contribution-with-min-order 'waterfill-relative v t 1000.0 400.0 #f 12.0))
+           (amts-min (assoc-ref res-min 'amounts))
+           (res-tiny (gnc:allocate-contribution-with-min-order 'waterfill-relative v t 200.0 400.0 #f 12.0))
+           (amts-tiny (assoc-ref res-tiny 'amounts))
+           (sub-amts (gnc:allocate-sub-accounts 'waterfill-relative #(2700.0 1300.0) #(0.60 0.40) 500.0 0.0)))
+      (test-assert "Min order 400 prunes 300 order and consolidates 1000 into most underweight class"
+        (and (< (abs (vector-ref amts-min 0)) 1e-4)
+             (< (abs (vector-ref amts-min 1)) 1e-4)
+             (< (abs (- (vector-ref amts-min 2) 1000.0)) 1e-4)))
+      (test-assert "Cash < min order (200 < 400) goes 100% to most underweight class"
+        (and (< (abs (vector-ref amts-tiny 0)) 1e-4)
+             (< (abs (vector-ref amts-tiny 1)) 1e-4)
+             (< (abs (- (vector-ref amts-tiny 2) 200.0)) 1e-4)))
+      (test-assert "2-level sub-account waterfill distributes 500 accurately across sub-accounts"
+        (and (< (abs (- (+ (vector-ref sub-amts 0) (vector-ref sub-amts 1)) 500.0)) 1e-4)
+             (> (vector-ref sub-amts 1) (vector-ref sub-amts 0)))))
+
     ;; 2. Min Active Risk prefers high-volatility underweight class
     (let* ((v-ar #(5500.0 2250.0 2250.0))
            (t-ar #(0.50 0.25 0.25))
@@ -1527,6 +1567,10 @@
                                         #:strip-tag "script"))
                (sxml-text (sxml->text sxml))
                (contrib-data (extract-contrib-data-json html))
+               (rf-row (find-table-row sxml "Renda Fixa"))
+               (rf-cells (and rf-row (map sxml->text ((sxpath '(td)) rf-row))))
+               (intl-row (find-table-row sxml "Internacional"))
+               (intl-cells (and intl-row (map sxml->text ((sxpath '(td)) intl-row))))
                (template (gnc:find-report-template asset-allocation-uuid))
                (report-id (gnc:make-report asset-allocation-uuid options))
                (report-obj (gnc-report-find report-id))
@@ -1534,11 +1578,19 @@
                (csv (gnc:html-document-export-string doc)))
           (test-assert "Contribution planner XHTML parses cleanly" sxml)
           (test-assert "assetAllocContribData JSON is present" contrib-data)
-          (test-assert "JSON initialCash matches 1000.0"
-            (< (abs (- (assoc-ref contrib-data "initialCash") 1000.0)) 1e-6))
-          (test-assert "HTML includes Contribution Planner heading and cash input"
+          (test-assert "JSON initialCash matches 1000.0 and initialMinOrder is 0.0"
+            (and (< (abs (- (assoc-ref contrib-data "initialCash") 1000.0)) 1e-6)
+                 (< (abs (assoc-ref contrib-data "initialMinOrder")) 1e-6)))
+          (test-assert "HTML includes Contribution Planner, Min Order input, Band inputs, and OOB button"
             (and (string-contains sxml-text "Macro Class Contribution Planner")
-                 (= 1 (length ((sxpath '(// (input (@ (equal? (class "aa-contrib-cash-input")))))) sxml)))))
+                 (= 1 (length ((sxpath '(// (input (@ (equal? (class "aa-contrib-cash-input")))))) sxml)))
+                 (= 1 (length ((sxpath '(// (input (@ (equal? (class "aa-contrib-min-input")))))) sxml)))
+                 (= 2 (length ((sxpath '(// (input (@ (equal? (class "aa-band-input")))))) sxml)))
+                 (string-contains sxml-text "Out of Band (2)")))
+          (test-assert "Rebalance Band Status column flags Renda Fixa Over and Internacional Under"
+            (and rf-cells intl-cells
+                 (string-contains (list-ref rf-cells 8) "Over")
+                 (string-contains (list-ref intl-cells 8) "Under")))
           (test-assert "Rendered summary reflects exact rebalance cash 2000"
             (string-contains sxml-text "2,000.00"))
           (test-assert "CSV export includes Macro Class Contribution Plan"
@@ -1546,6 +1598,66 @@
                  (string-contains csv "Macro Class Contribution Plan (waterfill-relative)")
                  (string-contains csv "300.")
                  (string-contains csv "700."))))
+
+        ;; 4b. Multi-account macro with Min Order = 400 -> 2-level sub-account orders & CSV sub-lines
+        (let* ((env2 (create-test-env))
+               (book2 (gnc-get-current-book))
+               (accts2 (env-create-account-structure-alist
+                        env2
+                        (list "Root"
+                              (list (cons 'type ACCT-TYPE-ASSET))
+                              (list "RF_A")
+                              (list "RF_B")
+                              (list "Acoes")
+                              (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY))))))
+               (rfa (cdr (assoc "RF_A" accts2)))
+               (rfb (cdr (assoc "RF_B" accts2)))
+               (aco (cdr (assoc "Acoes" accts2)))
+               (eq2 (cdr (assoc "Equity" accts2))))
+          (env-transfer env2 02 01 2025 eq2 rfa 1500)
+          (env-transfer env2 02 01 2025 eq2 rfb 500)
+          (env-transfer env2 02 01 2025 eq2 aco 8000)
+          (let ((opts2 (gnc:make-report-options asset-allocation-uuid)))
+            (set-option! opts2 "General" "Start Date"
+                         (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+            (set-option! opts2 "General" "End Date"
+                         (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+            (set-option! opts2 "Allocation" "Target Allocations"
+                         (alloc-spec (alloc-macro-pair rfa 30.0 "Renda Fixa")
+                                     (alloc-macro-pair rfb 20.0 "Renda Fixa")
+                                     (alloc-macro-pair aco 50.0 "Renda Variavel")))
+            (set-option! opts2 "Macro Classes" "Macro Classes"
+                         "Renda Fixa=50.00;Renda Variavel=50.00")
+            (set-option! opts2 "Display" "Show macro class optimization" #f)
+            (set-option! opts2 "Allocation" "Contribution Cash Amount" 1000.0)
+            (set-option! opts2 "Allocation" "Contribution Minimum Order" 200.0)
+            (let* ((html2 (gnc:options->render asset-allocation-uuid opts2
+                                               "test-asset-allocation" "contrib-sub"))
+                   (sxml2 (gnc:options->sxml asset-allocation-uuid opts2
+                                             "test-asset-allocation" "contrib-sub"
+                                             #:strip-tag "script"))
+                   (cdata2 (extract-contrib-data-json html2))
+                   (subs-rf (vector->list (vector-ref (assoc-ref cdata2 "subAccounts") 0)))
+                   (template (gnc:find-report-template asset-allocation-uuid))
+                   (rid2 (gnc:make-report asset-allocation-uuid opts2))
+                   (robj2 (gnc-report-find rid2))
+                   (doc2 ((gnc:report-template-export-thunk template) robj2 'csv))
+                   (csv2 (gnc:html-document-export-string doc2)))
+              (test-assert "2-level contribution planner XHTML parses cleanly" sxml2)
+              (test-assert "2-level subAccounts populated with 2 Renda Fixa sub-accounts"
+                (and cdata2
+                     (= 2 (length subs-rf))
+                     (< (abs (- (+ (assoc-ref (car subs-rf) "amount")
+                                   (assoc-ref (cadr subs-rf) "amount"))
+                                1000.0))
+                        1e-4)))
+              (test-assert "HTML renders Expand Sub-Orders button and aa-contrib-sub rows"
+                (and (string-contains (sxml->text sxml2) "Expand Sub-Orders")
+                     (= 3 (length ((sxpath '(// (tr (@ (equal? (class "aa-contrib-sub")))))) sxml2)))))
+              (test-assert "CSV export includes 2-level sub-account lines"
+                (and (string? csv2)
+                     (string-contains csv2 (string-append "  -> " (gnc-account-get-full-name rfa)))
+                     (string-contains csv2 (string-append "  -> " (gnc-account-get-full-name rfb))))))))
 
         ;; Zero cash: widget still renders cleanly, CSV omits Contribution Plan
         (set-option! options "Allocation" "Contribution Cash Amount" 0.0)

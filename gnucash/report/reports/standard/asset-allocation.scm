@@ -48,6 +48,9 @@
 (define optname-levels (N_ "Levels of Subaccounts"))
 (define optname-contribution-cash (N_ "Contribution Cash Amount"))
 (define optname-contribution-strategy (N_ "Contribution Strategy"))
+(define optname-contribution-min-order (N_ "Contribution Minimum Order"))
+(define optname-band-abs-pp (N_ "Rebalance Band (% pts)"))
+(define optname-band-rel-pct (N_ "Rebalance Band (% of Target)"))
 
 (define pagename-macro-classes (N_ "Macro Classes"))
 (define optname-macro-classes (N_ "Macro Classes"))
@@ -154,6 +157,21 @@
        (vector 'waterfill-l2 (G_ "Absolute Water-Filling (Min % pts Error)"))
        (vector 'min-active-risk (G_ "Min Active Risk (Covariance-Weighted)"))
        (vector 'proportional (G_ "Proportional to Target Deficit"))))
+
+    (gnc-register-number-range-option options
+      pagename-allocation optname-contribution-min-order
+      "d1" (N_ "Minimum order amount per buy allocation; smaller orders are pruned and consolidated into the most underweight classes.")
+      0.0 0.0 10E9 0.01)
+
+    (gnc-register-number-range-option options
+      pagename-allocation optname-band-abs-pp
+      "e" (N_ "Absolute tolerance band (+/- percentage points from target) before flagging out-of-band drift. Set 0 to disable.")
+      5.0 0.0 50.0 0.5)
+
+    (gnc-register-number-range-option options
+      pagename-allocation optname-band-rel-pct
+      "f" (N_ "Relative tolerance band (+/- % of target weight) before flagging out-of-band drift. Set 0 to disable.")
+      25.0 0.0 100.0 1.0)
 
     ;; Macro Classes tab
     (gnc-register-macro-classes-option options
@@ -1312,6 +1330,7 @@
                        (fullName . ,(format #f (G_ "~a (Direct)") full-name))
                        (macroName . ,macro-name)
                        (isFlex . #f)
+                       (isDirectLeaf . #t)
                        (hasTarget . ,d-has-tgt)
                        (targetPct . ,direct-pct)
                        (targetPctOfMacro . ,(if (> macro-eff 1e-6)
@@ -1351,6 +1370,7 @@
               (fullName . ,full-name)
               (macroName . ,macro-name)
               (isFlex . #f)
+              (isDirectLeaf . #f)
               (hasTarget . ,has-target?)
               (targetPct . ,total-target-pct)
               (targetPctOfMacro . ,(if (> macro-eff 1e-6)
@@ -1452,15 +1472,34 @@
      (cons n (flatten-alloc-tree-rows (assoc-ref n 'children))))
    nodes))
 
+(define (eval-rebalance-band has-tgt? is-flex? diff-pp rel-diff band-abs band-rel)
+  (cond
+   ((or (not has-tgt?) is-flex? (and (<= band-abs 1e-6) (<= band-rel 1e-6)))
+    'none)
+   ((or (and (> band-abs 1e-6) (> (abs diff-pp) (+ band-abs 1e-6)))
+        (and (> band-rel 1e-6) (> (abs rel-diff) (+ band-rel 1e-6))))
+    (if (> diff-pp 0.0) 'over 'under))
+   (else 'ok)))
+
 (define (make-macro-allocation-tree-table-widget wid report-title end-date report-currency
                                                  width total-end-val total-allocation
-                                                 macro-tree-data)
+                                                 macro-tree-data band-abs-pp band-rel-pct)
   (let* ((width-css
           (case (car width)
             ((percent) (format #f "~a%" (cdr width)))
             ((pixels) (format #f "~apx" (inexact->exact (round (cdr width)))))
             (else "100%")))
          (flat-rows (flatten-alloc-tree-rows macro-tree-data))
+         (oob-macro-count
+          (count (lambda (m)
+                   (memq (eval-rebalance-band
+                          (assoc-ref m 'hasTarget)
+                          (assoc-ref m 'isFlex)
+                          (assoc-ref m 'diffPctPts)
+                          (assoc-ref m 'relDiffPct)
+                          band-abs-pp band-rel-pct)
+                         '(over under)))
+                 macro-tree-data))
          (rows-html
           (string-concatenate
            (map
@@ -1481,6 +1520,20 @@
                      (diff-val (assoc-ref row 'diffVal))
                      (diff-pp (assoc-ref row 'diffPctPts))
                      (rel-diff (assoc-ref row 'relDiffPct))
+                     (band-st (eval-rebalance-band has-tgt? is-flex? diff-pp rel-diff
+                                                   band-abs-pp band-rel-pct))
+                     (band-html
+                      (case band-st
+                        ((ok) (string-append "<span class='aa-band aa-band-ok'>"
+                                             (gnc:html-string-sanitize (G_ "OK"))
+                                             "</span>"))
+                        ((over) (string-append "<span class='aa-band aa-band-over'>"
+                                               (gnc:html-string-sanitize (G_ "Over"))
+                                               "</span>"))
+                        ((under) (string-append "<span class='aa-band aa-band-under'>"
+                                                (gnc:html-string-sanitize (G_ "Under"))
+                                                "</span>"))
+                        (else "—")))
                      (diff-cls
                       (cond ((or (not has-tgt?) is-flex?) "")
                             ((> diff-val 0.005) " aa-pos")
@@ -1568,6 +1621,11 @@
                  (if pid (string-append " data-parent-id='" pid "'") "")
                  " data-depth='" (number->string depth) "'"
                  " data-has-children='" (if has-children? "1" "0") "'"
+                 " data-has-tgt='" (if has-tgt? "1" "0") "'"
+                 " data-is-flex='" (if is-flex? "1" "0") "'"
+                 " data-diff-pp='" (format #f "~,4f" diff-pp) "'"
+                 " data-rel-diff='" (format #f "~,4f" rel-diff) "'"
+                 " data-band-status='" (symbol->string band-st) "'"
                  " data-expanded='0'"
                  (if (> depth 0) " style='display:none;'" "")
                  ">"
@@ -1585,6 +1643,7 @@
                  "<td class='aa-num" diff-cls "'>" diff-str "</td>"
                  "<td class='aa-num" diff-cls "'>" diff-pp-str "</td>"
                  "<td class='aa-num" diff-cls "'>" rel-diff-str "</td>"
+                 "<td class='aa-num aa-band-cell'>" band-html "</td>"
                  "</tr>\n")))
             flat-rows)))
          (js-script
@@ -1596,14 +1655,57 @@
            "if (!tbody) return;\n"
            "var rows = tbody.querySelectorAll('tr.aa-alloc-row');\n"
            "var expandState = {};\n"
+           "var oobOnly = false;\n"
+           "var LBL = {\n"
+           "  ok: " (scm->json-string (G_ "OK")) ",\n"
+           "  over: " (scm->json-string (G_ "Over")) ",\n"
+           "  under: " (scm->json-string (G_ "Under")) ",\n"
+           "  oobPrefix: " (scm->json-string (G_ "Out of Band")) "\n"
+           "};\n"
            "for (var i = 0; i < rows.length; i++) {\n"
            "  expandState[rows[i].getAttribute('data-row-id')] = false;\n"
+           "}\n"
+           "function evalBand(r, absB, relB) {\n"
+           "  if (r.getAttribute('data-has-tgt') !== '1' || r.getAttribute('data-is-flex') === '1' || (absB <= 1e-6 && relB <= 1e-6)) return 'none';\n"
+           "  var dp = parseFloat(r.getAttribute('data-diff-pp') || '0');\n"
+           "  var rd = parseFloat(r.getAttribute('data-rel-diff') || '0');\n"
+           "  if ((absB > 1e-6 && Math.abs(dp) > absB + 1e-6) || (relB > 1e-6 && Math.abs(rd) > relB + 1e-6)) {\n"
+           "    return dp > 0 ? 'over' : 'under';\n"
+           "  }\n"
+           "  return 'ok';\n"
+           "}\n"
+           "function refreshBands() {\n"
+           "  var absEl = document.getElementById('" wid "-band-abs');\n"
+           "  var relEl = document.getElementById('" wid "-band-rel');\n"
+           "  var absB = absEl ? Math.max(0.0, parseFloat((absEl.value || '0').replace(',', '.')) || 0.0) : 0.0;\n"
+           "  var relB = relEl ? Math.max(0.0, parseFloat((relEl.value || '0').replace(',', '.')) || 0.0) : 0.0;\n"
+           "  var oobCnt = 0;\n"
+           "  for (var i = 0; i < rows.length; i++) {\n"
+           "    var r = rows[i], st = evalBand(r, absB, relB);\n"
+           "    r.setAttribute('data-band-status', st);\n"
+           "    if (!r.getAttribute('data-parent-id') && (st === 'over' || st === 'under')) oobCnt++;\n"
+           "    var cell = r.querySelector('.aa-band-cell');\n"
+           "    if (cell) {\n"
+           "      if (st === 'ok') cell.innerHTML = '<span class=\"aa-band aa-band-ok\"></span>';\n"
+           "      else if (st === 'over') cell.innerHTML = '<span class=\"aa-band aa-band-over\"></span>';\n"
+           "      else if (st === 'under') cell.innerHTML = '<span class=\"aa-band aa-band-under\"></span>';\n"
+           "      else cell.textContent = '—';\n"
+           "      var sp = cell.querySelector('.aa-band');\n"
+           "      if (sp) sp.textContent = LBL[st];\n"
+           "    }\n"
+           "  }\n"
+           "  var oobBtn = document.getElementById('" wid "-oob-btn');\n"
+           "  if (oobBtn) {\n"
+           "    oobBtn.textContent = LBL.oobPrefix + ' (' + oobCnt + ')';\n"
+           "    oobBtn.classList.toggle('active', oobOnly);\n"
+           "  }\n"
            "}\n"
            "function syncVisibility() {\n"
            "  var vis = {};\n"
            "  for (var i = 0; i < rows.length; i++) {\n"
            "    var r = rows[i], id = r.getAttribute('data-row-id'), pid = r.getAttribute('data-parent-id');\n"
-           "    var show = !pid ? true : !!(vis[pid] && expandState[pid]);\n"
+           "    var st = r.getAttribute('data-band-status');\n"
+           "    var show = !pid ? (!oobOnly || st === 'over' || st === 'under') : !!(vis[pid] && expandState[pid]);\n"
            "    vis[id] = show;\n"
            "    r.style.display = show ? '' : 'none';\n"
            "    var isOpen = !!expandState[id];\n"
@@ -1623,6 +1725,9 @@
            "}\n"
            "var expBtn = document.getElementById('" wid "-expand');\n"
            "var colBtn = document.getElementById('" wid "-collapse');\n"
+           "var oobBtn = document.getElementById('" wid "-oob-btn');\n"
+           "var absEl = document.getElementById('" wid "-band-abs');\n"
+           "var relEl = document.getElementById('" wid "-band-rel');\n"
            "if (expBtn) expBtn.onclick = function() {\n"
            "  for (var i = 0; i < rows.length; i++) expandState[rows[i].getAttribute('data-row-id')] = true;\n"
            "  syncVisibility();\n"
@@ -1631,6 +1736,10 @@
            "  for (var i = 0; i < rows.length; i++) expandState[rows[i].getAttribute('data-row-id')] = false;\n"
            "  syncVisibility();\n"
            "};\n"
+           "if (oobBtn) oobBtn.onclick = function() { oobOnly = !oobOnly; refreshBands(); syncVisibility(); };\n"
+           "if (absEl) { absEl.oninput = function() { refreshBands(); syncVisibility(); }; }\n"
+           "if (relEl) { relEl.oninput = function() { refreshBands(); syncVisibility(); }; }\n"
+           "refreshBands();\n"
            "syncVisibility();\n"
            "})();\n")))
     (gnc:make-html-text
@@ -1640,9 +1749,16 @@
       ".aa-alloc-hdr { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }\n"
       ".aa-alloc-title { font-weight:600; font-size:1.0em; color:#1f2937; }\n"
       ".aa-alloc-hint { font-size:0.84em; color:#4b5563; font-style:italic; }\n"
-      ".aa-alloc-actions { display:flex; gap:6px; align-items:center; }\n"
+      ".aa-alloc-actions { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }\n"
       ".aa-alloc-actions button { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#1f2937; padding:3px 9px; font-size:0.84em; cursor:pointer; }\n"
       ".aa-alloc-actions button:hover { background:#eff6ff; border-color:#93c5fd; }\n"
+      ".aa-alloc-actions button.active { background:#b91c1c; border-color:#991b1b; color:#ffffff; font-weight:600; }\n"
+      ".aa-band-lbl { font-size:0.82em; color:#334155; display:inline-flex; align-items:center; gap:4px; }\n"
+      ".aa-band-input { width:56px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:3px; text-align:right; }\n"
+      ".aa-band { display:inline-block; padding:1px 7px; border-radius:10px; font-size:0.80em; font-weight:600; }\n"
+      ".aa-band-ok { background:#dcfce7; color:#166534; border:1px solid #86efac; }\n"
+      ".aa-band-over { background:#fef3c7; color:#92400e; border:1px solid #fcd34d; }\n"
+      ".aa-band-under { background:#fee2e2; color:#991b1b; border:1px solid #fca5a5; }\n"
       ".aa-alloc-tbl { width:100%; border-collapse:collapse; font-size:0.88em; background:#ffffff; border:1px solid #e5e7eb; }\n"
       ".aa-alloc-tbl th { background:#f8fafc; color:#334155; text-align:left; padding:6px 8px; border-bottom:1px solid #cbd5e1; }\n"
       ".aa-alloc-tbl td { padding:5px 8px; border-bottom:1px solid #f1f5f9; }\n"
@@ -1664,6 +1780,11 @@
       "      <span class='aa-alloc-hint'> — " (gnc:html-string-sanitize (G_ "Click a macro class to inspect its component accounts")) "</span>\n"
       "    </div>\n"
       "    <div class='aa-alloc-actions'>\n"
+      "      <label class='aa-band-lbl'>" (gnc:html-string-sanitize (G_ "Band ±pp"))
+      " <input type='number' class='aa-band-input' id='" wid "-band-abs' min='0' max='50' step='0.5' value='" (format #f "~,1f" band-abs-pp) "' /></label>\n"
+      "      <label class='aa-band-lbl'>" (gnc:html-string-sanitize (G_ "±% target"))
+      " <input type='number' class='aa-band-input' id='" wid "-band-rel' min='0' max='100' step='1' value='" (format #f "~,1f" band-rel-pct) "' /></label>\n"
+      "      <button type='button' id='" wid "-oob-btn'>" (gnc:html-string-sanitize (format #f (G_ "Out of Band (~a)") oob-macro-count)) "</button>\n"
       "      <button type='button' id='" wid "-expand'>" (gnc:html-string-sanitize (G_ "Expand All")) "</button>\n"
       "      <button type='button' id='" wid "-collapse'>" (gnc:html-string-sanitize (G_ "Collapse All")) "</button>\n"
       "    </div>\n"
@@ -1679,6 +1800,7 @@
       "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Difference")) "</th>"
       "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Diff (% pts)")) "</th>"
       "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Diff vs Target")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Status")) "</th>"
       "</tr></thead>\n"
       "      <tbody>\n" rows-html "      </tbody>\n"
       "      <tfoot><tr class='grand-total aa-alloc-total'>"
@@ -1690,6 +1812,7 @@
       "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency 0.0))) "</td>"
       "<td class='aa-num'>0.00%</td>"
       "<td class='aa-num'>0.00%</td>"
+      "<td class='aa-num'><span class='aa-band aa-band-ok'>" (gnc:html-string-sanitize (G_ "OK")) "</span></td>"
       "</tr></tfoot>\n"
       "    </table>\n"
       "  </div>\n"
@@ -1967,10 +2090,13 @@
            "  var annRet = P * vecDot(w, mu), rfAnn = P * rfP, sw = matVecMul(cov, w);\n"
            "  var varP = Math.max(0.0, vecDot(w, sw)), annVol = Math.sqrt(P * varP);\n"
            "  var sharpe = annVol > 1e-9 ? (annRet - rfAnn) / annVol : 0.0;\n"
-           "  var wSig = 0.0;\n"
-           "  for (var i = 0; i < w.length; i++) wSig += w[i] * Math.sqrt(P * Math.max(0.0, cov[i][i]));\n"
+           "  var wSig = 0.0, rc = new Array(w.length);\n"
+           "  for (var i = 0; i < w.length; i++) {\n"
+           "    wSig += w[i] * Math.sqrt(P * Math.max(0.0, cov[i][i]));\n"
+           "    rc[i] = varP > 1e-15 ? (w[i] * sw[i] / varP) : (1.0 / Math.max(1, w.length));\n"
+           "  }\n"
            "  var divRatio = annVol > 1e-9 ? wSig / annVol : 1.0;\n"
-           "  return { weights: w, annReturn: annRet, annVol: annVol, sharpe: sharpe, divRatio: divRatio };\n"
+           "  return { weights: w, riskContrib: rc, annReturn: annRet, annVol: annVol, sharpe: sharpe, divRatio: divRatio };\n"
            "}\n"
            "function computeFrontierJS(mu, cov, lo, hi, P, rfP) {\n"
            "  var k = mu.length, wMin = optMinVariance(cov, lo, hi), mMin = metricsFor(wMin, mu, rfP, cov, P);\n"
@@ -2055,6 +2181,19 @@
            "      var mcells = rows[sp.off].querySelectorAll('td');\n"
            "      for (var c = 0; c < cols.length && c + 1 < mcells.length; c++) {\n"
            "        mcells[c + 1].textContent = sp.fmt(cols[c][sp.key]);\n"
+           "      }\n"
+           "    }\n"
+           "  }\n"
+           "  var rtbl = document.getElementById(wid + '-risk-tbl');\n"
+           "  if (rtbl) {\n"
+           "    var rtbody = rtbl.querySelector('tbody');\n"
+           "    if (rtbody) {\n"
+           "      var rrows = rtbody.querySelectorAll('tr');\n"
+           "      for (var i = 0; i < n && i < rrows.length; i++) {\n"
+           "        var rcells = rrows[i].querySelectorAll('td');\n"
+           "        for (var c = 0; c < cols.length && c + 1 < rcells.length; c++) {\n"
+           "          if (cols[c].riskContrib) rcells[c + 1].textContent = (cols[c].riskContrib[i] * 100.0).toFixed(2) + '%';\n"
+           "        }\n"
            "      }\n"
            "    }\n"
            "  }\n"
@@ -2224,9 +2363,37 @@
       js-script
       "</script>\n"))))
 
+(define (extract-targeted-leaf-accounts macro-row)
+  (define (walk rows)
+    (append-map
+     (lambda (r)
+       (if (assoc-ref r 'isFlex)
+           '()
+           (let* ((kids (or (assoc-ref r 'children) '()))
+                  (targeted-sub-kids
+                   (filter (lambda (c)
+                             (and (not (assoc-ref c 'isFlex))
+                                  (not (eq? (assoc-ref c 'isDirectLeaf) #t))
+                                  (assoc-ref c 'hasTarget)))
+                           kids)))
+             (cond
+              ((pair? targeted-sub-kids)
+               (let ((direct-leaves
+                      (filter (lambda (c)
+                                (and (eq? (assoc-ref c 'isDirectLeaf) #t)
+                                     (assoc-ref c 'hasTarget)))
+                              kids)))
+                 (append direct-leaves (walk targeted-sub-kids))))
+              ((assoc-ref r 'hasTarget) (list r))
+              (else '())))))
+     rows))
+  (if macro-row
+      (walk (or (assoc-ref macro-row 'children) '()))
+      '()))
+
 (define (build-contribution-context active-macro-nodes outside-macros-direct
-                                    total-end-val contrib-cash contrib-strategy
-                                    opt-res)
+                                    total-end-val contrib-cash contrib-min-order
+                                    contrib-strategy opt-res macro-tree-data)
   (let* ((base-names (map macro-name active-macro-nodes))
          (base-actuals (map macro-actual-val active-macro-nodes))
          (base-targets (map (lambda (m) (/ (macro-effective m) 100.0))
@@ -2255,8 +2422,45 @@
                        (weights . ,(assoc-ref st 'weights))))
                    (vector->list (assoc-ref opt-res 'strategies)))
               '()))
-         (alloc (gnc:allocate-contribution
-                 contrib-strategy actuals targets contrib-cash cov-mat ppy)))
+         (alloc (gnc:allocate-contribution-with-min-order
+                 contrib-strategy actuals targets contrib-cash contrib-min-order
+                 cov-mat ppy))
+         (macro-amts (assoc-ref alloc 'amounts))
+         (sub-accounts-by-macro
+          (list->vector
+           (map
+            (lambda (idx _name)
+              (let* ((mrow (and (< idx (length macro-tree-data))
+                                (list-ref macro-tree-data idx)))
+                     (leaves (extract-targeted-leaf-accounts mrow)))
+                (if (null? leaves)
+                    #()
+                    (let* ((sub-acts (map (cut assoc-ref <> 'actualVal) leaves))
+                           (sub-tgts (map (lambda (r) (/ (assoc-ref r 'targetPct) 100.0))
+                                          leaves))
+                           (t-sum (fold + 0.0 sub-tgts))
+                           (macro-cash (vector-ref macro-amts idx))
+                           (sub-amts (gnc:allocate-sub-accounts
+                                      contrib-strategy sub-acts sub-tgts
+                                      macro-cash contrib-min-order)))
+                      (list->vector
+                       (map (lambda (leaf lidx)
+                              (let ((amt (vector-ref sub-amts lidx))
+                                    (act (assoc-ref leaf 'actualVal))
+                                    (tpct (assoc-ref leaf 'targetPct)))
+                                `((name . ,(assoc-ref leaf 'name))
+                                  (fullName . ,(assoc-ref leaf 'fullName))
+                                  (actualVal . ,act)
+                                  (targetPct . ,tpct)
+                                  (normWeight . ,(if (> t-sum 1e-9)
+                                                     (/ (/ tpct 100.0) t-sum)
+                                                     (/ 1.0 (length leaves))))
+                                  (amount . ,amt)
+                                  (newVal . ,(+ act amt)))))
+                            leaves
+                            (iota (length leaves))))))))
+            (iota (length names))
+            names))))
     `((names . ,(list->vector names))
       (actuals . ,(list->vector actuals))
       (targets . ,(list->vector (vector->list (assoc-ref alloc 'targetWeights))))
@@ -2264,6 +2468,7 @@
       (covMatrix . ,(or cov-mat #()))
       (periodsPerYear . ,ppy)
       (optTargets . ,(list->vector opt-targets))
+      (subAccounts . ,sub-accounts-by-macro)
       (alloc . ,alloc))))
 
 (define (make-contribution-allocator-widget wid report-currency width contrib-ctx)
@@ -2279,9 +2484,11 @@
          (cov-mat (assoc-ref contrib-ctx 'covMatrix))
          (ppy (assoc-ref contrib-ctx 'periodsPerYear))
          (opt-targets (assoc-ref contrib-ctx 'optTargets))
+         (sub-accounts-vec (assoc-ref contrib-ctx 'subAccounts))
          (alloc (assoc-ref contrib-ctx 'alloc))
          (cur-strat (assoc-ref alloc 'strategy))
          (cash (assoc-ref alloc 'cash))
+         (min-order (or (assoc-ref alloc 'minOrder) 0.0))
          (total-before (assoc-ref alloc 'totalBefore))
          (total-after (assoc-ref alloc 'totalAfter))
          (exact-cash (assoc-ref alloc 'exactRebalanceCash))
@@ -2294,6 +2501,9 @@
          (before-m (assoc-ref alloc 'beforeMetrics))
          (after-m (assoc-ref alloc 'afterMetrics))
          (n (vector-length names-vec))
+         (has-any-subs?
+          (any (lambda (i) (> (vector-length (vector-ref sub-accounts-vec i)) 0))
+               (iota n)))
          (cur-iso (gnc-commodity-get-mnemonic report-currency))
          (cur-sym (gnc-commodity-get-nice-symbol report-currency))
          (payload
@@ -2306,12 +2516,16 @@
             (covMatrix . ,cov-mat)
             (periodsPerYear . ,ppy)
             (optTargets . ,opt-targets)
+            (subAccounts . ,sub-accounts-vec)
             (initialCash . ,cash)
+            (initialMinOrder . ,min-order)
             (initialStrategy . ,cur-strat)
             (labels . ((title . ,(G_ "Macro Class Contribution Planner"))
                        (cashLabel . ,(G_ "Contribution Cash"))
                        (exactBtn . ,(G_ "Exact Rebalance"))
                        (clearBtn . ,(G_ "Clear"))
+                       (expandSubs . ,(G_ "Expand Sub-Orders"))
+                       (collapseSubs . ,(G_ "Collapse Sub-Orders"))
                        (configuredTargets . ,(G_ "Configured Targets"))
                        (strategyDescWaterfillRelative . ,(G_ "Relative Water-Filling equalizes the post-contribution funding ratio (Actual / Target) across the most underweight macro classes first — minimizing worst relative shortfall, chi-squared drift, and KL divergence without selling."))
                        (strategyDescWaterfillL2 . ,(G_ "Absolute Water-Filling projects onto the non-negative simplex to minimize Euclidean (L2 / percentage-point RMSE) deviation across all macro classes."))
@@ -2383,20 +2597,50 @@
                                   0.0))
                      (pp-cls (cond ((> rem-pp 0.005) " aa-pos")
                                    ((< rem-pp -0.005) " aa-neg")
-                                   (else ""))))
-                (string-append
-                 "<tr>"
-                 "<td>" (gnc:html-string-sanitize mname) "</td>"
-                 "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency cur-v))) "</td>"
-                 "<td class='aa-num'>" (format #f "~,2f%" cur-w) "</td>"
-                 "<td class='aa-num'>" (format #f "~,2f%" tgt-w) "</td>"
-                 "<td class='aa-num aa-contrib-amt'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency amt))) "</td>"
-                 "<td class='aa-num'>" (format #f "~,1f%" pcash) "</td>"
-                 "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency new-v))) "</td>"
-                 "<td class='aa-num'>" (format #f "~,2f%" new-w) "</td>"
-                 "<td class='aa-num" pp-cls "'>" (gnc:html-string-sanitize (format-signed-pct rem-pp 2)) "</td>"
-                 "<td class='aa-num" pp-cls "'>" (if (> tgt-w 1e-6) (gnc:html-string-sanitize (format-signed-pct rem-rel 2)) "—") "</td>"
-                 "</tr>\n")))
+                                   (else "")))
+                     (subs (vector->list (vector-ref sub-accounts-vec i)))
+                     (has-subs? (pair? subs))
+                     (macro-row-html
+                      (string-append
+                       "<tr class='aa-contrib-macro" (if has-subs? " aa-has-kids" "") "'"
+                       " data-macro-idx='" (number->string i) "'>"
+                       "<td>"
+                       (if has-subs? "<span class='aa-alloc-caret'>&#9656;</span> " "")
+                       (gnc:html-string-sanitize mname) "</td>"
+                       "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency cur-v))) "</td>"
+                       "<td class='aa-num'>" (format #f "~,2f%" cur-w) "</td>"
+                       "<td class='aa-num'>" (format #f "~,2f%" tgt-w) "</td>"
+                       "<td class='aa-num aa-contrib-amt'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency amt))) "</td>"
+                       "<td class='aa-num'>" (format #f "~,1f%" pcash) "</td>"
+                       "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency new-v))) "</td>"
+                       "<td class='aa-num'>" (format #f "~,2f%" new-w) "</td>"
+                       "<td class='aa-num" pp-cls "'>" (gnc:html-string-sanitize (format-signed-pct rem-pp 2)) "</td>"
+                       "<td class='aa-num" pp-cls "'>" (if (> tgt-w 1e-6) (gnc:html-string-sanitize (format-signed-pct rem-rel 2)) "—") "</td>"
+                       "</tr>\n"))
+                     (subs-html
+                      (string-concatenate
+                       (map
+                        (lambda (sub)
+                          (let* ((sact (assoc-ref sub 'actualVal))
+                                 (samt (assoc-ref sub 'amount))
+                                 (snew (assoc-ref sub 'newVal))
+                                 (spct-m (* 100.0 (assoc-ref sub 'normWeight)))
+                                 (spct-c (if (> cash 1e-9) (* 100.0 (/ samt cash)) 0.0)))
+                            (string-append
+                             "<tr class='aa-contrib-sub' data-macro-idx='" (number->string i) "' style='display:none;'>"
+                             "<td style='padding-left:24px;'>&#8627; " (gnc:html-string-sanitize (assoc-ref sub 'name)) "</td>"
+                             "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency sact))) "</td>"
+                             "<td class='aa-num'>—</td>"
+                             "<td class='aa-num'>" (format #f "~,1f% macro" spct-m) "</td>"
+                             "<td class='aa-num aa-contrib-amt'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency samt))) "</td>"
+                             "<td class='aa-num'>" (format #f "~,1f%" spct-c) "</td>"
+                             "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency snew))) "</td>"
+                             "<td class='aa-num'>—</td>"
+                             "<td class='aa-num'>—</td>"
+                             "<td class='aa-num'>—</td>"
+                             "</tr>\n")))
+                        subs))))
+                (string-append macro-row-html subs-html)))
             (iota n))))
          (summary-text
           (string-append
@@ -2430,6 +2674,8 @@
            "var D = assetAllocContribData;\n"
            "var wid = '" wid "';\n"
            "var n = D.names.length;\n"
+           "var subOpen = {};\n"
+           "for (var i = 0; i < n; i++) subOpen[i] = false;\n"
            "var hasIntl = (typeof Intl === 'object' && Intl && typeof Intl.NumberFormat === 'function');\n"
            "function fmtCur(v) {\n"
            "  var sign = v < -0.004 ? '-' : '';\n"
@@ -2444,10 +2690,10 @@
            "  var c = Math.abs(v) < eps ? 0.0 : v;\n"
            "  return (c > 0.0 ? '+' : '') + c.toFixed(dec) + '%';\n"
            "}\n"
-           "function normTarget(arr) {\n"
-           "  var out = new Array(n), s = 0.0;\n"
-           "  for (var i = 0; i < n; i++) { out[i] = Math.max(0.0, arr[i] || 0.0); s += out[i]; }\n"
-           "  if (s > 1e-9) for (var i = 0; i < n; i++) out[i] /= s;\n"
+           "function normTargetArr(arr) {\n"
+           "  var k = arr.length, out = new Array(k), s = 0.0;\n"
+           "  for (var i = 0; i < k; i++) { out[i] = Math.max(0.0, arr[i] || 0.0); s += out[i]; }\n"
+           "  if (s > 1e-9) for (var i = 0; i < k; i++) out[i] /= s;\n"
            "  return out;\n"
            "}\n"
            "function sumArr(a) { var s = 0.0; for (var i = 0; i < a.length; i++) s += a[i]; return s; }\n"
@@ -2460,15 +2706,18 @@
            "}\n"
            "function exactRebalanceCash(v, t) {\n"
            "  var vTot = sumArr(v), maxR = -1e18, hasA = false;\n"
-           "  for (var i = 0; i < n; i++) if (t[i] > 1e-9) { hasA = true; maxR = Math.max(maxR, v[i] / t[i]); }\n"
+           "  for (var i = 0; i < t.length; i++) if (t[i] > 1e-9) { hasA = true; maxR = Math.max(maxR, v[i] / t[i]); }\n"
            "  return hasA ? Math.max(0.0, maxR - vTot) : 0.0;\n"
            "}\n"
-           "function waterfillRelative(v, t, cash) {\n"
-           "  var out = new Array(n); for (var i = 0; i < n; i++) out[i] = 0.0;\n"
-           "  var active = []; for (var i = 0; i < n; i++) if (t[i] > 1e-9) active.push(i);\n"
-           "  if (!n || cash <= 1e-9 || !active.length) return out;\n"
+           "function waterfillRelativeMasked(v, t, cash, active) {\n"
+           "  var kLen = v.length, out = new Array(kLen); for (var i = 0; i < kLen; i++) out[i] = 0.0;\n"
+           "  if (!kLen || cash <= 1e-9 || !active.length) return out;\n"
            "  var vNew = sumArr(v) + cash;\n"
-           "  if (vNew <= 1e-9) { for (var k = 0; k < active.length; k++) out[active[k]] = cash * t[active[k]]; return fixResidual(out, active, cash); }\n"
+           "  if (vNew <= 1e-9) {\n"
+           "    var subT = 0.0; for (var k = 0; k < active.length; k++) subT += t[active[k]];\n"
+           "    for (var k = 0; k < active.length; k++) out[active[k]] = cash * (subT > 1e-9 ? t[active[k]] / subT : 1.0 / active.length);\n"
+           "    return fixResidual(out, active, cash);\n"
+           "  }\n"
            "  var items = active.map(function(i) { var T = t[i] * vNew; return { i: i, v: v[i], T: T, r: v[i] / T }; });\n"
            "  items.sort(function(a, b) { return a.r - b.r; });\n"
            "  var cumT = 0.0, cumV = 0.0, tau = 0.0;\n"
@@ -2479,12 +2728,15 @@
            "  for (var k = 0; k < items.length; k++) out[items[k].i] = Math.max(0.0, tau * items[k].T - items[k].v);\n"
            "  return fixResidual(out, active, cash);\n"
            "}\n"
-           "function waterfillL2(v, t, cash) {\n"
-           "  var out = new Array(n); for (var i = 0; i < n; i++) out[i] = 0.0;\n"
-           "  var active = []; for (var i = 0; i < n; i++) if (t[i] > 1e-9) active.push(i);\n"
-           "  if (!n || cash <= 1e-9 || !active.length) return out;\n"
+           "function waterfillL2Masked(v, t, cash, active) {\n"
+           "  var kLen = v.length, out = new Array(kLen); for (var i = 0; i < kLen; i++) out[i] = 0.0;\n"
+           "  if (!kLen || cash <= 1e-9 || !active.length) return out;\n"
            "  var vNew = sumArr(v) + cash;\n"
-           "  if (vNew <= 1e-9) { for (var k = 0; k < active.length; k++) out[active[k]] = cash * t[active[k]]; return fixResidual(out, active, cash); }\n"
+           "  if (vNew <= 1e-9) {\n"
+           "    var subT = 0.0; for (var k = 0; k < active.length; k++) subT += t[active[k]];\n"
+           "    for (var k = 0; k < active.length; k++) out[active[k]] = cash * (subT > 1e-9 ? t[active[k]] / subT : 1.0 / active.length);\n"
+           "    return fixResidual(out, active, cash);\n"
+           "  }\n"
            "  var items = active.map(function(i) { return { i: i, d: t[i] * vNew - v[i] }; });\n"
            "  items.sort(function(a, b) { return b.d - a.d; });\n"
            "  var cumD = 0.0, lam = 0.0;\n"
@@ -2495,63 +2747,67 @@
            "  for (var k = 0; k < items.length; k++) out[items[k].i] = Math.max(0.0, items[k].d - lam);\n"
            "  return fixResidual(out, active, cash);\n"
            "}\n"
-           "function proportionalAlloc(v, t, cash) {\n"
-           "  var out = new Array(n); for (var i = 0; i < n; i++) out[i] = 0.0;\n"
-           "  var active = []; for (var i = 0; i < n; i++) if (t[i] > 1e-9) active.push(i);\n"
-           "  if (!n || cash <= 1e-9 || !active.length) return out;\n"
+           "function proportionalMasked(v, t, cash, active) {\n"
+           "  var kLen = v.length, out = new Array(kLen); for (var i = 0; i < kLen; i++) out[i] = 0.0;\n"
+           "  if (!kLen || cash <= 1e-9 || !active.length) return out;\n"
            "  var vNew = sumArr(v) + cash;\n"
-           "  if (vNew <= 1e-9) { for (var k = 0; k < active.length; k++) out[active[k]] = cash * t[active[k]]; return fixResidual(out, active, cash); }\n"
+           "  var subT = 0.0; for (var k = 0; k < active.length; k++) subT += t[active[k]];\n"
+           "  if (vNew <= 1e-9) {\n"
+           "    for (var k = 0; k < active.length; k++) out[active[k]] = cash * (subT > 1e-9 ? t[active[k]] / subT : 1.0 / active.length);\n"
+           "    return fixResidual(out, active, cash);\n"
+           "  }\n"
            "  var defs = active.map(function(i) { return Math.max(0.0, t[i] * vNew - v[i]); }), sDef = sumArr(defs);\n"
            "  if (sDef > 1e-9) for (var k = 0; k < active.length; k++) out[active[k]] = cash * defs[k] / sDef;\n"
-           "  else for (var k = 0; k < active.length; k++) out[active[k]] = cash * t[active[k]];\n"
+           "  else for (var k = 0; k < active.length; k++) out[active[k]] = cash * (subT > 1e-9 ? t[active[k]] / subT : 1.0 / active.length);\n"
            "  return fixResidual(out, active, cash);\n"
            "}\n"
            "function clampVal(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }\n"
            "function projectSimplexBounds(v, lo, hi) {\n"
-           "  var low = v[0] - hi[0], high = v[0] - lo[0];\n"
-           "  for (var i = 1; i < n; i++) { low = Math.min(low, v[i] - hi[i]); high = Math.max(high, v[i] - lo[i]); }\n"
+           "  var k = v.length, low = v[0] - hi[0], high = v[0] - lo[0];\n"
+           "  for (var i = 1; i < k; i++) { low = Math.min(low, v[i] - hi[i]); high = Math.max(high, v[i] - lo[i]); }\n"
            "  low -= 1.0; high += 1.0; var mid = 0.0;\n"
            "  for (var it = 0; it < 60; it++) {\n"
            "    mid = 0.5 * (low + high); var s = 0.0;\n"
-           "    for (var i = 0; i < n; i++) s += clampVal(v[i] - mid, lo[i], hi[i]);\n"
+           "    for (var i = 0; i < k; i++) s += clampVal(v[i] - mid, lo[i], hi[i]);\n"
            "    if (s > 1.0) low = mid; else high = mid;\n"
            "  }\n"
-           "  var out = new Array(n), tot = 0.0;\n"
-           "  for (var i = 0; i < n; i++) { out[i] = clampVal(v[i] - mid, lo[i], hi[i]); tot += out[i]; }\n"
+           "  var out = new Array(k), tot = 0.0;\n"
+           "  for (var i = 0; i < k; i++) { out[i] = clampVal(v[i] - mid, lo[i], hi[i]); tot += out[i]; }\n"
            "  var rem = 1.0 - tot;\n"
-           "  for (var i = 0; i < n && Math.abs(rem) > 1e-12; i++) {\n"
+           "  for (var i = 0; i < k && Math.abs(rem) > 1e-12; i++) {\n"
            "    var cand = clampVal(out[i] + rem, lo[i], hi[i]); rem -= (cand - out[i]); out[i] = cand;\n"
            "  }\n"
            "  return out;\n"
            "}\n"
-           "function minActiveRisk(v, t, covRaw, cash) {\n"
-           "  var active = []; for (var i = 0; i < n; i++) if (t[i] > 1e-9) active.push(i);\n"
-           "  var vNew = sumArr(v) + cash;\n"
-           "  if (!D.hasCov || !covRaw || covRaw.length !== n || cash <= 1e-9 || vNew <= 1e-9 || !active.length) return waterfillRelative(v, t, cash);\n"
-           "  var tr = 0.0; for (var i = 0; i < n; i++) tr += covRaw[i][i];\n"
-           "  var eps = 1e-10 * Math.max(1e-8, tr / Math.max(1, n)), cov = new Array(n);\n"
-           "  for (var i = 0; i < n; i++) { cov[i] = new Array(n); for (var j = 0; j < n; j++) cov[i][j] = 0.5 * (covRaw[i][j] + covRaw[j][i]) + (i === j ? eps : 0.0); }\n"
-           "  var alpha = cash / vNew, u = new Array(n), lo = new Array(n), hi = new Array(n);\n"
-           "  for (var i = 0; i < n; i++) { u[i] = v[i] / vNew - t[i]; lo[i] = 0.0; hi[i] = t[i] > 1e-9 ? 1.0 : 0.0; }\n"
-           "  var c0 = waterfillRelative(v, t, cash), x = new Array(n);\n"
-           "  for (var i = 0; i < n; i++) x[i] = c0[i] / cash;\n"
+           "function minActiveRiskMasked(v, t, covRaw, cash, active) {\n"
+           "  var kLen = v.length, vNew = sumArr(v) + cash;\n"
+           "  if (!D.hasCov || !covRaw || covRaw.length !== kLen || cash <= 1e-9 || vNew <= 1e-9 || !active.length) return waterfillRelativeMasked(v, t, cash, active);\n"
+           "  var isAct = new Array(kLen); for (var i = 0; i < kLen; i++) isAct[i] = false;\n"
+           "  for (var k = 0; k < active.length; k++) isAct[active[k]] = true;\n"
+           "  var tr = 0.0; for (var i = 0; i < kLen; i++) tr += covRaw[i][i];\n"
+           "  var eps = 1e-10 * Math.max(1e-8, tr / Math.max(1, kLen)), cov = new Array(kLen);\n"
+           "  for (var i = 0; i < kLen; i++) { cov[i] = new Array(kLen); for (var j = 0; j < kLen; j++) cov[i][j] = 0.5 * (covRaw[i][j] + covRaw[j][i]) + (i === j ? eps : 0.0); }\n"
+           "  var alpha = cash / vNew, u = new Array(kLen), lo = new Array(kLen), hi = new Array(kLen);\n"
+           "  for (var i = 0; i < kLen; i++) { u[i] = v[i] / vNew - t[i]; lo[i] = 0.0; hi[i] = isAct[i] ? 1.0 : 0.0; }\n"
+           "  var c0 = waterfillRelativeMasked(v, t, cash, active), x = new Array(kLen);\n"
+           "  for (var i = 0; i < kLen; i++) x[i] = c0[i] / cash;\n"
            "  x = projectSimplexBounds(x, lo, hi);\n"
            "  function objGrad(xk) {\n"
-           "    var diff = new Array(n), sdiff = new Array(n), f = 0.0, g = new Array(n);\n"
-           "    for (var i = 0; i < n; i++) diff[i] = u[i] + alpha * xk[i];\n"
-           "    for (var i = 0; i < n; i++) { var s = 0.0; for (var j = 0; j < n; j++) s += cov[i][j] * diff[j]; sdiff[i] = s; f += 0.5 * diff[i] * s; g[i] = alpha * s; }\n"
+           "    var diff = new Array(kLen), f = 0.0, g = new Array(kLen);\n"
+           "    for (var i = 0; i < kLen; i++) diff[i] = u[i] + alpha * xk[i];\n"
+           "    for (var i = 0; i < kLen; i++) { var s = 0.0; for (var j = 0; j < kLen; j++) s += cov[i][j] * diff[j]; f += 0.5 * diff[i] * s; g[i] = alpha * s; }\n"
            "    return { f: f, grad: g };\n"
            "  }\n"
            "  var initStep = 2.0 / Math.max(1e-12, alpha * alpha * Math.max(1e-12, tr)), step = initStep;\n"
            "  for (var it = 0; it < 400; it++) {\n"
            "    var og = objGrad(x), f = og.f, grad = og.grad, gn = 0.0;\n"
-           "    for (var i = 0; i < n; i++) gn += grad[i] * grad[i];\n"
+           "    for (var i = 0; i < kLen; i++) gn += grad[i] * grad[i];\n"
            "    if (Math.sqrt(gn) < 1e-15) break;\n"
            "    var aStep = step, acc = false;\n"
            "    for (var bt = 0; bt < 30; bt++) {\n"
-           "      var nextV = new Array(n); for (var i = 0; i < n; i++) nextV[i] = x[i] - aStep * grad[i];\n"
+           "      var nextV = new Array(kLen); for (var i = 0; i < kLen; i++) nextV[i] = x[i] - aStep * grad[i];\n"
            "      var cand = projectSimplexBounds(nextV, lo, hi), fc = objGrad(cand).f, lin = 0.0, diffInf = 0.0;\n"
-           "      for (var i = 0; i < n; i++) { lin += grad[i] * (cand[i] - x[i]); diffInf = Math.max(diffInf, Math.abs(cand[i] - x[i])); }\n"
+           "      for (var i = 0; i < kLen; i++) { lin += grad[i] * (cand[i] - x[i]); diffInf = Math.max(diffInf, Math.abs(cand[i] - x[i])); }\n"
            "      if (fc - f <= 1e-4 * lin || fc - f < -1e-15) {\n"
            "        x = cand; acc = true;\n"
            "        if (diffInf < 1e-10) { it = 400; break; }\n"
@@ -2561,8 +2817,48 @@
            "    }\n"
            "    if (!acc) break;\n"
            "  }\n"
-           "  var out = new Array(n); for (var i = 0; i < n; i++) out[i] = cash * Math.max(0.0, x[i]);\n"
+           "  var out = new Array(kLen); for (var i = 0; i < kLen; i++) out[i] = cash * Math.max(0.0, x[i]);\n"
            "  return fixResidual(out, active, cash);\n"
+           "}\n"
+           "function runMasked(strat, v, t, cash, covRaw, active) {\n"
+           "  if (strat === 'waterfill-l2') return waterfillL2Masked(v, t, cash, active);\n"
+           "  if (strat === 'min-active-risk' && covRaw) return minActiveRiskMasked(v, t, covRaw, cash, active);\n"
+           "  if (strat === 'proportional') return proportionalMasked(v, t, cash, active);\n"
+           "  return waterfillRelativeMasked(v, t, cash, active);\n"
+           "}\n"
+           "function solveWithMinOrder(strat, v, t, cash, minOrd, covRaw) {\n"
+           "  var kLen = v.length, elig = new Array(kLen), active = [];\n"
+           "  for (var i = 0; i < kLen; i++) { elig[i] = t[i] > 1e-9; if (elig[i]) active.push(i); }\n"
+           "  if (!active.length || cash <= 1e-9) { var z = new Array(kLen); for (var i = 0; i < kLen; i++) z[i] = 0.0; return z; }\n"
+           "  if (minOrd <= 1e-6) return runMasked(strat, v, t, cash, covRaw, active);\n"
+           "  var vNew = sumArr(v) + cash;\n"
+           "  if (cash < minOrd) {\n"
+           "    var out = new Array(kLen); for (var i = 0; i < kLen; i++) out[i] = 0.0;\n"
+           "    var best = active[0], bestR = vNew > 1e-9 ? v[best] / (t[best] * vNew) : -t[best];\n"
+           "    for (var k = 1; k < active.length; k++) {\n"
+           "      var idx = active[k], r = vNew > 1e-9 ? v[idx] / (t[idx] * vNew) : -t[idx];\n"
+           "      if (r < bestR) { bestR = r; best = idx; }\n"
+           "    }\n"
+           "    out[best] = cash; return out;\n"
+           "  }\n"
+           "  for (;;) {\n"
+           "    var act = []; for (var i = 0; i < kLen; i++) if (elig[i]) act.push(i);\n"
+           "    var amts = runMasked(strat, v, t, cash, covRaw, act);\n"
+           "    var drop = -1, minAmt = 1e18;\n"
+           "    for (var k = 0; k < act.length; k++) {\n"
+           "      var idx = act[k];\n"
+           "      if (amts[idx] > 1e-6 && amts[idx] < minOrd - 1e-6 && amts[idx] < minAmt) { minAmt = amts[idx]; drop = idx; }\n"
+           "    }\n"
+           "    if (drop < 0 || act.length <= 1) return amts;\n"
+           "    elig[drop] = false;\n"
+           "  }\n"
+           "}\n"
+           "function allocateSubJS(subs, strat, macroCash, minOrd) {\n"
+           "  if (!subs || !subs.length) return [];\n"
+           "  var sv = subs.map(function(s) { return s.actualVal; });\n"
+           "  var st = normTargetArr(subs.map(function(s) { return s.targetPct / 100.0; }));\n"
+           "  var subStrat = (strat === 'min-active-risk') ? 'waterfill-relative' : strat;\n"
+           "  return solveWithMinOrder(subStrat, sv, st, macroCash, minOrd, null);\n"
            "}\n"
            "function driftMetrics(w, t) {\n"
            "  var maxR = 0.0, sSq = 0.0, ar = null;\n"
@@ -2581,23 +2877,29 @@
            "  var sel = document.getElementById(wid + '-target-src');\n"
            "  var key = sel ? sel.value : 'configured';\n"
            "  if (key !== 'configured' && D.optTargets) {\n"
-           "    for (var i = 0; i < D.optTargets.length; i++) if (D.optTargets[i].key === key) return normTarget(D.optTargets[i].weights);\n"
+           "    for (var i = 0; i < D.optTargets.length; i++) if (D.optTargets[i].key === key) return normTargetArr(D.optTargets[i].weights);\n"
            "  }\n"
-           "  return normTarget(D.configuredTargets);\n"
+           "  return normTargetArr(D.configuredTargets);\n"
+           "}\n"
+           "function updateSubToggleLabel() {\n"
+           "  var btn = document.getElementById(wid + '-toggle-subs');\n"
+           "  if (!btn) return;\n"
+           "  var allOpen = true;\n"
+           "  for (var i = 0; i < n; i++) if (D.subAccounts[i] && D.subAccounts[i].length && !subOpen[i]) { allOpen = false; break; }\n"
+           "  btn.textContent = allOpen ? D.labels.collapseSubs : D.labels.expandSubs;\n"
            "}\n"
            "function updateUI() {\n"
            "  var cashEl = document.getElementById(wid + '-cash');\n"
+           "  var minEl = document.getElementById(wid + '-min-order');\n"
            "  var stratEl = document.getElementById(wid + '-strategy');\n"
            "  if (!cashEl || !stratEl) return;\n"
            "  var rawCash = parseFloat((cashEl.value || '').replace(',', '.'));\n"
            "  var cash = (!isNaN(rawCash) && rawCash > 0.0) ? rawCash : 0.0;\n"
+           "  var rawMin = minEl ? parseFloat((minEl.value || '0').replace(',', '.')) : 0.0;\n"
+           "  var minOrd = (!isNaN(rawMin) && rawMin > 0.0) ? rawMin : 0.0;\n"
            "  var strat = stratEl.value || 'waterfill-relative';\n"
            "  var t = getSelectedTargets(), v = D.actuals;\n"
-           "  var amts;\n"
-           "  if (strat === 'waterfill-l2') amts = waterfillL2(v, t, cash);\n"
-           "  else if (strat === 'min-active-risk') amts = minActiveRisk(v, t, D.covMatrix, cash);\n"
-           "  else if (strat === 'proportional') amts = proportionalAlloc(v, t, cash);\n"
-           "  else amts = waterfillRelative(v, t, cash);\n"
+           "  var amts = solveWithMinOrder(strat, v, t, cash, minOrd, D.covMatrix);\n"
            "  var vBefore = sumArr(v), vAfter = vBefore + cash, exCash = exactRebalanceCash(v, t);\n"
            "  var curW = new Array(n), newW = new Array(n), newV = new Array(n);\n"
            "  for (var i = 0; i < n; i++) {\n"
@@ -2637,32 +2939,64 @@
            "  if (tbody) {\n"
            "    tbody.innerHTML = '';\n"
            "    for (var i = 0; i < n; i++) {\n"
-           "      var tr = document.createElement('tr');\n"
-           "      var pctC = cash > 1e-9 ? (100.0 * amts[i] / cash) : 0.0;\n"
-           "      var curP = curW[i] * 100.0, tgtP = t[i] * 100.0, newP = newW[i] * 100.0;\n"
-           "      var remPP = newP - tgtP, remRel = tgtP > 1e-6 ? 100.0 * remPP / tgtP : 0.0;\n"
-           "      var cls = remPP > 0.005 ? ' aa-pos' : (remPP < -0.005 ? ' aa-neg' : '');\n"
-           "      var barW = Math.min(100.0, Math.max(0.0, pctC)).toFixed(1);\n"
-           "      var cells = [\n"
-           "        { txt: D.names[i], cls: '' },\n"
-           "        { txt: fmtCur(v[i]), cls: 'aa-num' },\n"
-           "        { txt: curP.toFixed(2) + '%', cls: 'aa-num' },\n"
-           "        { txt: tgtP.toFixed(2) + '%', cls: 'aa-num' },\n"
-           "        { txt: fmtCur(amts[i]), cls: 'aa-num aa-contrib-amt' },\n"
-           "        { html: '<span class=\"aa-cbar-wrap\"><span class=\"aa-cbar-fill\" style=\"width:' + barW + '%\"></span></span> ' + pctC.toFixed(1) + '%', cls: 'aa-num' },\n"
-           "        { txt: fmtCur(newV[i]), cls: 'aa-num' },\n"
-           "        { txt: newP.toFixed(2) + '%', cls: 'aa-num' },\n"
-           "        { txt: fmtSignedPct(remPP, 2), cls: 'aa-num' + cls },\n"
-           "        { txt: tgtP > 1e-6 ? fmtSignedPct(remRel, 2) : '—', cls: 'aa-num' + cls }\n"
-           "      ];\n"
-           "      for (var c = 0; c < cells.length; c++) {\n"
-           "        var td = document.createElement('td');\n"
-           "        if (cells[c].cls) td.className = cells[c].cls;\n"
-           "        if (cells[c].html !== undefined) td.innerHTML = cells[c].html;\n"
-           "        else td.textContent = cells[c].txt;\n"
-           "        tr.appendChild(td);\n"
-           "      }\n"
-           "      tbody.appendChild(tr);\n"
+           "      (function(idx) {\n"
+           "        var subs = D.subAccounts[idx] || [];\n"
+           "        var hasSubs = subs.length > 0;\n"
+           "        var tr = document.createElement('tr');\n"
+           "        tr.className = 'aa-contrib-macro' + (hasSubs ? ' aa-has-kids' : '');\n"
+           "        if (hasSubs) {\n"
+           "          tr.onclick = function() { subOpen[idx] = !subOpen[idx]; updateUI(); };\n"
+           "        }\n"
+           "        var pctC = cash > 1e-9 ? (100.0 * amts[idx] / cash) : 0.0;\n"
+           "        var curP = curW[idx] * 100.0, tgtP = t[idx] * 100.0, newP = newW[idx] * 100.0;\n"
+           "        var remPP = newP - tgtP, remRel = tgtP > 1e-6 ? 100.0 * remPP / tgtP : 0.0;\n"
+           "        var cls = remPP > 0.005 ? ' aa-pos' : (remPP < -0.005 ? ' aa-neg' : '');\n"
+           "        var barW = Math.min(100.0, Math.max(0.0, pctC)).toFixed(1);\n"
+           "        var nameHtml = (hasSubs ? '<span class=\"aa-alloc-caret\">' + (subOpen[idx] ? '\\u25be' : '\\u25b8') + '</span> ' : '');\n"
+           "        var td0 = document.createElement('td'); td0.innerHTML = nameHtml; var spN = document.createElement('span'); spN.textContent = D.names[idx]; td0.appendChild(spN); tr.appendChild(td0);\n"
+           "        var cells = [\n"
+           "          { txt: fmtCur(v[idx]), cls: 'aa-num' },\n"
+           "          { txt: curP.toFixed(2) + '%', cls: 'aa-num' },\n"
+           "          { txt: tgtP.toFixed(2) + '%', cls: 'aa-num' },\n"
+           "          { txt: fmtCur(amts[idx]), cls: 'aa-num aa-contrib-amt' },\n"
+           "          { html: '<span class=\"aa-cbar-wrap\"><span class=\"aa-cbar-fill\" style=\"width:' + barW + '%\"></span></span> ' + pctC.toFixed(1) + '%', cls: 'aa-num' },\n"
+           "          { txt: fmtCur(newV[idx]), cls: 'aa-num' },\n"
+           "          { txt: newP.toFixed(2) + '%', cls: 'aa-num' },\n"
+           "          { txt: fmtSignedPct(remPP, 2), cls: 'aa-num' + cls },\n"
+           "          { txt: tgtP > 1e-6 ? fmtSignedPct(remRel, 2) : '—', cls: 'aa-num' + cls }\n"
+           "        ];\n"
+           "        for (var c = 0; c < cells.length; c++) {\n"
+           "          var td = document.createElement('td');\n"
+           "          if (cells[c].cls) td.className = cells[c].cls;\n"
+           "          if (cells[c].html !== undefined) td.innerHTML = cells[c].html; else td.textContent = cells[c].txt;\n"
+           "          tr.appendChild(td);\n"
+           "        }\n"
+           "        tbody.appendChild(tr);\n"
+           "        if (hasSubs) {\n"
+           "          var sAmts = allocateSubJS(subs, strat, amts[idx], minOrd);\n"
+           "          for (var j = 0; j < subs.length; j++) {\n"
+           "            var s = subs[j], sAmt = sAmts[j] || 0.0, sNew = s.actualVal + sAmt;\n"
+           "            var sPctC = cash > 1e-9 ? (100.0 * sAmt / cash) : 0.0;\n"
+           "            var strTr = document.createElement('tr');\n"
+           "            strTr.className = 'aa-contrib-sub';\n"
+           "            strTr.style.display = subOpen[idx] ? '' : 'none';\n"
+           "            var std0 = document.createElement('td'); std0.style.paddingLeft = '24px'; std0.textContent = '\\u21b3 ' + s.name; strTr.appendChild(std0);\n"
+           "            var sCells = [\n"
+           "              { txt: fmtCur(s.actualVal), cls: 'aa-num' },\n"
+           "              { txt: '—', cls: 'aa-num' },\n"
+           "              { txt: (s.normWeight * 100.0).toFixed(1) + '% macro', cls: 'aa-num' },\n"
+           "              { txt: fmtCur(sAmt), cls: 'aa-num aa-contrib-amt' },\n"
+           "              { txt: sPctC.toFixed(1) + '%', cls: 'aa-num' },\n"
+           "              { txt: fmtCur(sNew), cls: 'aa-num' },\n"
+           "              { txt: '—', cls: 'aa-num' }, { txt: '—', cls: 'aa-num' }, { txt: '—', cls: 'aa-num' }\n"
+           "            ];\n"
+           "            for (var sc = 0; sc < sCells.length; sc++) {\n"
+           "              var std = document.createElement('td'); std.className = sCells[sc].cls; std.textContent = sCells[sc].txt; strTr.appendChild(std);\n"
+           "            }\n"
+           "            tbody.appendChild(strTr);\n"
+           "          }\n"
+           "        }\n"
+           "      })(i);\n"
            "    }\n"
            "  }\n"
            "  if (tfoot) {\n"
@@ -2678,15 +3012,25 @@
            "    }\n"
            "    tfoot.appendChild(ftr);\n"
            "  }\n"
+           "  updateSubToggleLabel();\n"
            "}\n"
            "var card = document.getElementById(wid + '-card');\n"
            "if (card) {\n"
            "  var cashEl = document.getElementById(wid + '-cash');\n"
+           "  var minEl = document.getElementById(wid + '-min-order');\n"
            "  var stratEl = document.getElementById(wid + '-strategy');\n"
            "  var tgtEl = document.getElementById(wid + '-target-src');\n"
+           "  var subBtn = document.getElementById(wid + '-toggle-subs');\n"
            "  if (cashEl) { cashEl.oninput = updateUI; cashEl.onchange = updateUI; }\n"
+           "  if (minEl) { minEl.oninput = updateUI; minEl.onchange = updateUI; }\n"
            "  if (stratEl) stratEl.onchange = updateUI;\n"
            "  if (tgtEl) tgtEl.onchange = updateUI;\n"
+           "  if (subBtn) subBtn.onclick = function() {\n"
+           "    var anyClosed = false;\n"
+           "    for (var i = 0; i < n; i++) if (D.subAccounts[i] && D.subAccounts[i].length && !subOpen[i]) { anyClosed = true; break; }\n"
+           "    for (var i = 0; i < n; i++) subOpen[i] = anyClosed;\n"
+           "    updateUI();\n"
+           "  };\n"
            "  var pBtns = card.querySelectorAll('[data-aa-preset]');\n"
            "  for (var i = 0; i < pBtns.length; i++) {\n"
            "    pBtns[i].onclick = function() {\n"
@@ -2712,9 +3056,10 @@
       ".aa-contrib-ctrl { font-size:0.88em; color:#334155; display:inline-flex; align-items:center; gap:5px; }\n"
       ".aa-contrib-ctrl select { padding:3px 6px; border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#1f2937; }\n"
       ".aa-contrib-cash-input { width:115px; padding:3px 6px; border:1px solid #2563eb; border-radius:3px; text-align:right; font-weight:600; background:#ffffff; }\n"
+      ".aa-contrib-min-input { width:90px; padding:3px 6px; border:1px solid #cbd5e1; border-radius:3px; text-align:right; background:#ffffff; }\n"
       ".aa-contrib-presets { display:inline-flex; flex-wrap:wrap; gap:4px; }\n"
-      ".aa-contrib-presets button { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#334155; padding:3px 8px; font-size:0.82em; cursor:pointer; }\n"
-      ".aa-contrib-presets button:hover { background:#eff6ff; border-color:#93c5fd; }\n"
+      ".aa-contrib-presets button, .aa-contrib-subbtn { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#334155; padding:3px 8px; font-size:0.82em; cursor:pointer; }\n"
+      ".aa-contrib-presets button:hover, .aa-contrib-subbtn:hover { background:#eff6ff; border-color:#93c5fd; }\n"
       ".aa-contrib-presets button.accent { background:#eef6ff; border-color:#2563eb; color:#1d4ed8; font-weight:600; }\n"
       ".aa-contrib-desc { font-size:0.84em; color:#475569; margin-bottom:6px; }\n"
       ".aa-contrib-summary { font-size:0.85em; color:#1e293b; background:#f8fafc; border:1px solid #e2e8f0; border-radius:4px; padding:6px 9px; margin-bottom:8px; }\n"
@@ -2722,6 +3067,8 @@
       ".aa-contrib-tbl th { background:#f8fafc; color:#334155; text-align:left; padding:6px 8px; border-bottom:1px solid #cbd5e1; }\n"
       ".aa-contrib-tbl td { padding:5px 8px; border-bottom:1px solid #f1f5f9; }\n"
       ".aa-contrib-tbl th.aa-num, .aa-contrib-tbl td.aa-num { text-align:right; white-space:nowrap; }\n"
+      ".aa-contrib-macro { font-weight:500; }\n"
+      ".aa-contrib-sub { background:#fafaf9; color:#475569; font-size:0.94em; }\n"
       ".aa-contrib-amt { font-weight:600; color:#1d4ed8; }\n"
       ".aa-contrib-total td { font-weight:600; background:#f8fafc; border-top:1px solid #cbd5e1; }\n"
       ".aa-cbar-wrap { display:inline-block; width:46px; height:8px; background:#e2e8f0; border-radius:4px; overflow:hidden; vertical-align:middle; }\n"
@@ -2732,6 +3079,8 @@
       "    <div class='aa-contrib-left'>\n"
       "      <label class='aa-contrib-ctrl'>" (gnc:html-string-sanitize (format #f (G_ "Contribution Cash (~a)") cur-iso))
       " <input type='number' class='aa-contrib-cash-input' id='" wid "-cash' min='0' step='any' value='" (format #f "~,2f" cash) "' /></label>\n"
+      "      <label class='aa-contrib-ctrl'>" (gnc:html-string-sanitize (format #f (G_ "Min Order (~a)") cur-iso))
+      " <input type='number' class='aa-contrib-min-input' id='" wid "-min-order' min='0' step='any' value='" (format #f "~,2f" min-order) "' /></label>\n"
       "      <div class='aa-contrib-presets'>\n"
       "        <button type='button' data-aa-preset='0.01'>+1%</button>\n"
       "        <button type='button' data-aa-preset='0.02'>+2%</button>\n"
@@ -2745,6 +3094,10 @@
       "      <label class='aa-contrib-ctrl'>" (gnc:html-string-sanitize (G_ "Strategy"))
       " <select id='" wid "-strategy'>\n" strategy-select-html "</select></label>\n"
       target-select-html
+      (if has-any-subs?
+          (string-append "      <button type='button' class='aa-contrib-subbtn' id='" wid "-toggle-subs'>"
+                         (gnc:html-string-sanitize (G_ "Expand Sub-Orders")) "</button>\n")
+          "")
       "    </div>\n"
       "  </div>\n"
       "  <div class='aa-contrib-desc' id='" wid "-desc'>"
@@ -2912,6 +3265,9 @@
          (account-levels (get-option pagename-allocation optname-levels))
          (contrib-cash (get-option pagename-allocation optname-contribution-cash))
          (contrib-strategy (get-option pagename-allocation optname-contribution-strategy))
+         (contrib-min-order (get-option pagename-allocation optname-contribution-min-order))
+         (band-abs-pp (get-option pagename-allocation optname-band-abs-pp))
+         (band-rel-pct (get-option pagename-allocation optname-band-rel-pct))
          (macro-classes-str (get-option pagename-macro-classes optname-macro-classes))
 
          (show-fullname? (get-option gnc:pagename-display optname-fullname))
@@ -3270,13 +3626,6 @@
                               report-currency exchange-fn
                               opt-min-w-pct opt-max-w-pct opt-fallback-rf-pct)))
                        (opt-res (and opt-ctx (assoc-ref opt-ctx 'result)))
-                       (contrib-ctx
-                        (and show-contribution?
-                             (pair? active-macro-nodes)
-                             (build-contribution-context
-                              active-macro-nodes outside-macros-direct
-                              total-end-val contrib-cash contrib-strategy
-                              opt-res)))
                        (acct-end-val
                         (lambda (acct)
                           (let ((series (hash-ref acct->val-series acct)))
@@ -3284,7 +3633,14 @@
                        (macro-tree-data
                         (build-macro-alloc-tree-data
                          active-macro-nodes acct->direct acct->eff-macro
-                         acct-end-val total-end-val acct->name)))
+                         acct-end-val total-end-val acct->name))
+                       (contrib-ctx
+                        (and show-contribution?
+                             (pair? active-macro-nodes)
+                             (build-contribution-context
+                              active-macro-nodes outside-macros-direct
+                              total-end-val contrib-cash contrib-min-order
+                              contrib-strategy opt-res macro-tree-data))))
 
                   ;; 1. Interactive recursive drill-down Pie Chart (Actual + Target dual rings, Account Tree + Macro Classes)
                   (when show-pie-chart?
@@ -3328,7 +3684,7 @@
                       (symbol->string (gensym "alloctbl"))
                       report-title (last dates-list) report-currency
                       width total-end-val total-allocation
-                      macro-tree-data)))
+                      macro-tree-data band-abs-pp band-rel-pct)))
 
                   ;; 2c. Macro Class Contribution Planner
                   (when contrib-ctx
@@ -3511,7 +3867,46 @@
                                       (lambda (v) (format #f "~,2f" v)))
                                 (list (G_ "Diversification Ratio") 'divRatio
                                       (lambda (v) (format #f "~,2f" v)))))
-                              (gnc:html-document-add-object! document otable)))
+                              (gnc:html-document-add-object! document otable)
+
+                              (gnc:html-document-add-object!
+                               document
+                               (gnc:make-html-text
+                                (gnc:html-markup "h4" (G_ "Risk Contribution (% of Portfolio Variance)"))))
+                              (let ((rtable (gnc:make-html-table)))
+                                (gnc:html-table-set-style!
+                                 rtable "table"
+                                 'attribute (list "id" (string-append opt-wid "-risk-tbl"))
+                                 'attribute (list "border" 0)
+                                 'attribute (list "cellspacing" 0)
+                                 'attribute (list "cellpadding" 4))
+                                (gnc:html-table-set-col-headers!
+                                 rtable
+                                 (append
+                                  (list (G_ "Macro Class")
+                                        (G_ "Current Target")
+                                        (G_ "Current Actual"))
+                                  (map (cut assoc-ref <> 'label) strategies)))
+                                (for-each
+                                 (lambda (idx mname)
+                                   (gnc:html-table-append-row!
+                                    rtable
+                                    (cons mname
+                                          (map (lambda (col)
+                                                 (let ((rcvec (assoc-ref col 'riskContrib)))
+                                                   (gnc:make-html-table-cell/markup
+                                                    "number-cell"
+                                                    (format #f "~,2f%" (* 100.0 (vector-ref rcvec idx))))))
+                                               all-cols))))
+                                 (iota (length opt-names))
+                                 opt-names)
+                                (gnc:html-table-append-row/markup!
+                                 rtable "grand-total"
+                                 (cons (gnc:make-html-table-cell/markup "total-label-cell" (G_ "Total"))
+                                       (map (lambda (_)
+                                              (gnc:make-html-table-cell/markup "total-number-cell" "100.00%"))
+                                            all-cols)))
+                                (gnc:html-document-add-object! document rtable))))
 
                             (gnc:html-document-add-object!
                              document
@@ -3671,6 +4066,7 @@
                                 (let* ((alloc (assoc-ref contrib-ctx 'alloc))
                                        (c-names (vector->list (assoc-ref contrib-ctx 'names)))
                                        (c-actuals (assoc-ref contrib-ctx 'actuals))
+                                       (c-subs (assoc-ref contrib-ctx 'subAccounts))
                                        (c-cur-w (assoc-ref alloc 'curWeights))
                                        (c-tgt-w (assoc-ref alloc 'targetWeights))
                                        (c-amts (assoc-ref alloc 'amounts))
@@ -3694,22 +4090,37 @@
                                           (G_ "New (%)")
                                           (G_ "Remaining Diff (% pts)")
                                           (G_ "Remaining Diff vs Target (%)")))
-                                   (map
+                                   (append-map
                                     (lambda (idx cname)
                                       (let* ((tw (* 100.0 (vector-ref c-tgt-w idx)))
                                              (nw (* 100.0 (vector-ref c-new-w idx)))
                                              (rem-pp (- nw tw))
-                                             (rem-rel (if (> tw 1e-6) (* 100.0 (/ rem-pp tw)) 0.0)))
-                                        (list cname
-                                              (vector-ref c-actuals idx)
-                                              (* 100.0 (vector-ref c-cur-w idx))
-                                              tw
-                                              (vector-ref c-amts idx)
-                                              (* 100.0 (vector-ref c-pct-c idx))
-                                              (vector-ref c-new-v idx)
-                                              nw
-                                              rem-pp
-                                              rem-rel)))
+                                             (rem-rel (if (> tw 1e-6) (* 100.0 (/ rem-pp tw)) 0.0))
+                                             (macro-line
+                                              (list cname
+                                                    (vector-ref c-actuals idx)
+                                                    (* 100.0 (vector-ref c-cur-w idx))
+                                                    tw
+                                                    (vector-ref c-amts idx)
+                                                    (* 100.0 (vector-ref c-pct-c idx))
+                                                    (vector-ref c-new-v idx)
+                                                    nw
+                                                    rem-pp
+                                                    rem-rel))
+                                             (sub-lines
+                                              (map
+                                               (lambda (sub)
+                                                 (let ((samt (assoc-ref sub 'amount)))
+                                                   (list (string-append "  -> " (assoc-ref sub 'fullName))
+                                                         (assoc-ref sub 'actualVal)
+                                                         ""
+                                                         (* 100.0 (assoc-ref sub 'normWeight))
+                                                         samt
+                                                         (if (> c-cash 1e-9) (* 100.0 (/ samt c-cash)) 0.0)
+                                                         (assoc-ref sub 'newVal)
+                                                         "" "" "")))
+                                               (vector->list (vector-ref c-subs idx)))))
+                                        (cons macro-line sub-lines)))
                                     (iota (length c-names))
                                     c-names)
                                    (list
@@ -3756,7 +4167,25 @@
                                     (cons (G_ "Sharpe Ratio (vs CDI)")
                                           (map (lambda (col) (assoc-ref col 'sharpe)) all-cols))
                                     (cons (G_ "Diversification Ratio")
-                                          (map (lambda (col) (assoc-ref col 'divRatio)) all-cols))))))))
+                                          (map (lambda (col) (assoc-ref col 'divRatio)) all-cols))
+                                    '()
+                                    (append
+                                     (list (G_ "Risk Contribution (% of Variance)")
+                                           (G_ "Current Target (%)")
+                                           (G_ "Current Actual (%)"))
+                                     (map (lambda (s)
+                                            (string-append (assoc-ref s 'label) " (%)"))
+                                          strategies)))
+                                   (map (lambda (idx mname)
+                                          (cons mname
+                                                (map (lambda (col)
+                                                       (* 100.0 (vector-ref (assoc-ref col 'riskContrib) idx)))
+                                                     all-cols)))
+                                        (iota (length opt-names))
+                                        opt-names)
+                                   (list
+                                    (cons (G_ "Total")
+                                          (map (lambda (_) 100.0) all-cols))))))))
                       (gnc:html-document-set-export-string
                        document
                        (gnc:lists->csv (append alloc-csv-rows contrib-csv-rows opt-csv-rows))))))))))))))))))

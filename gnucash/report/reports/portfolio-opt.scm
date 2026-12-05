@@ -55,6 +55,8 @@
 (export gnc:allocate-contribution-min-active-risk)
 (export gnc:allocate-contribution-proportional)
 (export gnc:allocate-contribution)
+(export gnc:allocate-contribution-with-min-order)
+(export gnc:allocate-sub-accounts)
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Shared Benchmark / CDI Helpers
@@ -1241,21 +1243,21 @@
                      active)))
           (max 0.0 (- max-ratio v-tot))))))
 
-(define (gnc:allocate-contribution-waterfill-relative actual-in target-in cash-in)
-  "Allocate buy-only cash via relative water-filling: equalizes post-contribution
-funding ratios (V_i + c_i) / (t_i * (V + C)) across all funded classes."
-  (let* ((v (ensure-fvec actual-in))
-         (t (normalize-target-vec target-in))
-         (n (vector-length v))
-         (cash (exact->inexact (max 0.0 cash-in)))
-         (active (active-target-indices t))
+(define (alloc-waterfill-relative-masked v t cash active)
+  (let* ((n (vector-length v))
          (out (make-vector n 0.0)))
     (cond
      ((or (= n 0) (<= cash 1e-9) (null? active))
       out)
      ((<= (+ (sum-fvec v) cash) 1e-9)
-      (for-each (lambda (i) (vector-set! out i (* cash (vector-ref t i)))) active)
-      (fix-cash-residual! out active cash))
+      (let ((sub-t (fold (lambda (i s) (+ s (vector-ref t i))) 0.0 active)))
+        (for-each (lambda (i)
+                    (vector-set! out i
+                                 (* cash (if (> sub-t 1e-9)
+                                             (/ (vector-ref t i) sub-t)
+                                             (/ 1.0 (length active))))))
+                  active)
+        (fix-cash-residual! out active cash)))
      (else
       (let* ((v-new (+ (sum-fvec v) cash))
              (items (sort
@@ -1286,21 +1288,29 @@ funding ratios (V_i + c_i) / (t_i * (V + C)) across all funded classes."
          items)
         (fix-cash-residual! out active cash))))))
 
-(define (gnc:allocate-contribution-waterfill-l2 actual-in target-in cash-in)
-  "Allocate buy-only cash by Euclidean projection: minimizes L2 weight error
-0.5 * sum((w_new_i - t_i)^2) subject to c_i >= 0 and sum(c_i) = cash."
+(define (gnc:allocate-contribution-waterfill-relative actual-in target-in cash-in)
+  "Allocate buy-only cash via relative water-filling: equalizes post-contribution
+funding ratios (V_i + c_i) / (t_i * (V + C)) across all funded classes."
   (let* ((v (ensure-fvec actual-in))
          (t (normalize-target-vec target-in))
-         (n (vector-length v))
-         (cash (exact->inexact (max 0.0 cash-in)))
-         (active (active-target-indices t))
+         (cash (exact->inexact (max 0.0 cash-in))))
+    (alloc-waterfill-relative-masked v t cash (active-target-indices t))))
+
+(define (alloc-waterfill-l2-masked v t cash active)
+  (let* ((n (vector-length v))
          (out (make-vector n 0.0)))
     (cond
      ((or (= n 0) (<= cash 1e-9) (null? active))
       out)
      ((<= (+ (sum-fvec v) cash) 1e-9)
-      (for-each (lambda (i) (vector-set! out i (* cash (vector-ref t i)))) active)
-      (fix-cash-residual! out active cash))
+      (let ((sub-t (fold (lambda (i s) (+ s (vector-ref t i))) 0.0 active)))
+        (for-each (lambda (i)
+                    (vector-set! out i
+                                 (* cash (if (> sub-t 1e-9)
+                                             (/ (vector-ref t i) sub-t)
+                                             (/ 1.0 (length active))))))
+                  active)
+        (fix-cash-residual! out active cash)))
      (else
       (let* ((v-new (+ (sum-fvec v) cash))
              (items (sort
@@ -1326,6 +1336,14 @@ funding ratios (V_i + c_i) / (t_i * (V + C)) across all funded classes."
          items)
         (fix-cash-residual! out active cash))))))
 
+(define (gnc:allocate-contribution-waterfill-l2 actual-in target-in cash-in)
+  "Allocate buy-only cash by Euclidean projection: minimizes L2 weight error
+0.5 * sum((w_new_i - t_i)^2) subject to c_i >= 0 and sum(c_i) = cash."
+  (let* ((v (ensure-fvec actual-in))
+         (t (normalize-target-vec target-in))
+         (cash (exact->inexact (max 0.0 cash-in))))
+    (alloc-waterfill-l2-masked v t cash (active-target-indices t))))
+
 (define (valid-cov-mat? cov-mat n)
   (and (vector? cov-mat)
        (= (vector-length cov-mat) n)
@@ -1333,18 +1351,12 @@ funding ratios (V_i + c_i) / (t_i * (V + C)) across all funded classes."
        (vector? (vector-ref cov-mat 0))
        (= (vector-length (vector-ref cov-mat 0)) n)))
 
-(define (gnc:allocate-contribution-min-active-risk actual-in target-in cov-in cash-in)
-  "Allocate buy-only cash to minimize post-contribution active tracking-error
-variance 0.5 * (w_new - t)^T Sigma (w_new - t)."
-  (let* ((v (ensure-fvec actual-in))
-         (t (normalize-target-vec target-in))
-         (n (vector-length v))
-         (cash (exact->inexact (max 0.0 cash-in)))
-         (active (active-target-indices t))
+(define (alloc-min-active-risk-masked v t cov-in cash active)
+  (let* ((n (vector-length v))
          (v-new (+ (sum-fvec v) cash)))
     (if (or (= n 0) (<= cash 1e-9) (null? active)
             (<= v-new 1e-9) (not (valid-cov-mat? cov-in n)))
-        (gnc:allocate-contribution-waterfill-relative v t cash)
+        (alloc-waterfill-relative-masked v t cash active)
         (let* ((cov (regularize-cov cov-in))
                (alpha (/ cash v-new))
                (u (let ((vec (make-vector n 0.0)))
@@ -1357,7 +1369,7 @@ variance 0.5 * (w_new - t)^T Sigma (w_new - t)."
                (hi (let ((vec (make-vector n 0.0)))
                      (for-each (lambda (i) (vector-set! vec i 1.0)) active)
                      vec))
-               (c0 (gnc:allocate-contribution-waterfill-relative v t cash))
+               (c0 (alloc-waterfill-relative-masked v t cash active))
                (x0 (let ((vec (make-vector n 0.0)))
                      (let loop ((i 0))
                        (when (< i n)
@@ -1381,32 +1393,52 @@ variance 0.5 * (w_new - t)^T Sigma (w_new - t)."
               (loop (1+ i))))
           (fix-cash-residual! out active cash)))))
 
-(define (gnc:allocate-contribution-proportional actual-in target-in cash-in)
-  "Allocate buy-only cash proportionally to positive currency deficits at (V + C)."
+(define (gnc:allocate-contribution-min-active-risk actual-in target-in cov-in cash-in)
+  "Allocate buy-only cash to minimize post-contribution active tracking-error
+variance 0.5 * (w_new - t)^T Sigma (w_new - t)."
   (let* ((v (ensure-fvec actual-in))
          (t (normalize-target-vec target-in))
-         (n (vector-length v))
-         (cash (exact->inexact (max 0.0 cash-in)))
-         (active (active-target-indices t))
+         (cash (exact->inexact (max 0.0 cash-in))))
+    (alloc-min-active-risk-masked v t cov-in cash (active-target-indices t))))
+
+(define (alloc-proportional-masked v t cash active)
+  (let* ((n (vector-length v))
          (out (make-vector n 0.0)))
     (cond
      ((or (= n 0) (<= cash 1e-9) (null? active))
       out)
      ((<= (+ (sum-fvec v) cash) 1e-9)
-      (for-each (lambda (i) (vector-set! out i (* cash (vector-ref t i)))) active)
-      (fix-cash-residual! out active cash))
+      (let ((sub-t (fold (lambda (i s) (+ s (vector-ref t i))) 0.0 active)))
+        (for-each (lambda (i)
+                    (vector-set! out i
+                                 (* cash (if (> sub-t 1e-9)
+                                             (/ (vector-ref t i) sub-t)
+                                             (/ 1.0 (length active))))))
+                  active)
+        (fix-cash-residual! out active cash)))
      (else
       (let* ((v-new (+ (sum-fvec v) cash))
              (deficits (map (lambda (i)
                               (max 0.0 (- (* (vector-ref t i) v-new) (vector-ref v i))))
                             active))
-             (sum-def (fold + 0.0 deficits)))
+             (sum-def (fold + 0.0 deficits))
+             (sub-t (fold (lambda (i s) (+ s (vector-ref t i))) 0.0 active)))
         (if (> sum-def 1e-9)
             (for-each (lambda (i d) (vector-set! out i (* cash (/ d sum-def))))
                       active deficits)
-            (for-each (lambda (i) (vector-set! out i (* cash (vector-ref t i))))
+            (for-each (lambda (i)
+                        (vector-set! out i (* cash (if (> sub-t 1e-9)
+                                                       (/ (vector-ref t i) sub-t)
+                                                       (/ 1.0 (length active))))))
                       active))
         (fix-cash-residual! out active cash))))))
+
+(define (gnc:allocate-contribution-proportional actual-in target-in cash-in)
+  "Allocate buy-only cash proportionally to positive currency deficits at (V + C)."
+  (let* ((v (ensure-fvec actual-in))
+         (t (normalize-target-vec target-in))
+         (cash (exact->inexact (max 0.0 cash-in))))
+    (alloc-proportional-masked v t cash (active-target-indices t))))
 
 (define (compute-drift-metrics w t cov-mat ppy)
   (let* ((n (vector-length t))
@@ -1447,31 +1479,34 @@ variance 0.5 * (w_new - t)^T Sigma (w_new - t)."
       (chi2 . ,chi2)
       (activeRiskAnn . ,active-risk))))
 
-(define (gnc:allocate-contribution strategy actual-in target-in cash-in cov-mat ppy)
-  "Compute buy-only contribution allocation and pre/post drift metrics."
-  (let* ((v (ensure-fvec actual-in))
-         (t (normalize-target-vec target-in))
-         (n (vector-length v))
-         (cash (exact->inexact (max 0.0 cash-in)))
+(define (resolve-contribution-strategy strategy n cov-mat)
+  (let ((strat-sym
+         (cond
+          ((symbol? strategy) strategy)
+          ((string? strategy) (string->symbol strategy))
+          (else 'waterfill-relative))))
+    (if (and (eq? strat-sym 'min-active-risk)
+             (not (valid-cov-mat? cov-mat n)))
+        'waterfill-relative
+        strat-sym)))
+
+(define (allocate-contribution-masked eff-strat v t cash cov-mat eligible-vec)
+  (let* ((n (vector-length v))
+         (active (filter (lambda (i)
+                           (and (> (vector-ref t i) 1e-9)
+                                (vector-ref eligible-vec i)))
+                         (iota n))))
+    (case eff-strat
+      ((waterfill-l2) (alloc-waterfill-l2-masked v t cash active))
+      ((min-active-risk) (alloc-min-active-risk-masked v t cov-mat cash active))
+      ((proportional) (alloc-proportional-masked v t cash active))
+      (else (alloc-waterfill-relative-masked v t cash active)))))
+
+(define (build-contribution-result eff-strat v t cash cov-mat ppy amounts min-ord)
+  (let* ((n (vector-length v))
          (v-before (sum-fvec v))
          (v-after (+ v-before cash))
          (exact-cash (gnc:contribution-exact-rebalance-cash v t))
-         (strat-sym
-          (cond
-           ((symbol? strategy) strategy)
-           ((string? strategy) (string->symbol strategy))
-           (else 'waterfill-relative)))
-         (eff-strat
-          (if (and (eq? strat-sym 'min-active-risk)
-                   (not (valid-cov-mat? cov-mat n)))
-              'waterfill-relative
-              strat-sym))
-         (amounts
-          (case eff-strat
-            ((waterfill-l2) (gnc:allocate-contribution-waterfill-l2 v t cash))
-            ((min-active-risk) (gnc:allocate-contribution-min-active-risk v t cov-mat cash))
-            ((proportional) (gnc:allocate-contribution-proportional v t cash))
-            (else (gnc:allocate-contribution-waterfill-relative v t cash))))
          (pct-cash (make-vector n 0.0))
          (new-vals (make-vector n 0.0))
          (cur-w (make-vector n 0.0))
@@ -1488,6 +1523,7 @@ variance 0.5 * (w_new - t)^T Sigma (w_new - t)."
           (loop (1+ i)))))
     `((strategy . ,(symbol->string eff-strat))
       (cash . ,cash)
+      (minOrder . ,min-ord)
       (totalBefore . ,v-before)
       (totalAfter . ,v-after)
       (exactRebalanceCash . ,exact-cash)
@@ -1499,3 +1535,86 @@ variance 0.5 * (w_new - t)^T Sigma (w_new - t)."
       (targetWeights . ,t)
       (beforeMetrics . ,(compute-drift-metrics cur-w t cov-mat ppy))
       (afterMetrics . ,(compute-drift-metrics new-w t cov-mat ppy)))))
+
+(define (gnc:allocate-contribution strategy actual-in target-in cash-in cov-mat ppy)
+  "Compute buy-only contribution allocation and pre/post drift metrics."
+  (let* ((v (ensure-fvec actual-in))
+         (t (normalize-target-vec target-in))
+         (n (vector-length v))
+         (cash (exact->inexact (max 0.0 cash-in)))
+         (eff-strat (resolve-contribution-strategy strategy n cov-mat))
+         (eligible (make-vector n #t))
+         (amounts (allocate-contribution-masked eff-strat v t cash cov-mat eligible)))
+    (build-contribution-result eff-strat v t cash cov-mat ppy amounts 0.0)))
+
+(define (gnc:allocate-contribution-with-min-order strategy actual-in target-in cash-in
+                                                  min-order-in cov-mat ppy)
+  "Compute buy-only contribution allocation pruning micro-orders below min-order-in."
+  (let* ((v (ensure-fvec actual-in))
+         (t (normalize-target-vec target-in))
+         (n (vector-length v))
+         (cash (exact->inexact (max 0.0 cash-in)))
+         (min-ord (exact->inexact (max 0.0 (or min-order-in 0.0)))))
+    (if (or (<= min-ord 1e-6) (<= cash 1e-9))
+        (gnc:allocate-contribution strategy v t cash cov-mat ppy)
+        (let* ((eff-strat (resolve-contribution-strategy strategy n cov-mat))
+               (active (active-target-indices t))
+               (v-new (+ (sum-fvec v) cash)))
+          (cond
+           ((null? active)
+            (build-contribution-result eff-strat v t cash cov-mat ppy
+                                       (make-vector n 0.0) min-ord))
+           ((< cash min-ord)
+            (let ((out (make-vector n 0.0))
+                  (best-i (car active))
+                  (best-r (if (> (abs v-new) 1e-9)
+                              (/ (vector-ref v (car active))
+                                 (* (vector-ref t (car active)) v-new))
+                              0.0)))
+              (for-each
+               (lambda (i)
+                 (let ((r (if (> (abs v-new) 1e-9)
+                              (/ (vector-ref v i) (* (vector-ref t i) v-new))
+                              (- (vector-ref t i)))))
+                   (when (< r best-r)
+                     (set! best-r r)
+                     (set! best-i i))))
+               (cdr active))
+              (vector-set! out best-i cash)
+              (build-contribution-result eff-strat v t cash cov-mat ppy out min-ord)))
+           (else
+            (let ((eligible (make-vector n #t)))
+              (let loop ()
+                (let* ((amts (allocate-contribution-masked
+                              eff-strat v t cash cov-mat eligible))
+                       (elig-active (filter (lambda (i) (vector-ref eligible i)) active))
+                       (below (filter (lambda (i)
+                                        (and (> (vector-ref amts i) 1e-6)
+                                             (< (vector-ref amts i) (- min-ord 1e-6))))
+                                      elig-active)))
+                  (if (or (null? below) (<= (length elig-active) 1))
+                      (build-contribution-result eff-strat v t cash cov-mat ppy amts min-ord)
+                      (let ((drop-i (fold (lambda (i best)
+                                            (if (< (vector-ref amts i) (vector-ref amts best))
+                                                i best))
+                                          (car below)
+                                          (cdr below))))
+                        (vector-set! eligible drop-i #f)
+                        (loop))))))))))))
+
+(define (gnc:allocate-sub-accounts strategy acct-actuals acct-targets macro-cash min-order)
+  "Distribute macro-cash across targeted component accounts inside a Macro Class."
+  (let* ((v (ensure-fvec acct-actuals))
+         (t (normalize-target-vec acct-targets))
+         (n (vector-length v))
+         (cash (exact->inexact (max 0.0 macro-cash)))
+         (t-sum (sum-fvec t)))
+    (if (or (= n 0) (<= cash 1e-9) (<= t-sum 1e-9))
+        (make-vector n 0.0)
+        (let* ((strat-sym (resolve-contribution-strategy strategy n #f))
+               (sub-strat (if (eq? strat-sym 'min-active-risk)
+                              'waterfill-relative
+                              strat-sym))
+               (res (gnc:allocate-contribution-with-min-order
+                     sub-strat v t cash min-order #f 12.0)))
+          (assoc-ref res 'amounts)))))
