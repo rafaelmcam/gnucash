@@ -22,7 +22,7 @@ ADJCLOSE_DRIFT_TOL = 0.001
 
 
 def spec_to_key(spec):
-    if spec in ("CDI", "IBOVESPA", "SP500_BRL"):
+    if spec in ("CDI", "IPCA", "IBOVESPA", "SP500_BRL"):
         return spec
     if spec.startswith("YAHOO:"):
         ticker = spec[len("YAHOO:"):].strip()
@@ -83,7 +83,15 @@ def save_cache(cache_path, fetched_start, fetched_end, rows):
     os.replace(tmp_path, cache_path)
 
 
-def compute_missing_intervals(start_eff, end_eff, fetched_start, fetched_end, today=None, latest_row_date=None):
+def compute_missing_intervals(
+    start_eff,
+    end_eff,
+    fetched_start,
+    fetched_end,
+    today=None,
+    latest_row_date=None,
+    trailing_overlap=TRAILING_OVERLAP_DAYS,
+):
     if start_eff > end_eff:
         return []
     if fetched_start is None or fetched_end is None:
@@ -92,7 +100,7 @@ def compute_missing_intervals(start_eff, end_eff, fetched_start, fetched_end, to
     if start_eff < fetched_start:
         intervals.append((start_eff, fetched_start - datetime.timedelta(days=1)))
     if end_eff > fetched_end:
-        overlap_start = max(start_eff, fetched_end - datetime.timedelta(days=TRAILING_OVERLAP_DAYS))
+        overlap_start = max(start_eff, fetched_end - datetime.timedelta(days=trailing_overlap))
         intervals.append((overlap_start, end_eff))
     elif (
         today is not None
@@ -100,13 +108,13 @@ def compute_missing_intervals(start_eff, end_eff, fetched_start, fetched_end, to
         and fetched_end >= today
         and (latest_row_date is None or latest_row_date < today)
     ):
-        overlap_start = max(start_eff, today - datetime.timedelta(days=TRAILING_OVERLAP_DAYS))
+        overlap_start = max(start_eff, today - datetime.timedelta(days=trailing_overlap))
         intervals.append((overlap_start, end_eff))
     return [(a, b) for (a, b) in intervals if a <= b]
 
 
 def has_historical_rescaling(spec, old_rows, new_rows, prev_fetched_end):
-    if spec == "CDI" or prev_fetched_end is None or not old_rows:
+    if spec in ("CDI", "IPCA") or prev_fetched_end is None or not old_rows:
         return False
     cutoff = prev_fetched_end.isoformat()
     for d_iso, new_val in new_rows.items():
@@ -128,24 +136,35 @@ def http_get_json(url, headers=None, timeout=20):
 
 def fetch_cdi(start_d, end_d):
     """Fetch daily CDI % rates from BCB SGS series 12."""
+    return _fetch_bcb_sgs(12, start_d, end_d, max_tol_days=7)
+
+
+def fetch_ipca(start_d, end_d):
+    """Fetch monthly IPCA % rates from BCB SGS series 433."""
+    aligned_start = datetime.date(start_d.year, start_d.month, 1)
+    return _fetch_bcb_sgs(433, aligned_start, end_d, max_tol_days=45)
+
+
+def _fetch_bcb_sgs(series_id, start_d, end_d, max_tol_days=7):
+    """Fetch BCB SGS JSON series into {YYYY-MM-DD: float}."""
     out = {}
     cur = start_d
     while cur <= end_d:
         chunk_end = min(end_d, cur + datetime.timedelta(days=BCB_CHUNK_DAYS))
         url = (
-            "https://api.bcb.gov.br/dados/serie/bcdata.sgs.12/dados"
+            f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{series_id}/dados"
             f"?formato=json&dataInicial={cur.strftime('%d/%m/%Y')}"
             f"&dataFinal={chunk_end.strftime('%d/%m/%Y')}"
         )
         try:
             payload = http_get_json(url)
         except urllib.error.HTTPError as exc:
-            if exc.code == 404 and (chunk_end - cur).days <= 7:
+            if exc.code == 404 and (chunk_end - cur).days <= max_tol_days:
                 payload = []
             else:
                 raise
         if isinstance(payload, dict) and ("error" in payload or "erro" in payload):
-            if (chunk_end - cur).days <= 7:
+            if (chunk_end - cur).days <= max_tol_days:
                 payload = []
             else:
                 raise RuntimeError(payload.get("error") or payload.get("erro") or "BCB API error")
@@ -227,6 +246,8 @@ def fetch_sp500_brl(start_d, end_d):
 def fetch_spec_interval(spec, start_d, end_d):
     if spec == "CDI":
         return fetch_cdi(start_d, end_d)
+    if spec == "IPCA":
+        return fetch_ipca(start_d, end_d)
     if spec == "IBOVESPA":
         return fetch_yahoo("^BVSP", start_d, end_d)
     if spec == "SP500_BRL":
@@ -242,8 +263,10 @@ def update_benchmark(spec, cache_dir, start_date, end_date, today=None):
         today = datetime.date.today()
     key = spec_to_key(spec)
     cache_path = os.path.join(cache_dir, f"{key}.csv")
+    lookback = 45 if spec == "IPCA" else LOOKBACK_DAYS
+    trailing_overlap = 45 if spec == "IPCA" else TRAILING_OVERLAP_DAYS
     end_eff = min(end_date, today)
-    start_eff = min(start_date - datetime.timedelta(days=LOOKBACK_DAYS), end_eff)
+    start_eff = min(start_date - datetime.timedelta(days=lookback), end_eff)
 
     fetched_start, fetched_end, rows = load_cache(cache_path)
     prev_fetched_start = fetched_start
@@ -256,6 +279,7 @@ def update_benchmark(spec, cache_dir, start_date, end_date, today=None):
         fetched_end,
         today=today,
         latest_row_date=latest_row_date,
+        trailing_overlap=trailing_overlap,
     )
     if not missing:
         return {

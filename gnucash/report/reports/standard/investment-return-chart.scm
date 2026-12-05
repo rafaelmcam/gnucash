@@ -67,6 +67,8 @@
 (define optname-show-table (N_ "Show table"))
 (define optname-show-summary (N_ "Show risk and return summary"))
 (define optname-show-drawdown (N_ "Show drawdown chart"))
+(define optname-rolling-window (N_ "Rolling return window"))
+(define optname-show-heatmap (N_ "Show monthly returns heatmap"))
 (define optname-plot-width (N_ "Plot Width"))
 (define optname-plot-height (N_ "Plot Height"))
 (define optname-line-width (N_ "Line Width"))
@@ -77,9 +79,11 @@
 
 (define pagename-benchmarks (N_ "Benchmarks"))
 (define optname-show-cdi (N_ "Show CDI"))
+(define optname-show-ipca (N_ "Show IPCA"))
 (define optname-show-ibov (N_ "Show IBOVESPA"))
 (define optname-show-sp500 (N_ "Show S&P 500 (BRL)"))
 (define optname-custom-tickers (N_ "Custom Yahoo Finance Tickers"))
+(define optname-real-return (N_ "Adjust returns for IPCA (Real)"))
 
 (define *benchmark-fetch-status* (make-hash-table))
 
@@ -150,6 +154,22 @@
       (N_ "Display an underwater drawdown chart (% below historical peak).")
       #t)
 
+    (gnc-register-multichoice-option options
+      gnc:pagename-display optname-rolling-window
+      "c3"
+      (N_ "Display a rolling trailing return chart over the selected window.")
+      "12m"
+      (list (vector 'none (N_ "None"))
+            (vector '6m (N_ "6 Months"))
+            (vector '12m (N_ "12 Months"))
+            (vector '24m (N_ "24 Months"))))
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-heatmap
+      "c4"
+      (N_ "Display a monthly calendar-year returns heatmap table (available on Monthly or finer step sizes).")
+      #t)
+
     (gnc:options-add-plot-size!
      options gnc:pagename-display
      optname-plot-width optname-plot-height "d"
@@ -180,6 +200,10 @@
       "a" (N_ "Overlay cumulative CDI return (fetched from BCB SGS) on the chart.") #f)
 
     (gnc-register-simple-boolean-option options
+      pagename-benchmarks optname-show-ipca
+      "a2" (N_ "Overlay cumulative IPCA inflation (fetched from BCB SGS) on the chart.") #f)
+
+    (gnc-register-simple-boolean-option options
       pagename-benchmarks optname-show-ibov
       "b" (N_ "Overlay IBOVESPA (^BVSP) cumulative return on the chart.") #f)
 
@@ -192,6 +216,12 @@
       "d"
       (N_ "Comma-separated Yahoo Finance tickers to compare (e.g. DIVO11.SA, BOVA11.SA).")
       "")
+
+    (gnc-register-simple-boolean-option options
+      pagename-benchmarks optname-real-return
+      "e"
+      (N_ "Deflate returns by cached IPCA inflation to display real (above-inflation) returns.")
+      #f)
 
     (gnc:options-set-default-section options gnc:pagename-general)
 
@@ -438,6 +468,50 @@
               (format #f "~ad (rec. ~a)" dur (gnc-print-time64 rec-date iso-fmt))
               (format #f "~ad (unrecovered)" dur))))))
 
+(define (irc-deflate-xirr-cfs xirr-cfs ipca-rows t0 iso-fmt)
+  (if (or (null? xirr-cfs) (null? ipca-rows))
+      #f
+      (let* ((raw-dates (dedupe-sorted-numbers (sort (cons t0 (map car xirr-cfs)) <)))
+             (date-isos (map (cut gnc-print-time64 <> iso-fmt) raw-dates))
+             (pi-series (gnc:compute-ipca-return-series ipca-rows date-isos)))
+        (if (not pi-series)
+            #f
+            (let ((pi-by-date (make-hash-table)))
+              (for-each (cut hashv-set! pi-by-date <> <>) raw-dates pi-series)
+              (let ((adj-cfs
+                     (map (lambda (cf)
+                            (let* ((d (car cf))
+                                   (amt (cdr cf))
+                                   (pi (or (hashv-ref pi-by-date d) 0.0))
+                                   (deflator (max 1e-12 (+ 1.0 pi))))
+                              (cons d (/ amt deflator))))
+                          xirr-cfs)))
+                (gnc:compute-xirr adj-cfs)))))))
+
+(define (irc-heatmap-cell val scale-max bold?)
+  (let* ((weight-css (if bold? "font-weight:bold;" ""))
+         (base-css (string-append "text-align:right;padding:4px 6px;border:1px solid #e5e5e5;"
+                                  weight-css)))
+    (if (not (irc-valid-real? val))
+        (let ((cell (gnc:make-html-table-cell "—")))
+          (gnc:html-table-cell-set-style!
+           cell "td" 'attribute (list "style" (string-append base-css "background:#f7f7f7;color:#999999;")))
+          cell)
+        (let* ((intensity (min 1.0 (/ (abs val) (max 1e-6 scale-max))))
+               (alpha (+ 0.10 (* 0.45 intensity)))
+               (colors-css
+                (cond
+                 ((> val 0.00005)
+                  (format #f "background:rgba(46,160,67,~,2f);color:#114b1f;" alpha))
+                 ((< val -0.00005)
+                  (format #f "background:rgba(215,58,73,~,2f);color:#7a111a;" alpha))
+                 (else
+                  "background:#f9f9f9;color:#333333;")))
+               (cell (gnc:make-html-table-cell (format #f "~,2f%" (* 100.0 val)))))
+          (gnc:html-table-cell-set-style!
+           cell "td" 'attribute (list "style" (string-append base-css colors-css)))
+          cell))))
+
 (define (investment-return-renderer report-obj export-type)
 
   (define (get-option section name)
@@ -464,6 +538,8 @@
          (show-table? (get-option gnc:pagename-display optname-show-table))
          (show-summary? (get-option gnc:pagename-display optname-show-summary))
          (show-drawdown? (get-option gnc:pagename-display optname-show-drawdown))
+         (rolling-window (get-option gnc:pagename-display optname-rolling-window))
+         (show-heatmap? (get-option gnc:pagename-display optname-show-heatmap))
          (height (get-option gnc:pagename-display optname-plot-height))
          (width (get-option gnc:pagename-display optname-plot-width))
          (line-width (get-option gnc:pagename-display optname-line-width))
@@ -472,9 +548,11 @@
          (tooltip-non-zero-only (get-option gnc:pagename-display optname-tooltip-non-zero-only))
 
          (show-cdi? (get-option pagename-benchmarks optname-show-cdi))
+         (show-ipca? (get-option pagename-benchmarks optname-show-ipca))
          (show-ibov? (get-option pagename-benchmarks optname-show-ibov))
          (show-sp500? (get-option pagename-benchmarks optname-show-sp500))
          (custom-tickers-str (get-option pagename-benchmarks optname-custom-tickers))
+         (real-return? (get-option pagename-benchmarks optname-real-return))
          (custom-tickers
           (delete-duplicates
            (filter (negate string-null?)
@@ -485,6 +563,7 @@
           (delete-duplicates
            (append
             (if show-cdi? (list (list "CDI" "CDI" "CDI" 'cdi)) '())
+            (if show-ipca? (list (list "IPCA" "IPCA" "IPCA" 'ipca)) '())
             (if show-ibov? (list (list "IBOVESPA" "IBOVESPA" "IBOVESPA" 'price)) '())
             (if show-sp500?
                 (list (list "SP500_BRL" "SP500_BRL" (G_ "S&P 500 (BRL)") 'price))
@@ -814,7 +893,8 @@
                                 (vn . ,vn)
                                 (net-invested . ,net-invested)
                                 (total-profit . ,total-profit)
-                                (xirr . ,xirr))))))))))
+                                (xirr . ,xirr)
+                                (xirr-cfs . ,xirr-cfs))))))))))
 
         (define (count-accounts current-depth accts)
           (fold
@@ -900,19 +980,64 @@
                           (f-start (car cached))
                           (f-end (cadr cached))
                           (rows (caddr cached))
-                          (series (if (eq? kind 'cdi)
-                                      (compute-cdi-return-series rows date-isos)
-                                      (compute-price-benchmark-series rows date-isos))))
+                          (series (cond
+                                   ((eq? kind 'cdi)
+                                    (compute-cdi-return-series rows date-isos))
+                                   ((eq? kind 'ipca)
+                                    (gnc:compute-ipca-return-series rows date-isos))
+                                   (else
+                                    (compute-price-benchmark-series rows date-isos)))))
                      (when (benchmark-needs-fetch? f-start f-end from-iso to-iso today-iso)
                        (set! missing-benchmarks (cons label missing-benchmarks)))
                      (and series (list 'benchmark #f label series '()
-                                       `((bench-kind . ,kind))))))
+                                       `((bench-kind . ,kind)
+                                         (rows . ,rows))))))
                  enabled-benchmarks))
-               (all-data (append portfolio-entries benchmark-entries)))
+               (ipca-cache-data
+                (if real-return?
+                    (let* ((ipca-path (string-append cache-dir "/IPCA.csv"))
+                           (cached (read-benchmark-cache ipca-path))
+                           (f-start (car cached))
+                           (f-end (cadr cached))
+                           (rows (caddr cached))
+                           (series (gnc:compute-ipca-return-series rows date-isos)))
+                      (when (and (benchmark-needs-fetch? f-start f-end from-iso to-iso today-iso)
+                                 (not (member "IPCA" missing-benchmarks)))
+                        (set! missing-benchmarks (cons "IPCA" missing-benchmarks)))
+                      (list rows series))
+                    (list '() #f)))
+               (ipca-rows (car ipca-cache-data))
+               (ipca-series (cadr ipca-cache-data))
+               (real-active? (and real-return? (pair? ipca-series)))
+               (all-data
+                (let ((raw (append portfolio-entries benchmark-entries)))
+                  (if (not real-active?)
+                      raw
+                      (let ((t0 (car dates-list)))
+                        (map (lambda (entry)
+                               (let* ((kind (car entry))
+                                      (series (cadddr entry))
+                                      (meta (list-ref entry 5))
+                                      (defl-series (gnc:deflate-twr-series series ipca-series))
+                                      (new-meta
+                                       (if (eq? kind 'benchmark)
+                                           meta
+                                           (let* ((cfs (or (assoc-ref meta 'xirr-cfs) '()))
+                                                  (real-xirr (irc-deflate-xirr-cfs
+                                                              cfs ipca-rows t0 iso-date)))
+                                             (assq-set! (list-copy meta) 'xirr real-xirr)))))
+                                 (list (car entry) (cadr entry) (caddr entry)
+                                       defl-series (list-ref entry 4) new-meta)))
+                             raw)))))
+               (banner-benchmarks
+                (delete-duplicates
+                 (append (map car enabled-benchmarks)
+                         (if real-return? (list "IPCA") '()))
+                 string=?)))
           (gnc:report-percent-done 85)
 
-          (when (and (pair? enabled-benchmarks) (not (eq? export-type 'csv)))
-            (let* ((fetch-specs (map car enabled-benchmarks))
+          (when (and (pair? banner-benchmarks) (not (eq? export-type 'csv)))
+            (let* ((fetch-specs banner-benchmarks)
                    (fetch-url (gnc:make-report-action-anchor
                                report-obj
                                (lambda ()
@@ -928,9 +1053,13 @@
                         (G_ "All selected benchmarks cached for this period.")
                         (format #f (G_ "Missing cached data for: ~a")
                                 (string-join (reverse missing-benchmarks) ", "))))
+                   (real-fallback-note
+                    (if (and real-return? (not real-active?))
+                        (G_ " - displaying nominal returns until IPCA is fetched")
+                        ""))
                    (status-text (if last-status
-                                    (string-append last-status " — " cache-summary)
-                                    cache-summary)))
+                                    (string-append last-status " — " cache-summary real-fallback-note)
+                                    (string-append cache-summary real-fallback-note))))
               (gnc:html-document-add-object!
                document
                (gnc:make-html-text
@@ -960,25 +1089,28 @@
                     (or (find (lambda (e)
                                 (and (eq? (car e) 'benchmark)
                                      (eq? (assoc-ref (list-ref e 5) 'bench-kind) 'cdi)))
-                              benchmark-entries)
+                              all-data)
                         #f))
-                   (rf-series
+                   (raw-rf-series
                     (or (and cdi-entry (cadddr cdi-entry))
                         (let* ((cdi-path (string-append cache-dir "/CDI.csv"))
                                (cdi-cached (read-benchmark-cache cdi-path))
                                (cdi-rows (caddr cdi-cached)))
                           (and (pair? cdi-rows)
-                               (compute-cdi-return-series cdi-rows date-isos)))))
+                               (let ((nom-cdi (compute-cdi-return-series cdi-rows date-isos)))
+                                 (if (and nom-cdi real-active?)
+                                     (gnc:deflate-twr-series nom-cdi ipca-series)
+                                     nom-cdi))))))
+                   (rf-series raw-rf-series)
                    (market-bench-entry
                     (or (find (lambda (e) (string=? (caddr e) "IBOVESPA"))
-                              benchmark-entries)
+                              all-data)
                         (find (lambda (e) (string=? (caddr e) (G_ "S&P 500 (BRL)")))
-                              benchmark-entries)
+                              all-data)
                         (find (lambda (e)
                                 (and (eq? (car e) 'benchmark)
-                                     (not (eq? (assoc-ref (list-ref e 5) 'bench-kind)
-                                               'cdi))))
-                              benchmark-entries)))
+                                     (eq? (assoc-ref (list-ref e 5) 'bench-kind) 'price)))
+                              all-data)))
                    (market-bench-label (and market-bench-entry (caddr market-bench-entry)))
                    (market-bench-series (and market-bench-entry (cadddr market-bench-entry)))
                    (metrics-list
@@ -989,7 +1121,9 @@
 
               (gnc:html-chart-set-type! chart 'line)
               (gnc:html-chart-set-title!
-               chart (list report-title
+               chart (list (if real-active?
+                               (string-append report-title (G_ " (Real / IPCA)"))
+                               report-title)
                            (gnc-date-interval-format from-date-t64 to-date-t64)))
               (gnc:html-chart-set-width! chart width)
               (gnc:html-chart-set-height! chart height)
@@ -1000,7 +1134,8 @@
               (gnc:html-chart-set-tooltip-caretpadding-from-prefs!
                chart #t tooltip-indexed)
               (gnc:html-chart-set-data-labels! chart date-string-list)
-              (gnc:html-chart-set-y-axis-label! chart (G_ "Return (%)"))
+              (gnc:html-chart-set-y-axis-label!
+               chart (if real-active? (G_ "Real Return (%)") (G_ "Return (%)")))
               (gnc:html-chart-set-grid?! chart y-grid)
               (gnc:html-chart-set-format-style! chart "percent")
               (gnc:html-chart-set-currency-iso!
@@ -1106,6 +1241,81 @@
                    series-colors
                    metrics-list)
                   (gnc:html-document-add-object! document dd-chart)))
+
+              (let ((window-months
+                     (case rolling-window
+                       ((6m) 6)
+                       ((12m) 12)
+                       ((24m) 24)
+                       (else #f))))
+                (when (and window-months (not (eq? export-type 'csv)))
+                  (let* ((rolling-entries
+                          (filter-map
+                           (lambda (entry label color)
+                             (let ((r (gnc:compute-rolling-return-series
+                                       (cadddr entry) dates-list window-months)))
+                               (and r (list entry label color (car r) (cdr r)))))
+                           all-data
+                           series-names
+                           series-colors)))
+                    (when (pair? rolling-entries)
+                      (let* ((roll-dates (cadddr (car rolling-entries)))
+                             (roll-date-strs (map qof-print-date roll-dates))
+                             (roll-chart (gnc:make-html-chart))
+                             (roll-height
+                              (if (pair? height)
+                                  (let ((unit (car height))
+                                        (val (cdr height)))
+                                    (if (eq? unit 'percent)
+                                        (cons 'percent (max 45.0 (* 0.65 val)))
+                                        (cons 'pixels (max 220 (inexact->exact (round (* 0.65 val)))))))
+                                  (cons 'percent 65.0))))
+                        (gnc:html-chart-set-type! roll-chart 'line)
+                        (gnc:html-chart-set-title!
+                         roll-chart
+                         (list (format #f (G_ "Rolling ~a-Month Return~a")
+                                       window-months
+                                       (if real-active? (G_ " (Real / IPCA)") ""))
+                               (gnc-date-interval-format from-date-t64 to-date-t64)))
+                        (gnc:html-chart-set-width! roll-chart width)
+                        (gnc:html-chart-set-height! roll-chart roll-height)
+                        (gnc:html-chart-set-tooltip-mode!
+                         roll-chart (if tooltip-indexed 'index 'point))
+                        (gnc:html-chart-set-tooltip-non-zero-only!
+                         roll-chart tooltip-non-zero-only)
+                        (gnc:html-chart-set-tooltip-caretpadding-from-prefs!
+                         roll-chart #t tooltip-indexed)
+                        (gnc:html-chart-set-data-labels! roll-chart roll-date-strs)
+                        (gnc:html-chart-set-y-axis-label!
+                         roll-chart (if real-active?
+                                        (G_ "Real Rolling Return (%)")
+                                        (G_ "Rolling Return (%)")))
+                        (gnc:html-chart-set-grid?! roll-chart y-grid)
+                        (gnc:html-chart-set-format-style! roll-chart "percent")
+                        (gnc:html-chart-set-currency-iso!
+                         roll-chart (gnc-commodity-get-mnemonic report-currency))
+                        (gnc:html-chart-set-currency-symbol!
+                         roll-chart (gnc-commodity-get-nice-symbol report-currency))
+                        (for-each
+                         (lambda (re)
+                           (let* ((entry (car re))
+                                  (label (cadr re))
+                                  (color (caddr re))
+                                  (rvals (list-ref re 4))
+                                  (rlen (length roll-dates)))
+                             (when (= (length rvals) rlen)
+                               (if (eq? (car entry) 'benchmark)
+                                   (gnc:html-chart-add-data-series!
+                                    roll-chart label rvals color
+                                    'fill #f
+                                    'borderWidth line-width
+                                    'borderDash '(6 4))
+                                   (gnc:html-chart-add-data-series!
+                                    roll-chart label rvals color
+                                    'fill #f
+                                    'borderWidth line-width)))))
+                         rolling-entries)
+                        (gnc:html-document-add-object! document roll-chart))))))
 
               (when show-table?
                 (let ((table (gnc:make-html-table)))
@@ -1215,7 +1425,10 @@
                    series-names
                    metrics-list)
                   (gnc:html-document-add-object! document summary-table)
-                  (let ((rf-note (if rf-series
+                  (let ((basis-note (if real-active?
+                                        (G_ "Return basis: Real (IPCA-adjusted); Net Invested and Total Profit in nominal currency | ")
+                                        ""))
+                        (rf-note (if rf-series
                                      (G_ "Risk-free rate: CDI (cached)")
                                      (G_ "Risk-free rate: 0.00% (CDI not cached for this period)")))
                         (bench-note (if market-bench-label
@@ -1229,7 +1442,90 @@
                       (gnc:html-markup/attr
                        "div"
                        "style='font-size:0.84em;color:#555555;margin-bottom:12px;'"
-                       (string-append rf-note bench-note cf-note)))))))
+                       (string-append basis-note rf-note bench-note cf-note)))))))
+
+              (when (and show-heatmap?
+                         (not (eq? export-type 'csv))
+                         (memq interval '(DayDelta WeekDelta TwoWeekDelta MonthDelta)))
+                (let* ((hm-entry
+                        (or (find (lambda (e) (eq? (car e) 'total)) all-data)
+                            (find (lambda (e) (eq? (car e) 'account)) all-data)
+                            (car all-data)))
+                       (hm-label (caddr hm-entry))
+                       (hm-matrix (gnc:compute-monthly-returns-matrix
+                                   (cadddr hm-entry) dates-list))
+                       (cdi-matrix (and rf-series
+                                        (gnc:compute-monthly-returns-matrix
+                                         rf-series dates-list)))
+                       (cdi-by-year
+                        (let ((h (make-hash-table)))
+                          (when cdi-matrix
+                            (for-each
+                             (lambda (row)
+                               (hashv-set! h (assoc-ref row 'year)
+                                           (assoc-ref row 'annual)))
+                             cdi-matrix))
+                          h)))
+                  (when (pair? hm-matrix)
+                    (gnc:html-document-add-object!
+                     document
+                     (gnc:make-html-text
+                      (gnc:html-markup/attr
+                       "h3"
+                       "style='margin-top:16px;margin-bottom:6px;'"
+                       (format #f (G_ "Monthly Returns Heatmap - ~a~a")
+                               hm-label
+                               (if real-active? (G_ " (Real / IPCA)") "")))))
+                    (let ((hm-table (gnc:make-html-table))
+                          (headers
+                           (append
+                            (list (G_ "Year")
+                                  (G_ "Jan") (G_ "Feb") (G_ "Mar") (G_ "Apr")
+                                  (G_ "May") (G_ "Jun") (G_ "Jul") (G_ "Aug")
+                                  (G_ "Sep") (G_ "Oct") (G_ "Nov") (G_ "Dec")
+                                  (G_ "Year Total"))
+                            (if rf-series
+                                (list (G_ "CDI") (G_ "vs CDI"))
+                                '()))))
+                      (gnc:html-table-set-style!
+                       hm-table "table"
+                       'attribute (list "id" "monthly-returns-heatmap-table")
+                       'attribute (list "border" 0)
+                       'attribute (list "cellspacing" 0)
+                       'attribute (list "cellpadding" 4)
+                       'attribute (list "style" "border-collapse:collapse;font-size:0.88em;margin-bottom:14px;width:100%;"))
+                      (gnc:html-table-set-col-headers! hm-table headers)
+                      (for-each
+                       (lambda (yrow)
+                         (let* ((yr (assoc-ref yrow 'year))
+                                (months (assoc-ref yrow 'months))
+                                (ann (assoc-ref yrow 'annual))
+                                (cdi-ann (and rf-series (hashv-ref cdi-by-year yr)))
+                                (vs-cdi (and ann cdi-ann (- ann cdi-ann)))
+                                (yr-cell (gnc:make-html-table-cell
+                                          (number->string yr)))
+                                (m-cells (map (lambda (v) (irc-heatmap-cell v 0.05 #f))
+                                              months))
+                                (ann-cell (irc-heatmap-cell ann 0.20 #t))
+                                (extra-cells
+                                 (if rf-series
+                                     (list
+                                      (let ((c (gnc:make-html-table-cell
+                                                (irc-fmt-pct cdi-ann #f))))
+                                        (gnc:html-table-cell-set-style!
+                                         c "td" 'attribute
+                                         (list "style" "text-align:right;padding:4px 6px;border:1px solid #e5e5e5;background:#f7f7f7;"))
+                                        c)
+                                      (irc-heatmap-cell vs-cdi 0.20 #t))
+                                     '())))
+                           (gnc:html-table-cell-set-style!
+                            yr-cell "td" 'attribute
+                            (list "style" "font-weight:bold;padding:4px 6px;border:1px solid #e5e5e5;background:#f5f5f5;"))
+                           (gnc:html-table-append-row!
+                            hm-table
+                            (append (list yr-cell) m-cells (list ann-cell) extra-cells))))
+                       hm-matrix)
+                      (gnc:html-document-add-object! document hm-table)))))
 
               (when (eq? export-type 'csv)
                 (gnc:html-document-set-export-string

@@ -29,6 +29,7 @@
 (use-modules (gnucash reports portfolio-opt))
 (use-modules (srfi srfi-1))
 (use-modules (srfi srfi-64))
+(use-modules (ice-9 format))
 (use-modules (sxml xpath))
 (use-modules (tests test-engine-extras))
 (use-modules (tests srfi64-extras))
@@ -59,6 +60,8 @@
   (csv-export-test)
   (xirr-and-risk-metrics-unit-test)
   (phase2-summary-and-drawdown-report-test)
+  (phase3-math-unit-test)
+  (phase3-ipca-rolling-heatmap-report-test)
   (test-end "test-investment-return-chart"))
 
 (define (set-option! options section name value)
@@ -1561,7 +1564,229 @@
                 (let* ((sxml-nosum (gnc:options->sxml investment-return-chart-uuid options
                                                      "test-investment-return-chart"
                                                      "phase2-no-summary" #:strip-tag "script"))
-                       (tables ((sxpath '(// table)) sxml-nosum)))
+                       (tables ((sxpath '(// (table (@ (equal? (id "risk-return-summary-table"))))))
+                                sxml-nosum)))
                   (test-equal "disabling Show risk and return summary removes table"
                     0 (length tables)))))))))
+    (teardown)))
+
+(define (phase3-math-unit-test)
+  (test-group "phase3-math-unit"
+    ;; 1) IPCA monthly compounding & smooth intra-month geometric proration
+    (let* ((ipca-rows '(("2020-01-01" . 1.0)
+                        ("2020-02-01" . 2.0)))
+           (s-full (gnc:compute-ipca-return-series
+                    ipca-rows
+                    '("2019-12-31" "2020-01-31" "2020-02-29"))))
+      (test-assert "IPCA full-month compounding 1% then 2% -> 1.00% and 3.02%"
+        (and s-full
+             (approx=? (list-ref s-full 0) 0.0 1e-9)
+             (approx=? (list-ref s-full 1) 0.01 1e-6)
+             (approx=? (list-ref s-full 2) 0.0302 1e-6)))
+      (let ((s-mid (gnc:compute-ipca-return-series
+                    '(("2020-01-01" . 2.0))
+                    '("2020-01-01" "2020-01-16" "2020-01-31"))))
+        (test-assert "IPCA intra-month proration is strictly intermediate"
+          (and s-mid
+               (> (list-ref s-mid 1) 0.0)
+               (< (list-ref s-mid 1) (list-ref s-mid 2)))))
+      (test-equal "IPCA out-of-range cache returns #f"
+        #f
+        (gnc:compute-ipca-return-series
+         '(("2019-01-01" . 0.5))
+         '("2020-01-01" "2020-02-01"))))
+
+    ;; 2) Fisher deflation: (1 + 0.21) / (1 + 0.10) - 1 = 0.10
+    (let ((deflated (gnc:deflate-twr-series '(0.0 0.21) '(0.0 0.10))))
+      (test-assert "Fisher deflation exact 10%"
+        (and (approx=? (list-ref deflated 0) 0.0 1e-9)
+             (approx=? (list-ref deflated 1) 0.10 1e-9))))
+
+    ;; 3) Rolling return series (6M, 12M, and too-short 24M -> #f)
+    (let* ((dates (map (lambda (k)
+                         (let* ((yr (+ 2020 (quotient k 12)))
+                                (mo (1+ (modulo k 12))))
+                           (gnc-dmy2time64 01 mo yr)))
+                       (iota 25 0)))
+           (twr (map (lambda (k) (- (expt 1.01 k) 1.0)) (iota 25 0)))
+           (r6 (gnc:compute-rolling-return-series twr dates 6))
+           (r12 (gnc:compute-rolling-return-series twr dates 12))
+           (r24-short (gnc:compute-rolling-return-series (take twr 13) (take dates 13) 24)))
+      (test-assert "6M rolling return ~= (1.01^6 - 1)"
+        (and r6
+             (>= (length (car r6)) 18)
+             (every (lambda (v) (approx=? v (- (expt 1.01 6) 1.0) 0.025))
+                    (cdr r6))))
+      (test-assert "12M rolling return ~= (1.01^12 - 1)"
+        (and r12
+             (>= (length (car r12)) 12)
+             (every (lambda (v) (approx=? v (- (expt 1.01 12) 1.0) 0.025))
+                    (cdr r12))))
+      (test-equal "24M rolling on 12M horizon returns #f"
+        #f r24-short))
+
+    ;; 4) Monthly returns matrix midpoint bucketing avoids phantom next-year row
+    (let* ((dates (map (lambda (k)
+                         (let* ((yr (+ 2020 (quotient k 12)))
+                                (mo (1+ (modulo k 12))))
+                           (gnc-dmy2time64 01 mo yr)))
+                       (iota 13 0)))
+           (twr (map (lambda (k) (- (expt 1.01 k) 1.0)) (iota 13 0)))
+           (mat (gnc:compute-monthly-returns-matrix twr dates)))
+      (test-equal "exactly 1 calendar year row (2020)"
+        1 (length mat))
+      (test-equal "year row is 2020"
+        2020 (assoc-ref (car mat) 'year))
+      (test-assert "all 12 months populated at ~1.00% and annual ~= 1.01^12 - 1"
+        (let ((months (assoc-ref (car mat) 'months))
+              (ann (assoc-ref (car mat) 'annual)))
+          (and (= (length months) 12)
+               (every (lambda (m) (approx=? m 0.01 1e-6)) months)
+               (approx=? ann (- (expt 1.01 12) 1.0) 1e-6)))))))
+
+(define (phase3-ipca-rolling-heatmap-report-test)
+  (test-group-with-cleanup "phase3-ipca-rolling-heatmap-report"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (USD (gnc-default-report-currency))
+           (comm-table (gnc-commodity-table-get-table book))
+           (STK (gnc-commodity-new book "Phase3Fund" "B3" "PH3F" "" 1))
+           (structure
+            (list "Root" (list (cons 'type ACCT-TYPE-ASSET))
+                  (list "Bank" (list (cons 'type ACCT-TYPE-BANK)))
+                  (list "Phase3Fund" (list (cons 'type ACCT-TYPE-STOCK)))
+                  (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY)))))
+           (account-alist (env-create-account-structure-alist env structure))
+           (bank (cdr (assoc "Bank" account-alist)))
+           (stk (cdr (assoc "Phase3Fund" account-alist)))
+           (equity (cdr (assoc "Equity" account-alist)))
+           (bench-dir (gnc-build-userdata-path "benchmarks"))
+           (cdi-path (string-append bench-dir "/CDI.csv"))
+           (ipca-path (string-append bench-dir "/IPCA.csv"))
+           ;; 24 months: 2020..2021
+           (cdi-csv
+            (string-append
+             "# fetched: 2020-01-01..2022-01-01\n"
+             "date,value\n"
+             (string-join
+              (map (lambda (k)
+                     (let* ((t (+ (gnc-dmy2time64 01 01 2020) (* k 86400)))
+                            (bdt (gnc-localtime t)))
+                       (format #f "~4,'0d-~2,'0d-~2,'0d,0.03"
+                               (+ 1900 (tm:year bdt)) (1+ (tm:mon bdt)) (tm:mday bdt))))
+                   (iota 732 0))
+              "\n")))
+           (ipca-csv
+            (string-append
+             "# fetched: 2020-01-01..2022-01-01\n"
+             "date,value\n"
+             (string-join
+              (map (lambda (k)
+                     (let ((yr (+ 2020 (quotient k 12)))
+                           (mo (1+ (modulo k 12))))
+                       (format #f "~4,'0d-~2,'0d-01,0.50" yr mo)))
+                   (iota 25 0))
+              "\n"))))
+      (gnc-commodity-table-insert comm-table STK)
+      (xaccAccountSetCommodity stk STK)
+      (env-transfer env 01 01 2020 equity bank 10000)
+      (env-create-multisplit-transaction
+       env 01 01 2020
+       (list (vector bank -1000 -1000)
+             (vector stk   1000    10))
+       #:pricedb? #f)
+      ;; Populate monthly prices: +1% every month for 24 months (2020-01-01 .. 2022-01-01)
+      (for-each
+       (lambda (k)
+         (let* ((yr (+ 2020 (quotient k 12)))
+                (mo (1+ (modulo k 12)))
+                (p (/ (inexact->exact (round (* 1000000 (expt 1.01 k)))) 10000)))
+           (gnc-pricedb-create USD STK (gnc-dmy2time64 01 mo yr) p)))
+       (iota 25 0))
+
+      (with-temp-file cdi-path cdi-csv
+        (lambda ()
+          (with-temp-file ipca-path ipca-csv
+            (lambda ()
+              (let ((options (gnc:make-report-options investment-return-chart-uuid)))
+                (set-option! options gnc:pagename-general "Start Date"
+                             (cons 'absolute (gnc-dmy2time64 01 01 2020)))
+                (set-option! options gnc:pagename-general "End Date"
+                             (cons 'absolute (gnc-dmy2time64 01 01 2022)))
+                (set-option! options gnc:pagename-general "Step Size" 'MonthDelta)
+                (set-option! options gnc:pagename-general "Price Source" 'pricedb-before)
+                (set-option! options gnc:pagename-accounts "Accounts" (list stk))
+                (set-option! options gnc:pagename-accounts "Levels of Subaccounts" 'all)
+                (set-option! options gnc:pagename-display "Show table" #f)
+                (set-option! options gnc:pagename-display "Show risk and return summary" #t)
+                (set-option! options gnc:pagename-display "Show drawdown chart" #t)
+                (set-option! options gnc:pagename-display "Rolling return window" '12m)
+                (set-option! options gnc:pagename-display "Show monthly returns heatmap" #t)
+                (set-option! options "Benchmarks" "Show CDI" #t)
+
+                ;; Part A: Nominal + 12M Rolling + Heatmap
+                (let* ((sxml (gnc:options->sxml investment-return-chart-uuid options
+                                               "test-investment-return-chart"
+                                               "phase3-nominal" #:strip-tag "script"))
+                       (canvases ((sxpath '(// canvas)) sxml))
+                       (hm-tables ((sxpath '(// (table (@ (equal? (id "monthly-returns-heatmap-table"))))))
+                                   sxml))
+                       (hm-headers (sxml->table-row-col sxml 2 0 #f))
+                       (hm-2020 (sxml->table-row-col sxml 2 1 #f))
+                       (hm-2021 (sxml->table-row-col sxml 2 2 #f)))
+                  (test-equal "renders 3 canvases (TWR + Drawdown + 12M Rolling)"
+                    3 (length canvases))
+                  (test-equal "renders #monthly-returns-heatmap-table"
+                    1 (length hm-tables))
+                  (test-equal "heatmap includes Year, Jan..Dec, Year Total, CDI, vs CDI"
+                    '("Year" "Jan" "Feb" "Mar" "Apr" "May" "Jun"
+                      "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"
+                      "Year Total" "CDI" "vs CDI")
+                    hm-headers)
+                  (test-equal "heatmap first row is 2020"
+                    "2020" (car hm-2020))
+                  (test-equal "heatmap second row is 2021"
+                    "2021" (car hm-2021))
+                  (test-equal "2020 annual return matches 1.01^12 - 1 (~= 12.68%)"
+                    "12.68%" (list-ref hm-2020 13)))
+
+                ;; Turning off heatmap removes #monthly-returns-heatmap-table
+                (set-option! options gnc:pagename-display "Show monthly returns heatmap" #f)
+                (let* ((sxml-nohm (gnc:options->sxml investment-return-chart-uuid options
+                                                    "test-investment-return-chart"
+                                                    "phase3-no-hm" #:strip-tag "script"))
+                       (hm-tables ((sxpath '(// (table (@ (equal? (id "monthly-returns-heatmap-table"))))))
+                                   sxml-nohm)))
+                  (test-equal "disabling heatmap removes #monthly-returns-heatmap-table"
+                    0 (length hm-tables)))
+
+                ;; Turning Rolling return window to 'none leaves 2 canvases
+                (set-option! options gnc:pagename-display "Rolling return window" 'none)
+                (let* ((sxml-noroll (gnc:options->sxml investment-return-chart-uuid options
+                                                      "test-investment-return-chart"
+                                                      "phase3-no-roll" #:strip-tag "script"))
+                       (canvases ((sxpath '(// canvas)) sxml-noroll)))
+                  (test-equal "Rolling return window 'none reduces canvases from 3 to 2"
+                    2 (length canvases)))
+
+                ;; Part B: Real / IPCA-adjusted mode
+                (set-option! options gnc:pagename-display "Show monthly returns heatmap" #t)
+                (set-option! options "Benchmarks" "Show IPCA" #t)
+                (set-option! options "Benchmarks" "Adjust returns for IPCA (Real)" #t)
+                (let* ((sxml-real (gnc:options->sxml investment-return-chart-uuid options
+                                                    "test-investment-return-chart"
+                                                    "phase3-real-ipca" #:strip-tag "script"))
+                       (row-stk (sxml->table-row-col sxml-real 1 1 #f))
+                       (row-ipca (sxml->table-row-col sxml-real 1 3 #f))
+                       (hm-2020-real (sxml->table-row-col sxml-real 2 1 #f)))
+                  (test-equal "IPCA row label in Real mode"
+                    "IPCA" (list-ref row-ipca 0))
+                  (test-equal "IPCA Real TWR is 0.00%"
+                    "0.00%" (list-ref row-ipca 1))
+                  ;; 24m nominal = 1.01^24 - 1 = 26.9735%; 24m IPCA = 1.005^24 - 1 = 12.7160%
+                  ;; Real = (1.01/1.005)^24 - 1 = 12.6490% -> 12.65%
+                  (test-equal "Phase3Fund Real TWR matches exact Fisher deflation (12.65%)"
+                    "12.65%" (list-ref row-stk 1))
+                  (test-assert "Real 2020 heatmap Jan < nominal 1.00% (~0.50%)"
+                    (string=? (list-ref hm-2020-real 1) "0.50%")))))))))
     (teardown)))
