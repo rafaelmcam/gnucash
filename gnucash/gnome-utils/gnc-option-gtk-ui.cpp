@@ -1953,6 +1953,8 @@ enum AllocationColumns
     ALLOC_COL_MACRO_NAME,
     ALLOC_COL_MACRO_EFF_TEXT,
     ALLOC_COL_WEIGHT,
+    ALLOC_COL_DIRECT_EDITABLE,
+    ALLOC_COL_DIRECT_SENSITIVE,
     NUM_ALLOC_COLS
 };
 
@@ -2477,6 +2479,8 @@ public:
         double val = 0.0;
         if (!parse_user_percentage(new_text, val))
             return;
+        if (val > 1e-6 && !iter_has_effective_macro(&iter))
+            return;
 
         gchar* guid = nullptr;
         gtk_tree_model_get(model, &iter, ALLOC_COL_GUID, &guid, -1);
@@ -2495,6 +2499,7 @@ public:
                            ALLOC_COL_DIRECT_TEXT, edit_text.c_str(),
                            -1);
         recompute_totals();
+        refresh_macro_effective_cells();
         notify_macro_peer();
         gnc_option_changed_widget_cb(get_widget(), option);
     }
@@ -2653,6 +2658,26 @@ public:
     }
 
 private:
+    bool iter_has_effective_macro(GtkTreeIter* iter) const
+    {
+        auto model = GTK_TREE_MODEL(m_store);
+        GtkTreeIter cur = *iter;
+        while (true)
+        {
+            gchar* macro_c = nullptr;
+            gtk_tree_model_get(model, &cur, ALLOC_COL_MACRO_NAME, &macro_c, -1);
+            bool has_own = (macro_c && macro_c[0] != '\0');
+            g_free(macro_c);
+            if (has_own)
+                return true;
+            GtkTreeIter parent;
+            if (!gtk_tree_model_iter_parent(model, &parent, &cur))
+                break;
+            cur = parent;
+        }
+        return false;
+    }
+
     GncGtkMacroClassesUIItem* find_macro_peer() const
     {
         auto top = widget_toplevel_window(get_widget());
@@ -2776,23 +2801,32 @@ private:
         }
     }
 
-    void refresh_macro_effective_subtree(GtkTreeIter* iter)
+    void refresh_macro_effective_subtree(GtkTreeIter* iter,
+                                         const std::string& inherited_macro)
     {
         auto model = GTK_TREE_MODEL(m_store);
         gchar* macro_c = nullptr;
-        gtk_tree_model_get(model, iter, ALLOC_COL_MACRO_NAME, &macro_c, -1);
-        std::string macro = macro_c ? macro_c : "";
+        double direct = 0.0;
+        gtk_tree_model_get(model, iter,
+                           ALLOC_COL_MACRO_NAME, &macro_c,
+                           ALLOC_COL_DIRECT_VAL, &direct,
+                           -1);
+        std::string own_macro = macro_c ? macro_c : "";
         g_free(macro_c);
 
+        std::string eff_macro = !own_macro.empty() ? own_macro : inherited_macro;
         std::string eff_text;
-        if (!macro.empty())
+        if (!own_macro.empty())
         {
-            if (auto it = m_macro_effective_cache.find(macro);
+            if (auto it = m_macro_effective_cache.find(own_macro);
                 it != m_macro_effective_cache.end())
                 eff_text = format_pct_display(it->second);
         }
+        gboolean allow_edit = (!eff_macro.empty() || direct > 1e-6) ? TRUE : FALSE;
         gtk_tree_store_set(m_store, iter,
                            ALLOC_COL_MACRO_EFF_TEXT, eff_text.c_str(),
+                           ALLOC_COL_DIRECT_EDITABLE, allow_edit,
+                           ALLOC_COL_DIRECT_SENSITIVE, allow_edit,
                            -1);
 
         GtkTreeIter child;
@@ -2800,7 +2834,7 @@ private:
         {
             do
             {
-                refresh_macro_effective_subtree(&child);
+                refresh_macro_effective_subtree(&child, eff_macro);
             } while (gtk_tree_model_iter_next(model, &child));
         }
     }
@@ -2813,7 +2847,7 @@ private:
         {
             do
             {
-                refresh_macro_effective_subtree(&root_iter);
+                refresh_macro_effective_subtree(&root_iter, "");
             } while (gtk_tree_model_iter_next(model, &root_iter));
         }
     }
@@ -2900,24 +2934,20 @@ private:
                 sum_str.c_str(), cap_str.c_str());
             g_free(esc);
         }
+        else if (snapshot.outside_macros_direct > 1e-6)
+        {
+            std::string out_str = format_allocation_number(snapshot.outside_macros_direct);
+            markup = g_strdup_printf(
+                "<span foreground='#c0392b'><b>%s (%s%%)</b></span>",
+                _("Accounts outside Macro Classes cannot have targets"),
+                out_str.c_str());
+        }
         else if (std::fabs(total - 100.0) <= 0.01)
         {
-            if (macro_effective_sum > 1e-6)
-            {
-                std::string acct_str = format_allocation_number(snapshot.outside_macros_direct);
-                std::string macro_str = format_allocation_number(macro_effective_sum);
-                markup = g_strdup_printf(
-                    "<span foreground='#1b7a2e'><b>%s: %s%% ✓ (%s: %s%% + %s: %s%%)</b></span>",
-                    _("Total Allocation"), total_str.c_str(),
-                    _("Outside Macros"), acct_str.c_str(),
-                    _("Macro Classes"), macro_str.c_str());
-            }
-            else
-            {
-                markup = g_strdup_printf(
-                    "<span foreground='#1b7a2e'><b>%s: %s%% ✓</b></span>",
-                    _("Total Allocation"), total_str.c_str());
-            }
+            markup = g_strdup_printf(
+                "<span foreground='#1b7a2e'><b>%s: %s%% ✓ (%s)</b></span>",
+                _("Total Allocation"), total_str.c_str(),
+                _("Macro Classes"));
         }
         else if (total < 100.0)
         {
@@ -2969,6 +2999,8 @@ private:
                            ALLOC_COL_MACRO_NAME, macro.c_str(),
                            ALLOC_COL_MACRO_EFF_TEXT, "",
                            ALLOC_COL_WEIGHT, PANGO_WEIGHT_NORMAL,
+                           ALLOC_COL_DIRECT_EDITABLE, FALSE,
+                           ALLOC_COL_DIRECT_SENSITIVE, FALSE,
                            -1);
 
         GList* children = gnc_account_get_children_sorted(acc);
@@ -3332,6 +3364,15 @@ GncGtkMacroClassesUIItem::update_status_label()
             _("Macro Classes"), m_macros.size(),
             _("Sum of Opt Min bounds"), msum_str.c_str());
     }
+    else if (m_outside_macros_direct > 1e-6)
+    {
+        std::string out_str = format_allocation_number(m_outside_macros_direct);
+        markup = g_strdup_printf(
+            "<span foreground='#c0392b'><b>%s: %zu  |  %s (%s%%)</b></span>",
+            _("Macro Classes"), m_macros.size(),
+            _("Accounts outside Macro Classes cannot have targets"),
+            out_str.c_str());
+    }
     else if (std::fabs(grand_total - 100.0) <= 0.01)
     {
         markup = g_strdup_printf(
@@ -3606,7 +3647,9 @@ create_option_widget<GncOptionUIType::ACCOUNT_ALLOCATION>(GncOption& option,
                                     G_TYPE_STRING,
                                     G_TYPE_STRING,
                                     G_TYPE_STRING,
-                                    G_TYPE_INT);
+                                    G_TYPE_INT,
+                                    G_TYPE_BOOLEAN,
+                                    G_TYPE_BOOLEAN);
     auto tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
     g_object_unref(store);
 
@@ -3630,10 +3673,9 @@ create_option_widget<GncOptionUIType::ACCOUNT_ALLOCATION>(GncOption& option,
     gtk_tree_view_column_set_min_width(acct_col, 280);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), acct_col);
 
-    /* Column 1: Direct Target (%) editable cell */
+    /* Column 1: Direct Target (%) editable cell (enabled only inside a Macro Class) */
     auto direct_renderer = gtk_cell_renderer_text_new();
     g_object_set(G_OBJECT(direct_renderer),
-                 "editable", TRUE,
                  "xalign", 1.0,
                  nullptr);
     g_signal_connect(G_OBJECT(direct_renderer), "edited",
@@ -3641,6 +3683,8 @@ create_option_widget<GncOptionUIType::ACCOUNT_ALLOCATION>(GncOption& option,
     auto direct_col = gtk_tree_view_column_new_with_attributes(
         _("Direct Target (%)"), direct_renderer,
         "text", ALLOC_COL_DIRECT_TEXT,
+        "editable", ALLOC_COL_DIRECT_EDITABLE,
+        "sensitive", ALLOC_COL_DIRECT_SENSITIVE,
         nullptr);
     gtk_tree_view_column_set_alignment(direct_col, 1.0);
     gtk_tree_view_column_set_min_width(direct_col, 120);
@@ -3696,7 +3740,7 @@ create_option_widget<GncOptionUIType::ACCOUNT_ALLOCATION>(GncOption& option,
     gtk_container_add(GTK_CONTAINER(frame), vbox);
 
     auto help_label = gtk_label_new(
-        _("Enter \"Direct Target (%)\" per account and optionally assign a \"Macro Class\" (virtual parent). Accounts inside a macro class must have direct targets summing <= the macro class target, and outside accounts + macro classes must sum to 100%."));
+        _("Assign each targeted account (or parent) to a \"Macro Class\", then optionally enter \"Direct Target (%)\" for accounts within that macro class (must sum <= macro class target). Standalone account targets outside Macro Classes are not allowed; Macro Classes must sum to 100%."));
     gtk_label_set_line_wrap(GTK_LABEL(help_label), TRUE);
     gtk_widget_set_halign(help_label, GTK_ALIGN_START);
     gtk_label_set_xalign(GTK_LABEL(help_label), 0.0);

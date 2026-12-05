@@ -50,6 +50,7 @@
   (macro-classes-test)
   (recursive-pie-drilldown-test)
   (portfolio-optimization-test)
+  (contribution-allocator-test)
   (csv-export-test)
   (test-end "test-asset-allocation"))
 
@@ -63,6 +64,9 @@
 
 (define (alloc-pair acct pct)
   (format #f "~a=~,2f" (gncAccountGetGUID acct) pct))
+
+(define (alloc-macro-pair acct pct macro-name)
+  (format #f "~a=~,2f|~a" (gncAccountGetGUID acct) pct macro-name))
 
 (define (alloc-spec . pairs)
   (string-join pairs ";"))
@@ -118,15 +122,42 @@
                                         (or (char-whitespace? c) (char=? c #\;))))))
                   (json-string->scm trimmed-json)))))))
 
+(define (extract-contrib-data-json html-str)
+  (let* ((marker "var assetAllocContribData = ")
+         (idx (string-contains html-str marker)))
+    (and idx
+         (let* ((json-start (+ idx (string-length marker)))
+                (json-end (string-contains html-str "\n// END_ASSET_ALLOC_CONTRIB_DATA" json-start)))
+           (and json-end
+                (let* ((raw-json (substring html-str json-start json-end))
+                       (trimmed-json (string-trim-right
+                                      raw-json
+                                      (lambda (c)
+                                        (or (char-whitespace? c) (char=? c #\;))))))
+                  (json-string->scm trimmed-json)))))))
+
 (define (find-table-row sxml row-name)
-  (find
-   (lambda (row)
-     (and (pair? row)
-          (eq? (car row) 'tr)
-          (let ((cells ((sxpath '(td)) row)))
-            (and (pair? cells)
-                 (string-contains (sxml->text (car cells)) row-name)))))
-   ((sxpath '(// table tbody tr)) sxml)))
+  (let* ((alloc-rows
+          (append
+           ((sxpath '(// (table (@ (equal? (class "aa-alloc-tbl")))) tbody tr)) sxml)
+           ((sxpath '(// (table (@ (equal? (class "aa-alloc-tbl")))) tfoot tr)) sxml)))
+         (pool (if (pair? alloc-rows)
+                   alloc-rows
+                   (append ((sxpath '(// table tbody tr)) sxml)
+                           ((sxpath '(// table tfoot tr)) sxml)))))
+    (find
+     (lambda (row)
+       (and (pair? row)
+            (eq? (car row) 'tr)
+            (let ((cells ((sxpath '(td)) row)))
+              (and (pair? cells)
+                   (string-contains (sxml->text (car cells)) row-name)))))
+     pool)))
+
+(define (row-attr row attr-sym)
+  (let* ((attrs (assq '@ (cdr row)))
+         (entry (and attrs (assq attr-sym (cdr attrs)))))
+    (and entry (cadr entry))))
 
 (define (sxml->text node)
   (cond
@@ -157,10 +188,22 @@
         (test-assert "empty allocation shows warning"
           (string-contains (sxml->text sxml) "No target allocations configured")))
 
+      ;; Standalone account target outside any Macro Class -> warning
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec (alloc-pair bank 100.0)))
+        (let ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                       "test-asset-allocation" "outside-macro"
+                                       #:strip-tag "script")))
+          (test-assert "standalone account target outside macro shows warning"
+            (and (string-contains (sxml->text sxml) "Target accounts must belong to a Macro Class")
+                 (string-contains (sxml->text sxml) "Bank")))))
+
       ;; Sum != 100% -> validation error message
       (let ((options (gnc:make-report-options asset-allocation-uuid)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (alloc-pair bank 80.0)))
+                     (alloc-spec (alloc-macro-pair bank 0.0 "Cash")))
+        (set-option! options "Macro Classes" "Macro Classes" "Cash=80.00")
         (let ((sxml (gnc:options->sxml asset-allocation-uuid options
                                        "test-asset-allocation" "bad-sum"
                                        #:strip-tag "script")))
@@ -200,27 +243,46 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (alloc-pair parent-p 5.0)
+                     (alloc-spec (alloc-macro-pair parent-p 5.0 "Growth")
                                  (alloc-pair child1 10.0)
                                  (alloc-pair child2 2.0)
-                                 (alloc-pair bonds 83.0)))
+                                 (alloc-macro-pair bonds 83.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Growth=17.00;Fixed=83.00")
         (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
                                         "test-asset-allocation" "ex1"
                                         #:strip-tag "script"))
+               (growth-row (find-table-row sxml "Growth"))
+               (growth-cells (map sxml->text ((sxpath '(td)) growth-row)))
                (parent-row (find-table-row sxml "ParentP"))
                (parent-cells (map sxml->text ((sxpath '(td)) parent-row)))
+               (direct-row (find-table-row sxml "ParentP (Direct)"))
+               (direct-cells (map sxml->text ((sxpath '(td)) direct-row)))
                (child1-row (find-table-row sxml "Child1"))
                (child1-cells (map sxml->text ((sxpath '(td)) child1-row))))
-          (test-equal "ParentP direct target is 5.00%" "5.00%" (list-ref parent-cells 1))
-          (test-equal "ParentP effective target is 17.00%" "17.00%" (list-ref parent-cells 2))
-          (test-assert "ParentP target value is 170.00"
-            (string-contains (list-ref parent-cells 3) "170.00"))
-          (test-assert "ParentP actual value is 220.00"
-            (string-contains (list-ref parent-cells 4) "220.00"))
-          (test-equal "ParentP actual % is 22.00%" "22.00%" (list-ref parent-cells 5))
-          (test-equal "ParentP diff % pts is +5.00%" "+5.00%" (list-ref parent-cells 7))
-          (test-equal "Child1 effective target is 10.00%" "10.00%" (list-ref child1-cells 2))
-          (test-equal "Child1 actual % is 10.00%" "10.00%" (list-ref child1-cells 5)))))
+          (test-equal "Growth macro target is 17.00%" "17.00%" (list-ref growth-cells 1))
+          (test-assert "Growth macro target value is 170.00"
+            (string-contains (list-ref growth-cells 2) "170.00"))
+          (test-assert "Growth macro actual value is 220.00"
+            (string-contains (list-ref growth-cells 3) "220.00"))
+          (test-equal "Growth macro actual % is 22.00%" "22.00%" (list-ref growth-cells 4))
+          (test-equal "Growth macro diff % pts is +5.00%" "+5.00%" (list-ref growth-cells 6))
+          (test-equal "ParentP is child of Growth macro row"
+            (row-attr growth-row 'data-row-id)
+            (row-attr parent-row 'data-parent-id))
+          (test-assert "ParentP rolled-up target shows 17.00% and 100.0% macro"
+            (and (string-contains (list-ref parent-cells 1) "17.00%")
+                 (string-contains (list-ref parent-cells 1) "100.0% macro")))
+          (test-assert "ParentP (Direct) child row shows 5.00%"
+            (and direct-row
+                 (equal? (row-attr parent-row 'data-row-id)
+                         (row-attr direct-row 'data-parent-id))
+                 (string-contains (list-ref direct-cells 1) "5.00%")))
+          (test-assert "Child1 shows 10.00% portfolio target and 58.8% macro"
+            (and (string-contains (list-ref child1-cells 1) "10.00%")
+                 (string-contains (list-ref child1-cells 1) "58.8% macro")))
+          (test-assert "Child1 actual % is 10.00%"
+            (string-contains (list-ref child1-cells 4) "10.00%")))))
     (teardown)))
 
 ;; User Example 2: Parent Stocks (0%), Stock1 (5%), Stock2 (2%) -> Stocks effective target = 7%,
@@ -260,19 +322,21 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (alloc-pair stock1 5.0)
-                                 (alloc-pair stock2 2.0)
-                                 (alloc-pair bonds 93.0)))
+                     (alloc-spec (alloc-macro-pair stock1 5.0 "Equities")
+                                 (alloc-macro-pair stock2 2.0 "Equities")
+                                 (alloc-macro-pair bonds 93.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Equities=7.00;Fixed=93.00")
         (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
                                         "test-asset-allocation" "ex2"
                                         #:strip-tag "script"))
-               (stocks-row (find-table-row sxml "Stocks"))
-               (stocks-cells (map sxml->text ((sxpath '(td)) stocks-row))))
-          (test-equal "Stocks effective target is 7.00%" "7.00%" (list-ref stocks-cells 2))
-          (test-assert "Stocks actual value excludes UntargetedStock (70.00)"
-            (string-contains (list-ref stocks-cells 4) "70.00"))
-          (test-equal "Stocks actual % is 7.00%" "7.00%" (list-ref stocks-cells 5))
-          (test-equal "Stocks diff % pts is 0.00%" "0.00%" (list-ref stocks-cells 7))
+               (eq-row (find-table-row sxml "Equities"))
+               (eq-cells (map sxml->text ((sxpath '(td)) eq-row))))
+          (test-equal "Equities macro target is 7.00%" "7.00%" (list-ref eq-cells 1))
+          (test-assert "Equities actual value excludes UntargetedStock (70.00)"
+            (string-contains (list-ref eq-cells 3) "70.00"))
+          (test-equal "Equities actual % is 7.00%" "7.00%" (list-ref eq-cells 4))
+          (test-equal "Equities diff % pts is 0.00%" "0.00%" (list-ref eq-cells 6))
           (test-assert "Untargeted Checking excluded from table"
             (not (find-table-row sxml "Checking")))
           (test-assert "Total excludes UntargetedStock & Checking ($1,000.00)"
@@ -311,20 +375,35 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (alloc-pair stocks 10.0)
-                                 (alloc-pair bonds 90.0)))
+                     (alloc-spec (alloc-macro-pair stocks 10.0 "Equities")
+                                 (alloc-macro-pair bonds 90.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Equities=10.00;Fixed=90.00")
         (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
                                         "test-asset-allocation" "ex3"
                                         #:strip-tag "script"))
+               (eq-row (find-table-row sxml "Equities"))
                (stocks-row (find-table-row sxml "Stocks"))
-               (stocks-cells (map sxml->text ((sxpath '(td)) stocks-row))))
-          (test-equal "Stocks effective target is 10.00%" "10.00%" (list-ref stocks-cells 2))
+               (stocks-cells (map sxml->text ((sxpath '(td)) stocks-row)))
+               (sub1-row (find-table-row sxml "SubStock1"))
+               (sub1-cells (map sxml->text ((sxpath '(td)) sub1-row))))
+          (test-equal "Stocks target includes 10.00%" "10.00% (100.0% macro)" (list-ref stocks-cells 1))
           (test-assert "Stocks target value is 100.00"
-            (string-contains (list-ref stocks-cells 3) "100.00"))
+            (string-contains (list-ref stocks-cells 2) "100.00"))
           (test-assert "Stocks actual value sums children (100.00)"
-            (string-contains (list-ref stocks-cells 4) "100.00"))
-          (test-equal "Stocks actual % is 10.00%" "10.00%" (list-ref stocks-cells 5))
-          (test-equal "Stocks diff % pts is 0.00%" "0.00%" (list-ref stocks-cells 7)))))
+            (string-contains (list-ref stocks-cells 3) "100.00"))
+          (test-assert "Stocks actual % is 10.00%"
+            (string-contains (list-ref stocks-cells 4) "10.00%"))
+          (test-equal "Stocks diff % pts is 0.00%" "0.00%" (list-ref stocks-cells 6))
+          (test-equal "Stocks nests under Equities macro"
+            (row-attr eq-row 'data-row-id)
+            (row-attr stocks-row 'data-parent-id))
+          (test-assert "SubStock1 nests under Stocks with flexible target (—) and 50.00 actual"
+            (and sub1-row
+                 (equal? (row-attr stocks-row 'data-row-id)
+                         (row-attr sub1-row 'data-parent-id))
+                 (string=? "—" (list-ref sub1-cells 1))
+                 (string-contains (list-ref sub1-cells 3) "50.00"))))))
     (teardown)))
 
 ;; Verify interactive Pie widget & Over-Time Line chart (solid actual & dashed target sharing color, no bar chart)
@@ -355,8 +434,10 @@
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "General" "Step Size" 'MonthDelta)
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (alloc-pair eq-acct 40.0)
-                                 (alloc-pair fi-acct 60.0)))
+                     (alloc-spec (alloc-macro-pair eq-acct 40.0 "EqMacro")
+                                 (alloc-macro-pair fi-acct 60.0 "FiMacro")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "EqMacro=40.00;FiMacro=60.00")
         (let* ((html (gnc:options->render asset-allocation-uuid options
                                           "test-asset-allocation" "charts"))
                (charts (extract-chartjs-json-list html))
@@ -428,17 +509,23 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (alloc-pair eq-acct 60.0)
-                                 (alloc-pair bonds 40.0)))
+                     (alloc-spec (alloc-macro-pair eq-acct 60.0 "Stocks")
+                                 (alloc-macro-pair bonds 40.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Stocks=60.00;Fixed=40.00")
         (let* ((template (gnc:find-report-template asset-allocation-uuid))
                (report-id (gnc:make-report asset-allocation-uuid options))
                (report-obj (gnc-report-find report-id))
                (doc ((gnc:report-template-export-thunk template) report-obj 'csv))
                (csv (gnc:html-document-export-string doc)))
-          (test-assert "CSV export contains headers and accounts"
+          (test-assert "CSV export contains hierarchical Macro/Account headers and rows"
             (and (string? csv)
-                 (string-contains csv "Direct Target (%)")
-                 (string-contains csv "Effective Target (%)")
+                 (string-contains csv "Level")
+                 (string-contains csv "Macro Class")
+                 (string-contains csv "Target (% Portfolio)")
+                 (string-contains csv "Target (% of Macro)")
+                 (string-contains csv "\"Macro\",\"Stocks\"")
+                 (string-contains csv "\"Account\",\"Stocks\"")
                  (string-contains csv "Equities")
                  (string-contains csv "Total Portfolio"))))))
     (teardown)))
@@ -471,7 +558,7 @@
 
       (let ((alloc-val (apply alloc-spec
                               (map (lambda (name pct)
-                                     (alloc-pair (cdr (assoc name accounts)) pct))
+                                     (alloc-macro-pair (cdr (assoc name accounts)) pct "Portfolio"))
                                    names pcts))))
         ;; 1. Default ('top-n = 6): line chart shows 6 largest, pie & table show all 8
         (let ((options (gnc:make-report-options asset-allocation-uuid)))
@@ -480,6 +567,7 @@
           (set-option! options "General" "End Date"
                        (cons 'absolute (gnc-dmy2time64 31 03 2025)))
           (set-option! options "Allocation" "Target Allocations" alloc-val)
+          (set-option! options "Macro Classes" "Macro Classes" "Portfolio=100.00")
           (let* ((html (gnc:options->render asset-allocation-uuid options
                                             "test-asset-allocation" "filter-default"))
                  (charts (extract-chartjs-json-list html))
@@ -506,6 +594,7 @@
           (set-option! options "General" "End Date"
                        (cons 'absolute (gnc-dmy2time64 31 03 2025)))
           (set-option! options "Allocation" "Target Allocations" alloc-val)
+          (set-option! options "Macro Classes" "Macro Classes" "Portfolio=100.00")
           (set-option! options "Display" "Chart Account Filter" 'min-pct)
           (set-option! options "Display" "Minimum Allocation in Charts (%)" 10.0)
           (let* ((html (gnc:options->render asset-allocation-uuid options
@@ -530,6 +619,7 @@
           (set-option! options "General" "End Date"
                        (cons 'absolute (gnc-dmy2time64 31 03 2025)))
           (set-option! options "Allocation" "Target Allocations" alloc-val)
+          (set-option! options "Macro Classes" "Macro Classes" "Portfolio=100.00")
           (set-option! options "Display" "Chart Account Filter" 'all)
           (let* ((html (gnc:options->render asset-allocation-uuid options
                                             "test-asset-allocation" "filter-all"))
@@ -546,6 +636,7 @@
           (set-option! options "General" "End Date"
                        (cons 'absolute (gnc-dmy2time64 31 03 2025)))
           (set-option! options "Allocation" "Target Allocations" alloc-val)
+          (set-option! options "Macro Classes" "Macro Classes" "Portfolio=100.00")
           (set-option! options "Display" "Chart Account Filter" 'min-pct)
           (set-option! options "Display" "Minimum Allocation in Charts (%)" 90.0)
           (let* ((html (gnc:options->render asset-allocation-uuid options
@@ -597,13 +688,13 @@
       (env-transfer env 10 01 2025 equity small 80)
 
       ;; 1. Virtual parents composing 100%: Selicados=25% (accounts 0%), SmallMacro=8% (0%),
-      ;;    plus Stocks:SubStock1=40% and SubStock2=27% -> 25 + 8 + 40 + 27 = 100%.
+      ;;    Equities=67% (SubStock1=40%, SubStock2=27%) -> 25 + 8 + 67 = 100%.
       (let ((options (gnc:make-report-options asset-allocation-uuid))
             (alloc-val
              (alloc-spec (format #f "~a=0.00|Selicados" (gncAccountGetGUID selic))
                          (format #f "~a=0.00|Selicados" (gncAccountGetGUID cdb))
-                         (alloc-pair sub1 40.0)
-                         (alloc-pair sub2 27.0)
+                         (alloc-macro-pair sub1 40.0 "Equities")
+                         (alloc-macro-pair sub2 27.0 "Equities")
                          (format #f "~a=0.00|SmallMacro" (gncAccountGetGUID small)))))
         (set-option! options "General" "Start Date"
                      (cons 'absolute (gnc-dmy2time64 01 01 2025)))
@@ -611,12 +702,13 @@
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations" alloc-val)
         (set-option! options "Macro Classes" "Macro Classes"
-                     "Selicados=25.00;SmallMacro=8.00")
+                     "Selicados=25.00;Equities=67.00;SmallMacro=8.00")
         (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
                                         "test-asset-allocation" "macro-virtual-parent"
                                         #:strip-tag "script"))
                (selic-row (find-table-row sxml "Selicados"))
                (selic-cells (map sxml->text ((sxpath '(td)) selic-row)))
+               (selic-bond-row (find-table-row sxml "SelicBond"))
                (small-row (find-table-row sxml "SmallMacro"))
                (html (gnc:options->render asset-allocation-uuid options
                                          "test-asset-allocation" "macro-virtual-parent"))
@@ -624,7 +716,7 @@
                (pie-data (extract-pie-data-json html))
                (macro-root (assoc-ref pie-data "macroTree"))
                (selic-pie (find-pie-child macro-root "Selicados"))
-               (stocks-pie (find-pie-child macro-root "Stocks"))
+               (eq-pie (find-pie-child macro-root "Equities"))
                (small-pie (find-pie-child macro-root "SmallMacro"))
                (line-datasets (vector->list
                                (assoc-ref (assoc-ref (car charts) "data") "datasets")))
@@ -633,14 +725,22 @@
                                 line-datasets)))
                (macro-actual (find-ds "[Macro] Selicados"))
                (macro-target (find-ds "[Macro] Selicados (Target)")))
-          (test-assert "Selicados appears in macro table" selic-row)
+          (test-assert "Selicados appears in hierarchical macro table as depth-0 macro row"
+            (and selic-row
+                 (equal? "0" (row-attr selic-row 'data-depth))
+                 (string-contains (or (row-attr selic-row 'class) "") "aa-alloc-macro")))
           (test-assert "SmallMacro appears in macro table" small-row)
-          (test-equal "Selicados explicit target is 25.00%" "25.00%" (list-ref selic-cells 2))
-          (test-equal "Selicados accounts sum is 0.00%" "0.00%" (list-ref selic-cells 3))
-          (test-equal "Selicados effective target is 25.00%" "25.00%" (list-ref selic-cells 4))
+          (test-equal "Selicados target is 25.00%" "25.00%" (list-ref selic-cells 1))
           (test-assert "Selicados actual value aggregates cross-tree (250.00)"
-            (string-contains (list-ref selic-cells 6) "250.00"))
-          (test-equal "Selicados diff % pts is 0.00%" "0.00%" (list-ref selic-cells 9))
+            (string-contains (list-ref selic-cells 3) "250.00"))
+          (test-equal "Selicados actual % is 25.00%" "25.00%" (list-ref selic-cells 4))
+          (test-equal "Selicados diff % pts is 0.00%" "0.00%" (list-ref selic-cells 6))
+          (test-assert "Component SelicBond nests collapsed under Selicados"
+            (and selic-bond-row
+                 (equal? (row-attr selic-row 'data-row-id)
+                         (row-attr selic-bond-row 'data-parent-id))
+                 (string-contains (or (row-attr selic-bond-row 'class) "") "aa-alloc-child")
+                 (string-contains (or (row-attr selic-bond-row 'style) "") "display:none")))
           (test-assert "Pie hasMacros is true" (assoc-ref pie-data "hasMacros"))
           (test-assert "macroTree contains Selicados (macro, 250, 25%, 2 children, no target breakdown)"
             (and selic-pie
@@ -650,14 +750,14 @@
                  (not (assoc-ref selic-pie "hasTargetBreakdown"))
                  (find-pie-child selic-pie "SelicBond")
                  (find-pie-child selic-pie "CDB")))
-          (test-assert "macroTree contains Stocks outside macro (670, 67%, target breakdown)"
-            (and stocks-pie
-                 (not (assoc-ref stocks-pie "isMacro"))
-                 (< (abs (- (assoc-ref stocks-pie "actualVal") 670.0)) 1e-6)
-                 (< (abs (- (assoc-ref stocks-pie "targetPct") 67.0)) 1e-6)
-                 (assoc-ref stocks-pie "hasTargetBreakdown")
-                 (find-pie-child stocks-pie "SubStock1")
-                 (find-pie-child stocks-pie "SubStock2")))
+          (test-assert "macroTree contains Equities (macro, 670, 67%, target breakdown)"
+            (and eq-pie
+                 (assoc-ref eq-pie "isMacro")
+                 (< (abs (- (assoc-ref eq-pie "actualVal") 670.0)) 1e-6)
+                 (< (abs (- (assoc-ref eq-pie "targetPct") 67.0)) 1e-6)
+                 (assoc-ref eq-pie "hasTargetBreakdown")
+                 (find-pie-child eq-pie "SubStock1")
+                 (find-pie-child eq-pie "SubStock2")))
           (test-assert "macroTree includes SmallMacro (80, 8%) with child SmallAsset"
             (and small-pie
                  (assoc-ref small-pie "isMacro")
@@ -683,10 +783,11 @@
         (set-option! options "Allocation" "Target Allocations"
                      (alloc-spec (format #f "~a=10.00|Selicados" (gncAccountGetGUID selic))
                                  (format #f "~a=10.00|Selicados" (gncAccountGetGUID cdb))
-                                 (alloc-pair sub1 40.0)
-                                 (alloc-pair sub2 27.0)
-                                 (alloc-pair small 8.0)))
-        (set-option! options "Macro Classes" "Macro Classes" "Selicados=25.00")
+                                 (alloc-macro-pair sub1 40.0 "Equities")
+                                 (alloc-macro-pair sub2 27.0 "Equities")
+                                 (alloc-macro-pair small 8.0 "OtherMacro")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Selicados=25.00;Equities=67.00;OtherMacro=8.00")
         (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
                                         "test-asset-allocation" "macro-slack"
                                         #:strip-tag "script"))
@@ -694,20 +795,29 @@
                (selic-cells (map sxml->text ((sxpath '(td)) selic-row)))
                (selic-acct-row (find-table-row sxml "SelicBond"))
                (selic-acct-cells (map sxml->text ((sxpath '(td)) selic-acct-row)))
+               (flex-row (find-table-row sxml "Unassigned Target (Flexible)"))
+               (flex-cells (and flex-row (map sxml->text ((sxpath '(td)) flex-row))))
                (template (gnc:find-report-template asset-allocation-uuid))
                (report-id (gnc:make-report asset-allocation-uuid options))
                (report-obj (gnc-report-find report-id))
                (doc ((gnc:report-template-export-thunk template) report-obj 'csv))
                (csv (gnc:html-document-export-string doc)))
-          (test-equal "Explicit target shows 25.00%" "25.00%" (list-ref selic-cells 2))
-          (test-equal "Accounts sum shows 20.00%" "20.00%" (list-ref selic-cells 3))
-          (test-equal "Effective target uses 25.00%" "25.00%" (list-ref selic-cells 4))
-          (test-assert "Target value is 250.00" (string-contains (list-ref selic-cells 5) "250.00"))
-          (test-equal "Diff % pts is 0.00%" "0.00%" (list-ref selic-cells 9))
-          (test-equal "SelicBond direct target shows 10.00%" "10.00%" (list-ref selic-acct-cells 2))
-          (test-assert "CSV export includes Macro Class section"
+          (test-equal "Macro effective target uses 25.00%" "25.00%" (list-ref selic-cells 1))
+          (test-assert "Target value is 250.00" (string-contains (list-ref selic-cells 2) "250.00"))
+          (test-equal "Diff % pts is 0.00%" "0.00%" (list-ref selic-cells 6))
+          (test-assert "SelicBond target shows 10.00% and 40.0% macro"
+            (and (string-contains (list-ref selic-acct-cells 1) "10.00%")
+                 (string-contains (list-ref selic-acct-cells 1) "40.0% macro")))
+          (test-assert "Unassigned Target (Flexible) slack row appears under Selicados (5.00% / 20.0% macro)"
+            (and flex-row
+                 (equal? (row-attr selic-row 'data-row-id)
+                         (row-attr flex-row 'data-parent-id))
+                 (string-contains (list-ref flex-cells 1) "5.00%")
+                 (string-contains (list-ref flex-cells 1) "20.0% macro")))
+          (test-assert "CSV export includes Macro Class & Flexible rows"
             (and (string-contains csv "Macro Class")
-                 (string-contains csv "Selicados")))))
+                 (string-contains csv "Selicados")
+                 (string-contains csv "Unassigned Target (Flexible)")))))
 
       ;; 3. Validation error when accounts inside macro class exceed macro target (30% > 25%)
       (let ((options (gnc:make-report-options asset-allocation-uuid)))
@@ -718,15 +828,16 @@
         (set-option! options "Allocation" "Target Allocations"
                      (alloc-spec (format #f "~a=15.00|Selicados" (gncAccountGetGUID selic))
                                  (format #f "~a=15.00|Selicados" (gncAccountGetGUID cdb))
-                                 (alloc-pair sub1 75.0)))
-        (set-option! options "Macro Classes" "Macro Classes" "Selicados=25.00")
+                                 (alloc-macro-pair sub1 75.0 "Equities")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Selicados=25.00;Equities=75.00")
         (let ((sxml (gnc:options->sxml asset-allocation-uuid options
                                        "test-asset-allocation" "macro-exceeded"
                                        #:strip-tag "script")))
           (test-assert "shows Macro class target exceeded warning"
             (string-contains (sxml->text sxml) "Macro class target exceeded"))))
 
-      ;; 4. Validation error when outside_macros + macro_effective != 100% (17 + 25 = 42%)
+      ;; 4. Validation error when macro classes != 100% (17 + 25 = 42%)
       (let ((options (gnc:make-report-options asset-allocation-uuid)))
         (set-option! options "General" "Start Date"
                      (cons 'absolute (gnc-dmy2time64 01 01 2025)))
@@ -735,12 +846,13 @@
         (set-option! options "Allocation" "Target Allocations"
                      (alloc-spec (format #f "~a=10.00|Selicados" (gncAccountGetGUID selic))
                                  (format #f "~a=10.00|Selicados" (gncAccountGetGUID cdb))
-                                 (alloc-pair small 17.0)))
-        (set-option! options "Macro Classes" "Macro Classes" "Selicados=25.00")
+                                 (alloc-macro-pair small 17.0 "OtherMacro")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Selicados=25.00;OtherMacro=17.00")
         (let ((sxml (gnc:options->sxml asset-allocation-uuid options
                                        "test-asset-allocation" "macro-bad-sum"
                                        #:strip-tag "script")))
-          (test-assert "total outside + macro != 100% triggers warning"
+          (test-assert "total macro != 100% triggers warning"
             (and (string-contains (sxml->text sxml) "Target allocations must sum to 100%")
                  (string-contains (sxml->text sxml) "42.00%")))))
 
@@ -777,21 +889,21 @@
                      (alloc-spec (format #f "~a=0.00|~a" (gncAccountGetGUID stocks) escaped-macro)
                                  (format #f "~a=40.00|~a" (gncAccountGetGUID sub1) escaped-macro)
                                  (alloc-pair sub2 27.0)
-                                 (alloc-pair selic 15.0)
-                                 (alloc-pair cdb 10.0)
-                                 (alloc-pair small 8.0)))
+                                 (alloc-macro-pair selic 15.0 "BondsMacro")
+                                 (alloc-macro-pair cdb 10.0 "BondsMacro")
+                                 (alloc-macro-pair small 8.0 "OtherMacro")))
         (set-option! options "Macro Classes" "Macro Classes"
-                     (format #f "~a=0.00" escaped-macro))
+                     (format #f "~a=0.00;BondsMacro=25.00;OtherMacro=8.00" escaped-macro))
         (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
                                         "test-asset-allocation" "macro-dedup"
                                         #:strip-tag "script"))
                (macro-row (find-table-row sxml decoded-macro))
                (macro-cells (map sxml->text ((sxpath '(td)) macro-row))))
           (test-assert "Escaped special characters decoded in macro table" macro-row)
-          (test-equal "Inherited+deduplicated ancestor/child sum is 67.00%"
-            "67.00%" (list-ref macro-cells 3))
+          (test-equal "Inherited+deduplicated macro target is 67.00%"
+            "67.00%" (list-ref macro-cells 1))
           (test-assert "Inherited+deduplicated actual value is 670.00"
-            (string-contains (list-ref macro-cells 6) "670.00")))))
+            (string-contains (list-ref macro-cells 3) "670.00")))))
     (teardown)))
 
 (define (recursive-pie-drilldown-test)
@@ -844,10 +956,12 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (alloc-pair parent-p 5.0)
+                     (alloc-spec (alloc-macro-pair parent-p 5.0 "Growth")
                                  (alloc-pair child1 10.0)
                                  (alloc-pair child2 2.0)
-                                 (alloc-pair bonds 83.0)))
+                                 (alloc-macro-pair bonds 83.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Growth=17.00;Fixed=83.00")
         (let* ((html (gnc:options->render asset-allocation-uuid options
                                           "test-asset-allocation" "pie-parent-direct"))
                (sxml (gnc:options->sxml asset-allocation-uuid options
@@ -881,8 +995,10 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (alloc-pair stocks 10.0)
-                                 (alloc-pair bonds 90.0)))
+                     (alloc-spec (alloc-macro-pair stocks 10.0 "Equities")
+                                 (alloc-macro-pair bonds 90.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Equities=10.00;Fixed=90.00")
         (let* ((html (gnc:options->render asset-allocation-uuid options
                                           "test-asset-allocation" "pie-flex-parent"))
                (pie-data (extract-pie-data-json html))
@@ -905,8 +1021,8 @@
         (set-option! options "Allocation" "Target Allocations"
                      (alloc-spec (format #f "~a=10.00|Selicados" (gncAccountGetGUID broker-a))
                                  (format #f "~a=10.00|Selicados" (gncAccountGetGUID cdb))
-                                 (alloc-pair bonds 75.0)))
-        (set-option! options "Macro Classes" "Macro Classes" "Selicados=25.00")
+                                 (alloc-macro-pair bonds 75.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes" "Selicados=25.00;Fixed=75.00")
         (let* ((html (gnc:options->render asset-allocation-uuid options
                                           "test-asset-allocation" "pie-macro-nested"))
                (sxml (gnc:options->sxml asset-allocation-uuid options
@@ -940,8 +1056,9 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (alloc-pair stocks 25.0)
-                                 (alloc-pair bonds 75.0)))
+                     (alloc-spec (alloc-macro-pair stocks 25.0 "Equities")
+                                 (alloc-macro-pair bonds 75.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes" "Equities=25.00;Fixed=75.00")
         (set-option! options "Display" "Show allocation pie chart" #f)
         (let* ((html (gnc:options->render asset-allocation-uuid options
                                           "test-asset-allocation" "pie-disabled"))
@@ -1248,7 +1365,7 @@
                    (pm-strats (vector->list (assoc-ref opt-pm "strategies"))))
               (test-assert "Per-macro constraints XHTML parses cleanly" sxml-pm)
               (test-assert "HTML renders interactive per-macro <input> controls"
-                (= 6 (length ((sxpath '(// input)) sxml-pm))))
+                (= 6 (length ((sxpath '(// (input (@ (equal? (class "aa-bound-input")))))) sxml-pm))))
               (test-assert "Per-macro minWeights decoded accurately"
                 (and (< (abs (- (list-ref min-ws 0) 0.10)) 1e-6)
                      (< (abs (- (list-ref min-ws 1) 0.35)) 1e-6)
@@ -1274,4 +1391,186 @@
           (if old-env
               (setenv "GNC_BENCHMARK_CACHE_DIR" old-env)
               (unsetenv "GNC_BENCHMARK_CACHE_DIR")))))
+    (teardown)))
+
+(define (contribution-allocator-test)
+  (test-group-with-cleanup "contribution-allocator"
+    ;; 1. Unit tests on buy-only contribution allocation strategies
+    (let* ((v #(6000.0 2700.0 1300.0))
+           (t #(0.50 0.30 0.20))
+           (c-exact (gnc:contribution-exact-rebalance-cash v t))
+           (res-wf-rel (gnc:allocate-contribution 'waterfill-relative v t 1000.0 #f 12.0))
+           (res-wf-l2 (gnc:allocate-contribution 'waterfill-l2 v t 1000.0 #f 12.0))
+           (res-prop (gnc:allocate-contribution 'proportional v t 1000.0 #f 12.0))
+           (a-rel (assoc-ref res-wf-rel 'amounts))
+           (a-l2 (assoc-ref res-wf-l2 'amounts))
+           (a-prop (assoc-ref res-prop 'amounts)))
+      (test-assert "Exact rebalance cash == 2000.0"
+        (< (abs (- c-exact 2000.0)) 1e-6))
+      (test-assert "Relative Water-Filling allocates (0, 300, 700)"
+        (and (< (abs (- (vector-ref a-rel 0) 0.0)) 1e-4)
+             (< (abs (- (vector-ref a-rel 1) 300.0)) 1e-4)
+             (< (abs (- (vector-ref a-rel 2) 700.0)) 1e-4)))
+      (test-assert "Absolute L2 Water-Filling allocates (0, 350, 650)"
+        (and (< (abs (- (vector-ref a-l2 0) 0.0)) 1e-4)
+             (< (abs (- (vector-ref a-l2 1) 350.0)) 1e-4)
+             (< (abs (- (vector-ref a-l2 2) 650.0)) 1e-4)))
+      (test-assert "Proportional allocates (0, 400, 600)"
+        (and (< (abs (- (vector-ref a-prop 0) 0.0)) 1e-4)
+             (< (abs (- (vector-ref a-prop 1) 400.0)) 1e-4)
+             (< (abs (- (vector-ref a-prop 2) 600.0)) 1e-4)))
+      (test-assert "Relative Water-Filling beats Proportional in Max Rel Shortfall & Chi2"
+        (let ((rel-after (assoc-ref res-wf-rel 'afterMetrics))
+              (prop-after (assoc-ref res-prop 'afterMetrics)))
+          (and (< (assoc-ref rel-after 'maxRelShortfall)
+                  (assoc-ref prop-after 'maxRelShortfall))
+               (< (assoc-ref rel-after 'chi2)
+                  (assoc-ref prop-after 'chi2)))))
+      (test-assert "L2 Water-Filling achieves strictly lower RMSE than Relative WF and Proportional"
+        (let ((l2-rmse (assoc-ref (assoc-ref res-wf-l2 'afterMetrics) 'rmse))
+              (rel-rmse (assoc-ref (assoc-ref res-wf-rel 'afterMetrics) 'rmse))
+              (prop-rmse (assoc-ref (assoc-ref res-prop 'afterMetrics) 'rmse)))
+          (and (< l2-rmse rel-rmse)
+               (< l2-rmse prop-rmse))))
+
+      ;; Full rebalance with C = 2000.0 brings all funded classes to exact targets
+      (for-each
+       (lambda (strat)
+         (let* ((res (gnc:allocate-contribution strat v t 2000.0 #f 12.0))
+                (amts (assoc-ref res 'amounts))
+                (after (assoc-ref res 'afterMetrics)))
+           (test-assert (format #f "~a exact rebalance allocates (0, 900, 1100)" strat)
+             (and (< (abs (- (vector-ref amts 0) 0.0)) 1e-4)
+                  (< (abs (- (vector-ref amts 1) 900.0)) 1e-4)
+                  (< (abs (- (vector-ref amts 2) 1100.0)) 1e-4)
+                  (< (assoc-ref after 'rmse) 1e-6)))))
+       '(waterfill-relative waterfill-l2 proportional)))
+
+    ;; 2. Min Active Risk prefers high-volatility underweight class
+    (let* ((v-ar #(5500.0 2250.0 2250.0))
+           (t-ar #(0.50 0.25 0.25))
+           (cov-ar #(#(0.0001 0.0    0.0)
+                     #(0.0    0.0900 0.0)
+                     #(0.0    0.0    0.0025)))
+           (res-ar (gnc:allocate-contribution 'min-active-risk v-ar t-ar 400.0 cov-ar 1.0))
+           (res-l2 (gnc:allocate-contribution 'waterfill-l2 v-ar t-ar 400.0 cov-ar 1.0))
+           (res-pr (gnc:allocate-contribution 'proportional v-ar t-ar 400.0 cov-ar 1.0))
+           (amts-ar (assoc-ref res-ar 'amounts))
+           (ar-risk (assoc-ref (assoc-ref res-ar 'afterMetrics) 'activeRiskAnn))
+           (l2-risk (assoc-ref (assoc-ref res-l2 'afterMetrics) 'activeRiskAnn))
+           (pr-risk (assoc-ref (assoc-ref res-pr 'afterMetrics) 'activeRiskAnn)))
+      (test-assert "Min Active Risk sums to 400 and stays non-negative"
+        (and (< (abs (- (+ (vector-ref amts-ar 0)
+                           (vector-ref amts-ar 1)
+                           (vector-ref amts-ar 2))
+                        400.0))
+                1e-4)
+             (every (lambda (x) (>= x -1e-6)) (vector->list amts-ar))))
+      (test-assert "Min Active Risk allocates strictly more to higher-vol class 1 than class 2"
+        (> (vector-ref amts-ar 1) (+ (vector-ref amts-ar 2) 100.0)))
+      (test-assert "Min Active Risk achieves strictly lower active risk than L2 & Proportional"
+        (and (< ar-risk l2-risk)
+             (< ar-risk pr-risk))))
+
+    ;; 3. Edge cases: zero cash, zero-target class, negative balance
+    (let* ((a-zero (gnc:allocate-contribution-waterfill-relative #(6000.0 2700.0 1300.0) #(0.50 0.30 0.20) 0.0))
+           (a-ztarget (gnc:allocate-contribution-waterfill-relative #(1000.0 2000.0 2000.0) #(0.0 0.5 0.5) 500.0))
+           (a-neg (gnc:allocate-contribution-waterfill-relative #(5000.0 -200.0 3000.0) #(0.5 0.2 0.3) 1000.0)))
+      (test-assert "Zero cash returns all zeros"
+        (every (lambda (x) (< (abs x) 1e-9)) (vector->list a-zero)))
+      (test-assert "0% target class receives 0.0 contribution"
+        (and (< (abs (vector-ref a-ztarget 0)) 1e-9)
+             (< (abs (- (+ (vector-ref a-ztarget 1) (vector-ref a-ztarget 2)) 500.0)) 1e-6)))
+      (test-assert "Negative balance class handled safely and sums to cash"
+        (and (> (vector-ref a-neg 1) 0.0)
+             (every (lambda (x) (and (finite? x) (>= x -1e-9))) (vector->list a-neg))
+             (< (abs (- (apply + (vector->list a-neg)) 1000.0)) 1e-6))))
+
+    ;; 4. End-to-end report rendering & CSV export test
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "RendaFixa")
+                            (list "AcoesBR")
+                            (list "Internacional")
+                            (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (rf (cdr (assoc "RendaFixa" accounts)))
+           (ac (cdr (assoc "AcoesBR" accounts)))
+           (intl (cdr (assoc "Internacional" accounts)))
+           (eq-acct (cdr (assoc "Equity" accounts))))
+      (env-transfer env 02 01 2025 eq-acct rf 6000)
+      (env-transfer env 02 01 2025 eq-acct ac 2700)
+      (env-transfer env 02 01 2025 eq-acct intl 1300)
+
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec (format #f "~a=50.00|Renda Fixa" (gncAccountGetGUID rf))
+                                 (format #f "~a=30.00|Acoes BR" (gncAccountGetGUID ac))
+                                 (format #f "~a=20.00|Internacional" (gncAccountGetGUID intl))))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Renda Fixa=50.00;Acoes BR=30.00;Internacional=20.00")
+        (set-option! options "Display" "Show macro class optimization" #f)
+        (set-option! options "Allocation" "Contribution Cash Amount" 1000.0)
+        (set-option! options "Allocation" "Contribution Strategy" 'waterfill-relative)
+
+        (let* ((html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "contrib-plan"))
+               (sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "contrib-plan"
+                                        #:strip-tag "script"))
+               (sxml-text (sxml->text sxml))
+               (contrib-data (extract-contrib-data-json html))
+               (template (gnc:find-report-template asset-allocation-uuid))
+               (report-id (gnc:make-report asset-allocation-uuid options))
+               (report-obj (gnc-report-find report-id))
+               (doc ((gnc:report-template-export-thunk template) report-obj 'csv))
+               (csv (gnc:html-document-export-string doc)))
+          (test-assert "Contribution planner XHTML parses cleanly" sxml)
+          (test-assert "assetAllocContribData JSON is present" contrib-data)
+          (test-assert "JSON initialCash matches 1000.0"
+            (< (abs (- (assoc-ref contrib-data "initialCash") 1000.0)) 1e-6))
+          (test-assert "HTML includes Contribution Planner heading and cash input"
+            (and (string-contains sxml-text "Macro Class Contribution Planner")
+                 (= 1 (length ((sxpath '(// (input (@ (equal? (class "aa-contrib-cash-input")))))) sxml)))))
+          (test-assert "Rendered summary reflects exact rebalance cash 2000"
+            (string-contains sxml-text "2,000.00"))
+          (test-assert "CSV export includes Macro Class Contribution Plan"
+            (and (string? csv)
+                 (string-contains csv "Macro Class Contribution Plan (waterfill-relative)")
+                 (string-contains csv "300.")
+                 (string-contains csv "700."))))
+
+        ;; Zero cash: widget still renders cleanly, CSV omits Contribution Plan
+        (set-option! options "Allocation" "Contribution Cash Amount" 0.0)
+        (let* ((html-z (gnc:options->render asset-allocation-uuid options
+                                            "test-asset-allocation" "contrib-zero"))
+               (sxml-z (gnc:options->sxml asset-allocation-uuid options
+                                          "test-asset-allocation" "contrib-zero"
+                                          #:strip-tag "script"))
+               (contrib-z (extract-contrib-data-json html-z))
+               (template (gnc:find-report-template asset-allocation-uuid))
+               (rid-z (gnc:make-report asset-allocation-uuid options))
+               (robj-z (gnc-report-find rid-z))
+               (doc-z ((gnc:report-template-export-thunk template) robj-z 'csv))
+               (csv-z (gnc:html-document-export-string doc-z)))
+          (test-assert "Zero cash contribution planner XHTML parses cleanly" sxml-z)
+          (test-assert "Zero cash contribution JSON present with 0.0"
+            (and contrib-z (< (abs (assoc-ref contrib-z "initialCash")) 1e-6)))
+          (test-assert "Zero cash CSV omits contribution section"
+            (not (string-contains csv-z "Macro Class Contribution Plan"))))
+
+        ;; Disabling Show contribution allocator omits assetAllocContribData
+        (set-option! options "Allocation" "Contribution Cash Amount" 1000.0)
+        (set-option! options "Display" "Show contribution allocator" #f)
+        (let ((html-off (gnc:options->render asset-allocation-uuid options
+                                             "test-asset-allocation" "contrib-off")))
+          (test-assert "Disabling Show contribution allocator omits contrib JSON"
+            (not (extract-contrib-data-json html-off))))))
     (teardown)))

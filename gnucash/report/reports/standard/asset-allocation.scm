@@ -46,12 +46,15 @@
 (define pagename-allocation (N_ "Allocation"))
 (define optname-target-allocations (N_ "Target Allocations"))
 (define optname-levels (N_ "Levels of Subaccounts"))
+(define optname-contribution-cash (N_ "Contribution Cash Amount"))
+(define optname-contribution-strategy (N_ "Contribution Strategy"))
 
 (define pagename-macro-classes (N_ "Macro Classes"))
 (define optname-macro-classes (N_ "Macro Classes"))
 
 (define pagename-optimization (N_ "Optimization"))
 (define optname-show-optimization (N_ "Show macro class optimization"))
+(define optname-show-contribution (N_ "Show contribution allocator"))
 (define optname-opt-min-weight (N_ "Minimum Weight per Macro Class (%)"))
 (define optname-opt-max-weight (N_ "Maximum Weight per Macro Class (%)"))
 (define optname-opt-fallback-rf (N_ "Fallback Risk-Free Rate (% p.a.)"))
@@ -129,7 +132,7 @@
     (gnc-register-account-allocation-option options
       pagename-allocation optname-target-allocations
       "a"
-      (N_ "Direct target percentage per account. Parent effective totals roll up recursively from child accounts, and direct targets must sum to 100%.")
+      (N_ "Assign each targeted account to a Macro Class and optionally specify sub-allocations within that Macro Class (must sum <= macro class target). Standalone targets outside Macro Classes are not allowed.")
       "")
 
     (gnc:options-add-account-levels!
@@ -137,11 +140,26 @@
      (N_ "Maximum number of levels in the account tree displayed in the over-time chart (the pie chart supports recursive drill-down and the table always shows all accounts).")
      'all)
 
+    (gnc-register-number-range-option options
+      pagename-allocation optname-contribution-cash
+      "c" (N_ "Cash amount to allocate across macro classes (can also be edited live in the report).")
+      0.0 0.0 10E9 0.01)
+
+    (gnc-register-multichoice-option options
+      pagename-allocation optname-contribution-strategy
+      "d" (N_ "Strategy used to allocate buy-only cash inflows toward macro class targets.")
+      "waterfill-relative"
+      (list
+       (vector 'waterfill-relative (G_ "Relative Water-Filling (Equalize Funding Ratio)"))
+       (vector 'waterfill-l2 (G_ "Absolute Water-Filling (Min % pts Error)"))
+       (vector 'min-active-risk (G_ "Min Active Risk (Covariance-Weighted)"))
+       (vector 'proportional (G_ "Proportional to Target Deficit"))))
+
     ;; Macro Classes tab
     (gnc-register-macro-classes-option options
       pagename-macro-classes optname-macro-classes
       "a"
-      (N_ "Define cross-cutting macro classes and optional target percentages (leave 0 to inherit sum of assigned accounts).")
+      (N_ "Define required top-level macro classes and optional target percentages (leave 0 to inherit sum of assigned accounts). Macro classes must sum to 100%.")
       "")
 
     ;; Optimization tab
@@ -191,6 +209,10 @@
     (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-table
       "d" (N_ "Display a summary rebalancing table?") #t)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-contribution
+      "d0a" (N_ "Display an interactive monthly contribution allocator to guide new cash inflows toward macro class targets.") #t)
 
     (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-optimization
@@ -1223,6 +1245,459 @@
       js-script
       "</script>\n"))))
 
+(define (sort-alloc-tree-rows rows)
+  (stable-sort
+   rows
+   (lambda (a b)
+     (let ((flex-a? (assoc-ref a 'isFlex))
+           (flex-b? (assoc-ref b 'isFlex)))
+       (cond
+        ((and flex-a? (not flex-b?)) #f)
+        ((and (not flex-a?) flex-b?) #t)
+        (else
+         (let ((sa (max (abs (assoc-ref a 'actualVal)) (assoc-ref a 'targetVal)))
+               (sb (max (abs (assoc-ref b 'actualVal)) (assoc-ref b 'targetVal))))
+           (if (> (abs (- sa sb)) 1e-6)
+               (> sa sb)
+               (let ((ta (assoc-ref a 'targetPct))
+                     (tb (assoc-ref b 'targetPct)))
+                 (if (> (abs (- ta tb)) 1e-6)
+                     (> ta tb)
+                     (string<? (assoc-ref a 'name) (assoc-ref b 'name))))))))))))
+
+(define (build-macro-acct-rows acct parent-id depth id-box allowed-fn
+                               macro-name macro-eff macro-actual
+                               acct->direct acct-end-val total-end-val acct->name)
+  (if (not (allowed-fn acct))
+      #f
+      (let* ((my-id (let ((n (car id-box)))
+                      (set-car! id-box (+ n 1))
+                      (string-append "r-" (number->string n))))
+             (own-val (acct-end-val acct))
+             (direct-pct (or (hash-ref acct->direct acct) 0.0))
+             (raw-children
+              (filter-map
+               (lambda (child)
+                 (build-macro-acct-rows
+                  child my-id (+ depth 1) id-box allowed-fn
+                  macro-name macro-eff macro-actual
+                  acct->direct acct-end-val total-end-val acct->name))
+               (gnc-account-get-children-sorted acct)))
+             (children-actual (fold + 0.0 (map (cut assoc-ref <> 'actualVal) raw-children)))
+             (children-target-pct (fold + 0.0 (map (cut assoc-ref <> 'targetPct) raw-children)))
+             (total-actual (+ own-val children-actual))
+             (total-target-pct (+ direct-pct children-target-pct))
+             (need-direct-leaf?
+              (and (pair? raw-children)
+                   (or (> (abs own-val) 1e-6)
+                       (and (> direct-pct 1e-6) (> children-target-pct 1e-6)))))
+             (short-name (acct->name acct))
+             (full-name (gnc-account-get-full-name acct))
+             (direct-leaf
+              (and need-direct-leaf?
+                   (let* ((did (let ((n (car id-box)))
+                                 (set-car! id-box (+ n 1))
+                                 (string-append "r-" (number->string n))))
+                          (d-tgt-val (* total-end-val (/ direct-pct 100.0)))
+                          (d-act-pct (if (> (abs total-end-val) 1e-9)
+                                         (* 100.0 (/ own-val total-end-val))
+                                         0.0))
+                          (d-has-tgt (> direct-pct 1e-6))
+                          (d-diff (- own-val d-tgt-val)))
+                     `((id . ,did)
+                       (parentId . ,my-id)
+                       (rowType . account)
+                       (depth . ,(+ depth 1))
+                       (name . ,(format #f (G_ "~a (Direct)") short-name))
+                       (fullName . ,(format #f (G_ "~a (Direct)") full-name))
+                       (macroName . ,macro-name)
+                       (isFlex . #f)
+                       (hasTarget . ,d-has-tgt)
+                       (targetPct . ,direct-pct)
+                       (targetPctOfMacro . ,(if (> macro-eff 1e-6)
+                                                (* 100.0 (/ direct-pct macro-eff))
+                                                0.0))
+                       (targetVal . ,d-tgt-val)
+                       (actualVal . ,own-val)
+                       (actualPct . ,d-act-pct)
+                       (actualPctOfMacro . ,(if (> (abs macro-actual) 1e-9)
+                                                (* 100.0 (/ own-val macro-actual))
+                                                0.0))
+                       (diffVal . ,d-diff)
+                       (diffPctPts . ,(- d-act-pct direct-pct))
+                       (relDiffPct . ,(if (> (abs d-tgt-val) 1e-9)
+                                          (* 100.0 (/ d-diff d-tgt-val))
+                                          0.0))
+                       (children . ())))))
+             (final-children
+              (sort-alloc-tree-rows
+               (if direct-leaf (cons direct-leaf raw-children) raw-children)))
+             (target-val (* total-end-val (/ total-target-pct 100.0)))
+             (actual-pct (if (> (abs total-end-val) 1e-9)
+                             (* 100.0 (/ total-actual total-end-val))
+                             0.0))
+             (has-target? (> total-target-pct 1e-6))
+             (diff-val (- total-actual target-val)))
+        (if (and (> depth 1)
+                 (<= (abs total-actual) 1e-6)
+                 (<= total-target-pct 1e-6)
+                 (null? final-children))
+            #f
+            `((id . ,my-id)
+              (parentId . ,parent-id)
+              (rowType . account)
+              (depth . ,depth)
+              (name . ,short-name)
+              (fullName . ,full-name)
+              (macroName . ,macro-name)
+              (isFlex . #f)
+              (hasTarget . ,has-target?)
+              (targetPct . ,total-target-pct)
+              (targetPctOfMacro . ,(if (> macro-eff 1e-6)
+                                       (* 100.0 (/ total-target-pct macro-eff))
+                                       0.0))
+              (targetVal . ,target-val)
+              (actualVal . ,total-actual)
+              (actualPct . ,actual-pct)
+              (actualPctOfMacro . ,(if (> (abs macro-actual) 1e-9)
+                                       (* 100.0 (/ total-actual macro-actual))
+                                       0.0))
+              (diffVal . ,diff-val)
+              (diffPctPts . ,(- actual-pct total-target-pct))
+              (relDiffPct . ,(if (> (abs target-val) 1e-9)
+                                 (* 100.0 (/ diff-val target-val))
+                                 0.0))
+              (children . ,final-children))))))
+
+(define (build-macro-alloc-tree-data active-macro-nodes acct->direct acct->eff-macro
+                                     acct-end-val total-end-val acct->name)
+  (let ((id-box (list 0)))
+    (map
+     (lambda (m idx)
+       (let* ((mname (macro-name m))
+              (mid (string-append "m-" (number->string idx)))
+              (macro-eff (macro-effective m))
+              (macro-actual (macro-actual-val m))
+              (allowed-fn
+               (lambda (x)
+                 (equal? (hash-ref acct->eff-macro (gncAccountGetGUID x)) mname)))
+              (member-rows
+               (filter-map
+                (lambda (a)
+                  (build-macro-acct-rows
+                   a mid 1 id-box allowed-fn mname macro-eff macro-actual
+                   acct->direct acct-end-val total-end-val acct->name))
+                (macro-assigned-accts m)))
+              (members-tgt-sum (fold + 0.0 (map (cut assoc-ref <> 'targetPct) member-rows)))
+              (slack-pct (max 0.0 (- macro-eff members-tgt-sum)))
+              (flex-row
+               (and (> members-tgt-sum 1e-6)
+                    (> slack-pct 0.01)
+                    (let ((fid (let ((n (car id-box)))
+                                 (set-car! id-box (+ n 1))
+                                 (string-append "r-" (number->string n))))
+                          (sval (* total-end-val (/ slack-pct 100.0))))
+                      `((id . ,fid)
+                        (parentId . ,mid)
+                        (rowType . flexible)
+                        (depth . 1)
+                        (name . ,(G_ "Unassigned Target (Flexible)"))
+                        (fullName . ,(G_ "Unassigned Target (Flexible)"))
+                        (macroName . ,mname)
+                        (isFlex . #t)
+                        (hasTarget . #t)
+                        (targetPct . ,slack-pct)
+                        (targetPctOfMacro . ,(if (> macro-eff 1e-6)
+                                                 (* 100.0 (/ slack-pct macro-eff))
+                                                 0.0))
+                        (targetVal . ,sval)
+                        (actualVal . 0.0)
+                        (actualPct . 0.0)
+                        (actualPctOfMacro . 0.0)
+                        (diffVal . 0.0)
+                        (diffPctPts . 0.0)
+                        (relDiffPct . 0.0)
+                        (children . ())))))
+              (final-children
+               (sort-alloc-tree-rows
+                (if flex-row (cons flex-row member-rows) member-rows))))
+         `((id . ,mid)
+           (parentId . #f)
+           (rowType . macro)
+           (depth . 0)
+           (name . ,mname)
+           (fullName . ,mname)
+           (macroName . ,mname)
+           (assignedCount . ,(length (macro-assigned-accts m)))
+           (explicitTarget . ,(macro-explicit-target m))
+           (accountsSum . ,(macro-accounts-sum m))
+           (isFlex . #f)
+           (hasTarget . ,(> macro-eff 1e-6))
+           (targetPct . ,macro-eff)
+           (targetPctOfMacro . 100.0)
+           (targetVal . ,(macro-target-val m))
+           (actualVal . ,macro-actual)
+           (actualPct . ,(macro-actual-pct m))
+           (actualPctOfMacro . 100.0)
+           (diffVal . ,(macro-diff-val m))
+           (diffPctPts . ,(macro-diff-pct-pts m))
+           (relDiffPct . ,(macro-rel-diff-pct m))
+           (children . ,final-children))))
+     active-macro-nodes
+     (iota (length active-macro-nodes)))))
+
+(define (flatten-alloc-tree-rows nodes)
+  (append-map
+   (lambda (n)
+     (cons n (flatten-alloc-tree-rows (assoc-ref n 'children))))
+   nodes))
+
+(define (make-macro-allocation-tree-table-widget wid report-title end-date report-currency
+                                                 width total-end-val total-allocation
+                                                 macro-tree-data)
+  (let* ((width-css
+          (case (car width)
+            ((percent) (format #f "~a%" (cdr width)))
+            ((pixels) (format #f "~apx" (inexact->exact (round (cdr width)))))
+            (else "100%")))
+         (flat-rows (flatten-alloc-tree-rows macro-tree-data))
+         (rows-html
+          (string-concatenate
+           (map
+            (lambda (row)
+              (let* ((rid (assoc-ref row 'id))
+                     (pid (assoc-ref row 'parentId))
+                     (depth (assoc-ref row 'depth))
+                     (is-macro? (eq? (assoc-ref row 'rowType) 'macro))
+                     (is-flex? (assoc-ref row 'isFlex))
+                     (has-children? (pair? (assoc-ref row 'children)))
+                     (has-tgt? (assoc-ref row 'hasTarget))
+                     (tgt-pct (assoc-ref row 'targetPct))
+                     (tgt-pct-m (assoc-ref row 'targetPctOfMacro))
+                     (tgt-val (assoc-ref row 'targetVal))
+                     (act-val (assoc-ref row 'actualVal))
+                     (act-pct (assoc-ref row 'actualPct))
+                     (act-pct-m (assoc-ref row 'actualPctOfMacro))
+                     (diff-val (assoc-ref row 'diffVal))
+                     (diff-pp (assoc-ref row 'diffPctPts))
+                     (rel-diff (assoc-ref row 'relDiffPct))
+                     (diff-cls
+                      (cond ((or (not has-tgt?) is-flex?) "")
+                            ((> diff-val 0.005) " aa-pos")
+                            ((< diff-val -0.005) " aa-neg")
+                            (else "")))
+                     (row-cls
+                      (string-append
+                       "aa-alloc-row "
+                       (if is-macro? "aa-alloc-macro" "aa-alloc-child")
+                       (if has-children? " aa-has-kids" "")
+                       (if is-flex? " aa-alloc-flex" "")))
+                     (pad-px (+ 8 (* depth 18)))
+                     (caret-html
+                      (if has-children?
+                          "<span class='aa-alloc-caret'>&#9656;</span> "
+                          "<span class='aa-alloc-leaf-dot'>&#8226;</span> "))
+                     (badge-html
+                      (cond
+                       ((and is-macro? (> (assoc-ref row 'assignedCount) 0))
+                        (let ((cnt (assoc-ref row 'assignedCount))
+                              (flex-only? (and (> (assoc-ref row 'explicitTarget) 1e-6)
+                                               (<= (assoc-ref row 'accountsSum) 1e-6))))
+                          (string-append
+                           " <span class='aa-badge aa-badge-macro'>"
+                           (format #f (G_ "~a accts") cnt)
+                           "</span>"
+                           (if flex-only?
+                               (string-append " <span class='aa-badge aa-badge-flex'>"
+                                              (gnc:html-string-sanitize (G_ "Flexible"))
+                                              "</span>")
+                               ""))))
+                       (is-flex?
+                        (string-append " <span class='aa-badge aa-badge-flex'>"
+                                       (gnc:html-string-sanitize (G_ "Flexible"))
+                                       "</span>"))
+                       (else "")))
+                     (tgt-pct-html
+                      (cond
+                       ((not has-tgt?) "—")
+                       (is-macro? (format #f "~,2f%" tgt-pct))
+                       (else
+                        (string-append
+                         (format #f "~,2f%" tgt-pct)
+                         " <span class='aa-sub-pct'>("
+                         (format #f "~,1f%" tgt-pct-m)
+                         " " (gnc:html-string-sanitize (G_ "macro"))
+                         ")</span>"))))
+                     (tgt-val-str
+                      (if has-tgt?
+                          (gnc:html-string-sanitize
+                           (gnc:monetary->string (float->monetary report-currency tgt-val)))
+                          "—"))
+                     (act-val-str
+                      (if is-flex?
+                          "—"
+                          (gnc:html-string-sanitize
+                           (gnc:monetary->string (float->monetary report-currency act-val)))))
+                     (act-pct-html
+                      (cond
+                       (is-flex? "—")
+                       (is-macro? (format #f "~,2f%" act-pct))
+                       (else
+                        (string-append
+                         (format #f "~,2f%" act-pct)
+                         " <span class='aa-sub-pct'>("
+                         (format #f "~,1f%" act-pct-m)
+                         " " (gnc:html-string-sanitize (G_ "macro"))
+                         ")</span>"))))
+                     (diff-str
+                      (if (and has-tgt? (not is-flex?))
+                          (gnc:html-string-sanitize
+                           (format-signed-currency report-currency diff-val))
+                          "—"))
+                     (diff-pp-str
+                      (if (and has-tgt? (not is-flex?))
+                          (gnc:html-string-sanitize (format-signed-pct diff-pp 2))
+                          "—"))
+                     (rel-diff-str
+                      (if (and has-tgt? (not is-flex?))
+                          (gnc:html-string-sanitize (format-signed-pct rel-diff 2))
+                          "—")))
+                (string-append
+                 "<tr class='" row-cls "'"
+                 " data-row-id='" rid "'"
+                 (if pid (string-append " data-parent-id='" pid "'") "")
+                 " data-depth='" (number->string depth) "'"
+                 " data-has-children='" (if has-children? "1" "0") "'"
+                 " data-expanded='0'"
+                 (if (> depth 0) " style='display:none;'" "")
+                 ">"
+                 "<td style='padding-left:" (number->string pad-px) "px;'>"
+                 caret-html
+                 "<span class='aa-alloc-name'>"
+                 (gnc:html-string-sanitize (assoc-ref row 'name))
+                 "</span>"
+                 badge-html
+                 "</td>"
+                 "<td class='aa-num'>" tgt-pct-html "</td>"
+                 "<td class='aa-num'>" tgt-val-str "</td>"
+                 "<td class='aa-num'>" act-val-str "</td>"
+                 "<td class='aa-num'>" act-pct-html "</td>"
+                 "<td class='aa-num" diff-cls "'>" diff-str "</td>"
+                 "<td class='aa-num" diff-cls "'>" diff-pp-str "</td>"
+                 "<td class='aa-num" diff-cls "'>" rel-diff-str "</td>"
+                 "</tr>\n")))
+            flat-rows)))
+         (js-script
+          (string-append
+           "(function() {\n"
+           "var tbl = document.getElementById('" wid "-tbl');\n"
+           "if (!tbl) return;\n"
+           "var tbody = tbl.querySelector('tbody');\n"
+           "if (!tbody) return;\n"
+           "var rows = tbody.querySelectorAll('tr.aa-alloc-row');\n"
+           "var expandState = {};\n"
+           "for (var i = 0; i < rows.length; i++) {\n"
+           "  expandState[rows[i].getAttribute('data-row-id')] = false;\n"
+           "}\n"
+           "function syncVisibility() {\n"
+           "  var vis = {};\n"
+           "  for (var i = 0; i < rows.length; i++) {\n"
+           "    var r = rows[i], id = r.getAttribute('data-row-id'), pid = r.getAttribute('data-parent-id');\n"
+           "    var show = !pid ? true : !!(vis[pid] && expandState[pid]);\n"
+           "    vis[id] = show;\n"
+           "    r.style.display = show ? '' : 'none';\n"
+           "    var isOpen = !!expandState[id];\n"
+           "    r.setAttribute('data-expanded', isOpen ? '1' : '0');\n"
+           "    var caret = r.querySelector('.aa-alloc-caret');\n"
+           "    if (caret) caret.textContent = isOpen ? '\\u25be' : '\\u25b8';\n"
+           "  }\n"
+           "}\n"
+           "for (var i = 0; i < rows.length; i++) {\n"
+           "  if (rows[i].getAttribute('data-has-children') === '1') {\n"
+           "    rows[i].onclick = function() {\n"
+           "      var id = this.getAttribute('data-row-id');\n"
+           "      expandState[id] = !expandState[id];\n"
+           "      syncVisibility();\n"
+           "    };\n"
+           "  }\n"
+           "}\n"
+           "var expBtn = document.getElementById('" wid "-expand');\n"
+           "var colBtn = document.getElementById('" wid "-collapse');\n"
+           "if (expBtn) expBtn.onclick = function() {\n"
+           "  for (var i = 0; i < rows.length; i++) expandState[rows[i].getAttribute('data-row-id')] = true;\n"
+           "  syncVisibility();\n"
+           "};\n"
+           "if (colBtn) colBtn.onclick = function() {\n"
+           "  for (var i = 0; i < rows.length; i++) expandState[rows[i].getAttribute('data-row-id')] = false;\n"
+           "  syncVisibility();\n"
+           "};\n"
+           "syncVisibility();\n"
+           "})();\n")))
+    (gnc:make-html-text
+     (string-append
+      "<style type='text/css'>\n"
+      ".aa-alloc-card { border:1px solid #d9dee3; border-radius:6px; background:#fffdf6; padding:12px 14px; margin:10px 0 18px 0; box-sizing:border-box; }\n"
+      ".aa-alloc-hdr { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }\n"
+      ".aa-alloc-title { font-weight:600; font-size:1.0em; color:#1f2937; }\n"
+      ".aa-alloc-hint { font-size:0.84em; color:#4b5563; font-style:italic; }\n"
+      ".aa-alloc-actions { display:flex; gap:6px; align-items:center; }\n"
+      ".aa-alloc-actions button { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#1f2937; padding:3px 9px; font-size:0.84em; cursor:pointer; }\n"
+      ".aa-alloc-actions button:hover { background:#eff6ff; border-color:#93c5fd; }\n"
+      ".aa-alloc-tbl { width:100%; border-collapse:collapse; font-size:0.88em; background:#ffffff; border:1px solid #e5e7eb; }\n"
+      ".aa-alloc-tbl th { background:#f8fafc; color:#334155; text-align:left; padding:6px 8px; border-bottom:1px solid #cbd5e1; }\n"
+      ".aa-alloc-tbl td { padding:5px 8px; border-bottom:1px solid #f1f5f9; }\n"
+      ".aa-alloc-tbl th.aa-num, .aa-alloc-tbl td.aa-num { text-align:right; white-space:nowrap; }\n"
+      ".aa-alloc-macro { font-weight:600; background:#f8fafc; color:#0f172a; }\n"
+      ".aa-has-kids { cursor:pointer; }\n"
+      ".aa-has-kids:hover { background:#eff6ff; }\n"
+      ".aa-alloc-child { color:#334155; }\n"
+      ".aa-alloc-flex { color:#64748b; font-style:italic; }\n"
+      ".aa-alloc-caret { display:inline-block; width:12px; color:#1d4ed8; font-weight:bold; }\n"
+      ".aa-alloc-leaf-dot { display:inline-block; width:12px; color:#94a3b8; }\n"
+      ".aa-sub-pct { font-size:0.86em; color:#64748b; }\n"
+      ".aa-alloc-total td { font-weight:600; background:#f1f5f9; border-top:2px solid #cbd5e1; }\n"
+      "</style>\n"
+      "<div class='aa-alloc-card' id='" wid "-card' style='width:" width-css ";'>\n"
+      "  <div class='aa-alloc-hdr'>\n"
+      "    <div>\n"
+      "      <span class='aa-alloc-title'>" (gnc:html-string-sanitize (format #f (G_ "Macro Class & Component Account Allocations (~a)") (qof-print-date end-date))) "</span>\n"
+      "      <span class='aa-alloc-hint'> — " (gnc:html-string-sanitize (G_ "Click a macro class to inspect its component accounts")) "</span>\n"
+      "    </div>\n"
+      "    <div class='aa-alloc-actions'>\n"
+      "      <button type='button' id='" wid "-expand'>" (gnc:html-string-sanitize (G_ "Expand All")) "</button>\n"
+      "      <button type='button' id='" wid "-collapse'>" (gnc:html-string-sanitize (G_ "Collapse All")) "</button>\n"
+      "    </div>\n"
+      "  </div>\n"
+      "  <div style='overflow-x:auto;'>\n"
+      "    <table class='aa-alloc-tbl' id='" wid "-tbl'>\n"
+      "      <thead><tr>"
+      "<th>" (gnc:html-string-sanitize (G_ "Macro Class / Account")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Target %")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Target Value")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Actual Value")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Actual %")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Difference")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Diff (% pts)")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Diff vs Target")) "</th>"
+      "</tr></thead>\n"
+      "      <tbody>\n" rows-html "      </tbody>\n"
+      "      <tfoot><tr class='grand-total aa-alloc-total'>"
+      "<td>" (gnc:html-string-sanitize (G_ "Total Portfolio")) "</td>"
+      "<td class='aa-num'>" (format #f "~,2f%" total-allocation) "</td>"
+      "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency total-end-val))) "</td>"
+      "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency total-end-val))) "</td>"
+      "<td class='aa-num'>100.00%</td>"
+      "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency 0.0))) "</td>"
+      "<td class='aa-num'>0.00%</td>"
+      "<td class='aa-num'>0.00%</td>"
+      "</tr></tfoot>\n"
+      "    </table>\n"
+      "  </div>\n"
+      "</div>\n"
+      "<script type='text/javascript'>\n"
+      js-script
+      "</script>\n"))))
+
 (define (make-optimization-frontier-widget wid report-title width height opt-result)
   (let* ((width-css
           (case (car width)
@@ -1749,6 +2224,575 @@
       js-script
       "</script>\n"))))
 
+(define (build-contribution-context active-macro-nodes outside-macros-direct
+                                    total-end-val contrib-cash contrib-strategy
+                                    opt-res)
+  (let* ((base-names (map macro-name active-macro-nodes))
+         (base-actuals (map macro-actual-val active-macro-nodes))
+         (base-targets (map (lambda (m) (/ (macro-effective m) 100.0))
+                            active-macro-nodes))
+         (macros-actual-sum (fold + 0.0 base-actuals))
+         (include-other? (> outside-macros-direct 0.01))
+         (names (if include-other?
+                    (append base-names (list (G_ "Other (Outside Macro Classes)")))
+                    base-names))
+         (actuals (if include-other?
+                      (append base-actuals (list (- total-end-val macros-actual-sum)))
+                      base-actuals))
+         (targets (if include-other?
+                      (append base-targets (list (/ outside-macros-direct 100.0)))
+                      base-targets))
+         (opt-ok? (and opt-res
+                       (assoc-ref opt-res 'ok)
+                       (equal? base-names (vector->list (assoc-ref opt-res 'names)))))
+         (cov-mat (and opt-ok? (assoc-ref opt-res 'covMatrix)))
+         (ppy (if opt-ok? (assoc-ref opt-res 'periodsPerYear) 12.0))
+         (opt-targets
+          (if opt-ok?
+              (map (lambda (st)
+                     `((key . ,(assoc-ref st 'key))
+                       (label . ,(assoc-ref st 'label))
+                       (weights . ,(assoc-ref st 'weights))))
+                   (vector->list (assoc-ref opt-res 'strategies)))
+              '()))
+         (alloc (gnc:allocate-contribution
+                 contrib-strategy actuals targets contrib-cash cov-mat ppy)))
+    `((names . ,(list->vector names))
+      (actuals . ,(list->vector actuals))
+      (targets . ,(list->vector (vector->list (assoc-ref alloc 'targetWeights))))
+      (hasCov . ,(if cov-mat #t #f))
+      (covMatrix . ,(or cov-mat #()))
+      (periodsPerYear . ,ppy)
+      (optTargets . ,(list->vector opt-targets))
+      (alloc . ,alloc))))
+
+(define (make-contribution-allocator-widget wid report-currency width contrib-ctx)
+  (let* ((width-css
+          (case (car width)
+            ((percent) (format #f "~a%" (cdr width)))
+            ((pixels) (format #f "~apx" (inexact->exact (round (cdr width)))))
+            (else "100%")))
+         (names-vec (assoc-ref contrib-ctx 'names))
+         (actuals-vec (assoc-ref contrib-ctx 'actuals))
+         (targets-vec (assoc-ref contrib-ctx 'targets))
+         (has-cov? (assoc-ref contrib-ctx 'hasCov))
+         (cov-mat (assoc-ref contrib-ctx 'covMatrix))
+         (ppy (assoc-ref contrib-ctx 'periodsPerYear))
+         (opt-targets (assoc-ref contrib-ctx 'optTargets))
+         (alloc (assoc-ref contrib-ctx 'alloc))
+         (cur-strat (assoc-ref alloc 'strategy))
+         (cash (assoc-ref alloc 'cash))
+         (total-before (assoc-ref alloc 'totalBefore))
+         (total-after (assoc-ref alloc 'totalAfter))
+         (exact-cash (assoc-ref alloc 'exactRebalanceCash))
+         (amounts-vec (assoc-ref alloc 'amounts))
+         (pct-cash-vec (assoc-ref alloc 'pctOfCash))
+         (new-vals-vec (assoc-ref alloc 'newValues))
+         (cur-w-vec (assoc-ref alloc 'curWeights))
+         (new-w-vec (assoc-ref alloc 'newWeights))
+         (tgt-w-vec (assoc-ref alloc 'targetWeights))
+         (before-m (assoc-ref alloc 'beforeMetrics))
+         (after-m (assoc-ref alloc 'afterMetrics))
+         (n (vector-length names-vec))
+         (cur-iso (gnc-commodity-get-mnemonic report-currency))
+         (cur-sym (gnc-commodity-get-nice-symbol report-currency))
+         (payload
+          `((currencyIso . ,cur-iso)
+            (currencySymbol . ,cur-sym)
+            (names . ,names-vec)
+            (actuals . ,actuals-vec)
+            (configuredTargets . ,targets-vec)
+            (hasCov . ,has-cov?)
+            (covMatrix . ,cov-mat)
+            (periodsPerYear . ,ppy)
+            (optTargets . ,opt-targets)
+            (initialCash . ,cash)
+            (initialStrategy . ,cur-strat)
+            (labels . ((title . ,(G_ "Macro Class Contribution Planner"))
+                       (cashLabel . ,(G_ "Contribution Cash"))
+                       (exactBtn . ,(G_ "Exact Rebalance"))
+                       (clearBtn . ,(G_ "Clear"))
+                       (configuredTargets . ,(G_ "Configured Targets"))
+                       (strategyDescWaterfillRelative . ,(G_ "Relative Water-Filling equalizes the post-contribution funding ratio (Actual / Target) across the most underweight macro classes first — minimizing worst relative shortfall, chi-squared drift, and KL divergence without selling."))
+                       (strategyDescWaterfillL2 . ,(G_ "Absolute Water-Filling projects onto the non-negative simplex to minimize Euclidean (L2 / percentage-point RMSE) deviation across all macro classes."))
+                       (strategyDescMinActiveRisk . ,(G_ "Min Active Risk uses the historical macro class covariance matrix to direct cash where it reduces annualized tracking error variance the most."))
+                       (strategyDescProportional . ,(G_ "Proportional allocates cash in proportion to each underweight class's positive currency deficit at V + C."))
+                       (portfolioLbl . ,(G_ "Portfolio"))
+                       (maxShortfallLbl . ,(G_ "Max Rel. Shortfall"))
+                       (rmseLbl . ,(G_ "RMSE Drift"))
+                       (activeRiskLbl . ,(G_ "Active Risk"))
+                       (exactCashLbl . ,(G_ "Buy-only cash for exact target"))
+                       (monthsApproxLbl . ,(G_ "contributions"))
+                       (alreadyBalanced . ,(G_ "Portfolio is already at or within target tolerance."))
+                       (totalLbl . ,(G_ "Total"))))))
+         (json-str (gnc:substring-replace
+                    (scm->json-string payload #:pretty #f)
+                    "</" "<\\/"))
+         (strat-options
+          (append
+           (list (cons "waterfill-relative" (G_ "Relative Water-Filling (Equalize Funding Ratio)"))
+                 (cons "waterfill-l2" (G_ "Absolute Water-Filling (Min % pts Error)")))
+           (if has-cov?
+               (list (cons "min-active-risk" (G_ "Min Active Risk (Covariance-Weighted)")))
+               '())
+           (list (cons "proportional" (G_ "Proportional to Target Deficit")))))
+         (strategy-select-html
+          (string-concatenate
+           (map (lambda (pair)
+                  (let ((k (car pair))
+                        (lbl (cdr pair)))
+                    (string-append
+                     "<option value='" k "'"
+                     (if (string=? k cur-strat) " selected='selected'" "")
+                     ">" (gnc:html-string-sanitize lbl) "</option>\n")))
+                strat-options)))
+         (opt-target-list (vector->list opt-targets))
+         (target-select-html
+          (if (null? opt-target-list)
+              ""
+              (string-append
+               "<label class='aa-contrib-ctrl'>"
+               (gnc:html-string-sanitize (G_ "Target Weights"))
+               " <select id='" wid "-target-src'>\n"
+               "<option value='configured' selected='selected'>"
+               (gnc:html-string-sanitize (G_ "Configured Targets")) "</option>\n"
+               (string-concatenate
+                (map (lambda (ot)
+                       (let ((k (assoc-ref ot 'key))
+                             (lbl (assoc-ref ot 'label)))
+                         (string-append
+                          "<option value='" (gnc:html-string-sanitize k) "'>"
+                          (gnc:html-string-sanitize lbl) "</option>\n")))
+                     opt-target-list))
+               "</select></label>\n")))
+         (rows-html
+          (string-concatenate
+           (map
+            (lambda (i)
+              (let* ((mname (vector-ref names-vec i))
+                     (cur-v (vector-ref actuals-vec i))
+                     (cur-w (* 100.0 (vector-ref cur-w-vec i)))
+                     (tgt-w (* 100.0 (vector-ref tgt-w-vec i)))
+                     (amt (vector-ref amounts-vec i))
+                     (pcash (* 100.0 (vector-ref pct-cash-vec i)))
+                     (new-v (vector-ref new-vals-vec i))
+                     (new-w (* 100.0 (vector-ref new-w-vec i)))
+                     (rem-pp (- new-w tgt-w))
+                     (rem-rel (if (> tgt-w 1e-6)
+                                  (* 100.0 (/ (- new-w tgt-w) tgt-w))
+                                  0.0))
+                     (pp-cls (cond ((> rem-pp 0.005) " aa-pos")
+                                   ((< rem-pp -0.005) " aa-neg")
+                                   (else ""))))
+                (string-append
+                 "<tr>"
+                 "<td>" (gnc:html-string-sanitize mname) "</td>"
+                 "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency cur-v))) "</td>"
+                 "<td class='aa-num'>" (format #f "~,2f%" cur-w) "</td>"
+                 "<td class='aa-num'>" (format #f "~,2f%" tgt-w) "</td>"
+                 "<td class='aa-num aa-contrib-amt'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency amt))) "</td>"
+                 "<td class='aa-num'>" (format #f "~,1f%" pcash) "</td>"
+                 "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency new-v))) "</td>"
+                 "<td class='aa-num'>" (format #f "~,2f%" new-w) "</td>"
+                 "<td class='aa-num" pp-cls "'>" (gnc:html-string-sanitize (format-signed-pct rem-pp 2)) "</td>"
+                 "<td class='aa-num" pp-cls "'>" (if (> tgt-w 1e-6) (gnc:html-string-sanitize (format-signed-pct rem-rel 2)) "—") "</td>"
+                 "</tr>\n")))
+            (iota n))))
+         (summary-text
+          (string-append
+           (format #f "~a: ~a -> ~a"
+                   (G_ "Portfolio")
+                   (gnc:monetary->string (float->monetary report-currency total-before))
+                   (gnc:monetary->string (float->monetary report-currency total-after)))
+           (format #f "  |  ~a: ~,1f% -> ~,1f%"
+                   (G_ "Max Rel. Shortfall")
+                   (* 100.0 (assoc-ref before-m 'maxRelShortfall))
+                   (* 100.0 (assoc-ref after-m 'maxRelShortfall)))
+           (format #f "  |  ~a: ~,2f pp -> ~,2f pp"
+                   (G_ "RMSE Drift")
+                   (* 100.0 (assoc-ref before-m 'rmse))
+                   (* 100.0 (assoc-ref after-m 'rmse)))
+           (if (and (assoc-ref before-m 'activeRiskAnn)
+                    (assoc-ref after-m 'activeRiskAnn))
+               (format #f "  |  ~a: ~,2f% -> ~,2f%"
+                       (G_ "Active Risk")
+                       (* 100.0 (assoc-ref before-m 'activeRiskAnn))
+                       (* 100.0 (assoc-ref after-m 'activeRiskAnn)))
+               "")
+           (format #f "  |  ~a: ~a"
+                   (G_ "Buy-only cash for exact target")
+                   (gnc:monetary->string (float->monetary report-currency exact-cash)))))
+         (js-script
+          (string-append
+           "(function() {\n"
+           "var assetAllocContribData = " json-str ";\n"
+           "// END_ASSET_ALLOC_CONTRIB_DATA\n"
+           "var D = assetAllocContribData;\n"
+           "var wid = '" wid "';\n"
+           "var n = D.names.length;\n"
+           "var hasIntl = (typeof Intl === 'object' && Intl && typeof Intl.NumberFormat === 'function');\n"
+           "function fmtCur(v) {\n"
+           "  var sign = v < -0.004 ? '-' : '';\n"
+           "  var absV = Math.abs(v);\n"
+           "  if (hasIntl) {\n"
+           "    try { return sign + absV.toLocaleString(undefined, {style:'currency', currency:D.currencyIso}); } catch (e) {}\n"
+           "  }\n"
+           "  return sign + D.currencySymbol + ' ' + absV.toFixed(2);\n"
+           "}\n"
+           "function fmtSignedPct(v, dec) {\n"
+           "  var eps = 0.5 / Math.pow(10, dec);\n"
+           "  var c = Math.abs(v) < eps ? 0.0 : v;\n"
+           "  return (c > 0.0 ? '+' : '') + c.toFixed(dec) + '%';\n"
+           "}\n"
+           "function normTarget(arr) {\n"
+           "  var out = new Array(n), s = 0.0;\n"
+           "  for (var i = 0; i < n; i++) { out[i] = Math.max(0.0, arr[i] || 0.0); s += out[i]; }\n"
+           "  if (s > 1e-9) for (var i = 0; i < n; i++) out[i] /= s;\n"
+           "  return out;\n"
+           "}\n"
+           "function sumArr(a) { var s = 0.0; for (var i = 0; i < a.length; i++) s += a[i]; return s; }\n"
+           "function fixResidual(out, active, cash) {\n"
+           "  if (!active.length) return out;\n"
+           "  var rem = cash - sumArr(out), best = active[0];\n"
+           "  for (var k = 1; k < active.length; k++) if (out[active[k]] > out[best]) best = active[k];\n"
+           "  out[best] = Math.max(0.0, out[best] + rem);\n"
+           "  return out;\n"
+           "}\n"
+           "function exactRebalanceCash(v, t) {\n"
+           "  var vTot = sumArr(v), maxR = -1e18, hasA = false;\n"
+           "  for (var i = 0; i < n; i++) if (t[i] > 1e-9) { hasA = true; maxR = Math.max(maxR, v[i] / t[i]); }\n"
+           "  return hasA ? Math.max(0.0, maxR - vTot) : 0.0;\n"
+           "}\n"
+           "function waterfillRelative(v, t, cash) {\n"
+           "  var out = new Array(n); for (var i = 0; i < n; i++) out[i] = 0.0;\n"
+           "  var active = []; for (var i = 0; i < n; i++) if (t[i] > 1e-9) active.push(i);\n"
+           "  if (!n || cash <= 1e-9 || !active.length) return out;\n"
+           "  var vNew = sumArr(v) + cash;\n"
+           "  if (vNew <= 1e-9) { for (var k = 0; k < active.length; k++) out[active[k]] = cash * t[active[k]]; return fixResidual(out, active, cash); }\n"
+           "  var items = active.map(function(i) { var T = t[i] * vNew; return { i: i, v: v[i], T: T, r: v[i] / T }; });\n"
+           "  items.sort(function(a, b) { return a.r - b.r; });\n"
+           "  var cumT = 0.0, cumV = 0.0, tau = 0.0;\n"
+           "  for (var k = 0; k < items.length; k++) {\n"
+           "    cumT += items[k].T; cumV += items[k].v; tau = (cash + cumV) / cumT;\n"
+           "    if (k === items.length - 1 || tau <= items[k + 1].r + 1e-12) break;\n"
+           "  }\n"
+           "  for (var k = 0; k < items.length; k++) out[items[k].i] = Math.max(0.0, tau * items[k].T - items[k].v);\n"
+           "  return fixResidual(out, active, cash);\n"
+           "}\n"
+           "function waterfillL2(v, t, cash) {\n"
+           "  var out = new Array(n); for (var i = 0; i < n; i++) out[i] = 0.0;\n"
+           "  var active = []; for (var i = 0; i < n; i++) if (t[i] > 1e-9) active.push(i);\n"
+           "  if (!n || cash <= 1e-9 || !active.length) return out;\n"
+           "  var vNew = sumArr(v) + cash;\n"
+           "  if (vNew <= 1e-9) { for (var k = 0; k < active.length; k++) out[active[k]] = cash * t[active[k]]; return fixResidual(out, active, cash); }\n"
+           "  var items = active.map(function(i) { return { i: i, d: t[i] * vNew - v[i] }; });\n"
+           "  items.sort(function(a, b) { return b.d - a.d; });\n"
+           "  var cumD = 0.0, lam = 0.0;\n"
+           "  for (var k = 0; k < items.length; k++) {\n"
+           "    cumD += items[k].d; lam = (cumD - cash) / (k + 1);\n"
+           "    if (k === items.length - 1 || lam >= items[k + 1].d - 1e-12) break;\n"
+           "  }\n"
+           "  for (var k = 0; k < items.length; k++) out[items[k].i] = Math.max(0.0, items[k].d - lam);\n"
+           "  return fixResidual(out, active, cash);\n"
+           "}\n"
+           "function proportionalAlloc(v, t, cash) {\n"
+           "  var out = new Array(n); for (var i = 0; i < n; i++) out[i] = 0.0;\n"
+           "  var active = []; for (var i = 0; i < n; i++) if (t[i] > 1e-9) active.push(i);\n"
+           "  if (!n || cash <= 1e-9 || !active.length) return out;\n"
+           "  var vNew = sumArr(v) + cash;\n"
+           "  if (vNew <= 1e-9) { for (var k = 0; k < active.length; k++) out[active[k]] = cash * t[active[k]]; return fixResidual(out, active, cash); }\n"
+           "  var defs = active.map(function(i) { return Math.max(0.0, t[i] * vNew - v[i]); }), sDef = sumArr(defs);\n"
+           "  if (sDef > 1e-9) for (var k = 0; k < active.length; k++) out[active[k]] = cash * defs[k] / sDef;\n"
+           "  else for (var k = 0; k < active.length; k++) out[active[k]] = cash * t[active[k]];\n"
+           "  return fixResidual(out, active, cash);\n"
+           "}\n"
+           "function clampVal(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }\n"
+           "function projectSimplexBounds(v, lo, hi) {\n"
+           "  var low = v[0] - hi[0], high = v[0] - lo[0];\n"
+           "  for (var i = 1; i < n; i++) { low = Math.min(low, v[i] - hi[i]); high = Math.max(high, v[i] - lo[i]); }\n"
+           "  low -= 1.0; high += 1.0; var mid = 0.0;\n"
+           "  for (var it = 0; it < 60; it++) {\n"
+           "    mid = 0.5 * (low + high); var s = 0.0;\n"
+           "    for (var i = 0; i < n; i++) s += clampVal(v[i] - mid, lo[i], hi[i]);\n"
+           "    if (s > 1.0) low = mid; else high = mid;\n"
+           "  }\n"
+           "  var out = new Array(n), tot = 0.0;\n"
+           "  for (var i = 0; i < n; i++) { out[i] = clampVal(v[i] - mid, lo[i], hi[i]); tot += out[i]; }\n"
+           "  var rem = 1.0 - tot;\n"
+           "  for (var i = 0; i < n && Math.abs(rem) > 1e-12; i++) {\n"
+           "    var cand = clampVal(out[i] + rem, lo[i], hi[i]); rem -= (cand - out[i]); out[i] = cand;\n"
+           "  }\n"
+           "  return out;\n"
+           "}\n"
+           "function minActiveRisk(v, t, covRaw, cash) {\n"
+           "  var active = []; for (var i = 0; i < n; i++) if (t[i] > 1e-9) active.push(i);\n"
+           "  var vNew = sumArr(v) + cash;\n"
+           "  if (!D.hasCov || !covRaw || covRaw.length !== n || cash <= 1e-9 || vNew <= 1e-9 || !active.length) return waterfillRelative(v, t, cash);\n"
+           "  var tr = 0.0; for (var i = 0; i < n; i++) tr += covRaw[i][i];\n"
+           "  var eps = 1e-10 * Math.max(1e-8, tr / Math.max(1, n)), cov = new Array(n);\n"
+           "  for (var i = 0; i < n; i++) { cov[i] = new Array(n); for (var j = 0; j < n; j++) cov[i][j] = 0.5 * (covRaw[i][j] + covRaw[j][i]) + (i === j ? eps : 0.0); }\n"
+           "  var alpha = cash / vNew, u = new Array(n), lo = new Array(n), hi = new Array(n);\n"
+           "  for (var i = 0; i < n; i++) { u[i] = v[i] / vNew - t[i]; lo[i] = 0.0; hi[i] = t[i] > 1e-9 ? 1.0 : 0.0; }\n"
+           "  var c0 = waterfillRelative(v, t, cash), x = new Array(n);\n"
+           "  for (var i = 0; i < n; i++) x[i] = c0[i] / cash;\n"
+           "  x = projectSimplexBounds(x, lo, hi);\n"
+           "  function objGrad(xk) {\n"
+           "    var diff = new Array(n), sdiff = new Array(n), f = 0.0, g = new Array(n);\n"
+           "    for (var i = 0; i < n; i++) diff[i] = u[i] + alpha * xk[i];\n"
+           "    for (var i = 0; i < n; i++) { var s = 0.0; for (var j = 0; j < n; j++) s += cov[i][j] * diff[j]; sdiff[i] = s; f += 0.5 * diff[i] * s; g[i] = alpha * s; }\n"
+           "    return { f: f, grad: g };\n"
+           "  }\n"
+           "  var initStep = 2.0 / Math.max(1e-12, alpha * alpha * Math.max(1e-12, tr)), step = initStep;\n"
+           "  for (var it = 0; it < 400; it++) {\n"
+           "    var og = objGrad(x), f = og.f, grad = og.grad, gn = 0.0;\n"
+           "    for (var i = 0; i < n; i++) gn += grad[i] * grad[i];\n"
+           "    if (Math.sqrt(gn) < 1e-15) break;\n"
+           "    var aStep = step, acc = false;\n"
+           "    for (var bt = 0; bt < 30; bt++) {\n"
+           "      var nextV = new Array(n); for (var i = 0; i < n; i++) nextV[i] = x[i] - aStep * grad[i];\n"
+           "      var cand = projectSimplexBounds(nextV, lo, hi), fc = objGrad(cand).f, lin = 0.0, diffInf = 0.0;\n"
+           "      for (var i = 0; i < n; i++) { lin += grad[i] * (cand[i] - x[i]); diffInf = Math.max(diffInf, Math.abs(cand[i] - x[i])); }\n"
+           "      if (fc - f <= 1e-4 * lin || fc - f < -1e-15) {\n"
+           "        x = cand; acc = true;\n"
+           "        if (diffInf < 1e-10) { it = 400; break; }\n"
+           "        step = Math.min(initStep * 8.0, aStep * 1.25); break;\n"
+           "      }\n"
+           "      aStep *= 0.5;\n"
+           "    }\n"
+           "    if (!acc) break;\n"
+           "  }\n"
+           "  var out = new Array(n); for (var i = 0; i < n; i++) out[i] = cash * Math.max(0.0, x[i]);\n"
+           "  return fixResidual(out, active, cash);\n"
+           "}\n"
+           "function driftMetrics(w, t) {\n"
+           "  var maxR = 0.0, sSq = 0.0, ar = null;\n"
+           "  for (var i = 0; i < n; i++) {\n"
+           "    var d = w[i] - t[i]; sSq += d * d;\n"
+           "    if (t[i] > 1e-9) maxR = Math.max(maxR, Math.max(0.0, (t[i] - w[i]) / t[i]));\n"
+           "  }\n"
+           "  if (D.hasCov && D.covMatrix && D.covMatrix.length === n && D.periodsPerYear > 0) {\n"
+           "    var q = 0.0;\n"
+           "    for (var i = 0; i < n; i++) for (var j = 0; j < n; j++) q += (w[i] - t[i]) * D.covMatrix[i][j] * (w[j] - t[j]);\n"
+           "    ar = Math.sqrt(Math.max(0.0, D.periodsPerYear * q));\n"
+           "  }\n"
+           "  return { maxRelShortfall: maxR, rmse: Math.sqrt(sSq / Math.max(1, n)), activeRiskAnn: ar };\n"
+           "}\n"
+           "function getSelectedTargets() {\n"
+           "  var sel = document.getElementById(wid + '-target-src');\n"
+           "  var key = sel ? sel.value : 'configured';\n"
+           "  if (key !== 'configured' && D.optTargets) {\n"
+           "    for (var i = 0; i < D.optTargets.length; i++) if (D.optTargets[i].key === key) return normTarget(D.optTargets[i].weights);\n"
+           "  }\n"
+           "  return normTarget(D.configuredTargets);\n"
+           "}\n"
+           "function updateUI() {\n"
+           "  var cashEl = document.getElementById(wid + '-cash');\n"
+           "  var stratEl = document.getElementById(wid + '-strategy');\n"
+           "  if (!cashEl || !stratEl) return;\n"
+           "  var rawCash = parseFloat((cashEl.value || '').replace(',', '.'));\n"
+           "  var cash = (!isNaN(rawCash) && rawCash > 0.0) ? rawCash : 0.0;\n"
+           "  var strat = stratEl.value || 'waterfill-relative';\n"
+           "  var t = getSelectedTargets(), v = D.actuals;\n"
+           "  var amts;\n"
+           "  if (strat === 'waterfill-l2') amts = waterfillL2(v, t, cash);\n"
+           "  else if (strat === 'min-active-risk') amts = minActiveRisk(v, t, D.covMatrix, cash);\n"
+           "  else if (strat === 'proportional') amts = proportionalAlloc(v, t, cash);\n"
+           "  else amts = waterfillRelative(v, t, cash);\n"
+           "  var vBefore = sumArr(v), vAfter = vBefore + cash, exCash = exactRebalanceCash(v, t);\n"
+           "  var curW = new Array(n), newW = new Array(n), newV = new Array(n);\n"
+           "  for (var i = 0; i < n; i++) {\n"
+           "    newV[i] = v[i] + amts[i];\n"
+           "    curW[i] = Math.abs(vBefore) > 1e-9 ? v[i] / vBefore : 0.0;\n"
+           "    newW[i] = Math.abs(vAfter) > 1e-9 ? newV[i] / vAfter : 0.0;\n"
+           "  }\n"
+           "  var descEl = document.getElementById(wid + '-desc');\n"
+           "  if (descEl) {\n"
+           "    if (strat === 'waterfill-l2') descEl.textContent = D.labels.strategyDescWaterfillL2;\n"
+           "    else if (strat === 'min-active-risk') descEl.textContent = D.labels.strategyDescMinActiveRisk;\n"
+           "    else if (strat === 'proportional') descEl.textContent = D.labels.strategyDescProportional;\n"
+           "    else descEl.textContent = D.labels.strategyDescWaterfillRelative;\n"
+           "  }\n"
+           "  var bm = driftMetrics(curW, t), am = driftMetrics(newW, t);\n"
+           "  var sumEl = document.getElementById(wid + '-summary');\n"
+           "  if (sumEl) {\n"
+           "    var parts = [\n"
+           "      D.labels.portfolioLbl + ': ' + fmtCur(vBefore) + ' -> ' + fmtCur(vAfter),\n"
+           "      D.labels.maxShortfallLbl + ': ' + (bm.maxRelShortfall * 100.0).toFixed(1) + '% -> ' + (am.maxRelShortfall * 100.0).toFixed(1) + '%',\n"
+           "      D.labels.rmseLbl + ': ' + (bm.rmse * 100.0).toFixed(2) + ' pp -> ' + (am.rmse * 100.0).toFixed(2) + ' pp'\n"
+           "    ];\n"
+           "    if (bm.activeRiskAnn !== null && am.activeRiskAnn !== null) {\n"
+           "      parts.push(D.labels.activeRiskLbl + ': ' + (bm.activeRiskAnn * 100.0).toFixed(2) + '% -> ' + (am.activeRiskAnn * 100.0).toFixed(2) + '%');\n"
+           "    }\n"
+           "    if (exCash <= 0.01) parts.push(D.labels.alreadyBalanced);\n"
+           "    else {\n"
+           "      var exTxt = D.labels.exactCashLbl + ': ' + fmtCur(exCash);\n"
+           "      if (cash > 1e-6 && cash < exCash - 0.01) exTxt += ' (~' + (exCash / cash).toFixed(1) + ' ' + D.labels.monthsApproxLbl + ')';\n"
+           "      parts.push(exTxt);\n"
+           "    }\n"
+           "    sumEl.textContent = parts.join('  |  ');\n"
+           "  }\n"
+           "  var tbl = document.getElementById(wid + '-tbl');\n"
+           "  if (!tbl) return;\n"
+           "  var tbody = tbl.querySelector('tbody'), tfoot = tbl.querySelector('tfoot');\n"
+           "  if (tbody) {\n"
+           "    tbody.innerHTML = '';\n"
+           "    for (var i = 0; i < n; i++) {\n"
+           "      var tr = document.createElement('tr');\n"
+           "      var pctC = cash > 1e-9 ? (100.0 * amts[i] / cash) : 0.0;\n"
+           "      var curP = curW[i] * 100.0, tgtP = t[i] * 100.0, newP = newW[i] * 100.0;\n"
+           "      var remPP = newP - tgtP, remRel = tgtP > 1e-6 ? 100.0 * remPP / tgtP : 0.0;\n"
+           "      var cls = remPP > 0.005 ? ' aa-pos' : (remPP < -0.005 ? ' aa-neg' : '');\n"
+           "      var barW = Math.min(100.0, Math.max(0.0, pctC)).toFixed(1);\n"
+           "      var cells = [\n"
+           "        { txt: D.names[i], cls: '' },\n"
+           "        { txt: fmtCur(v[i]), cls: 'aa-num' },\n"
+           "        { txt: curP.toFixed(2) + '%', cls: 'aa-num' },\n"
+           "        { txt: tgtP.toFixed(2) + '%', cls: 'aa-num' },\n"
+           "        { txt: fmtCur(amts[i]), cls: 'aa-num aa-contrib-amt' },\n"
+           "        { html: '<span class=\"aa-cbar-wrap\"><span class=\"aa-cbar-fill\" style=\"width:' + barW + '%\"></span></span> ' + pctC.toFixed(1) + '%', cls: 'aa-num' },\n"
+           "        { txt: fmtCur(newV[i]), cls: 'aa-num' },\n"
+           "        { txt: newP.toFixed(2) + '%', cls: 'aa-num' },\n"
+           "        { txt: fmtSignedPct(remPP, 2), cls: 'aa-num' + cls },\n"
+           "        { txt: tgtP > 1e-6 ? fmtSignedPct(remRel, 2) : '—', cls: 'aa-num' + cls }\n"
+           "      ];\n"
+           "      for (var c = 0; c < cells.length; c++) {\n"
+           "        var td = document.createElement('td');\n"
+           "        if (cells[c].cls) td.className = cells[c].cls;\n"
+           "        if (cells[c].html !== undefined) td.innerHTML = cells[c].html;\n"
+           "        else td.textContent = cells[c].txt;\n"
+           "        tr.appendChild(td);\n"
+           "      }\n"
+           "      tbody.appendChild(tr);\n"
+           "    }\n"
+           "  }\n"
+           "  if (tfoot) {\n"
+           "    tfoot.innerHTML = '';\n"
+           "    var ftr = document.createElement('tr');\n"
+           "    ftr.className = 'aa-contrib-total';\n"
+           "    var fVals = [D.labels.totalLbl, fmtCur(vBefore), '100.00%', '100.00%', fmtCur(cash), (cash > 1e-9 ? '100.0%' : '0.0%'), fmtCur(vAfter), '100.00%', '0.00%', '0.00%'];\n"
+           "    for (var c = 0; c < fVals.length; c++) {\n"
+           "      var ftd = document.createElement('td');\n"
+           "      if (c > 0) ftd.className = 'aa-num';\n"
+           "      ftd.textContent = fVals[c];\n"
+           "      ftr.appendChild(ftd);\n"
+           "    }\n"
+           "    tfoot.appendChild(ftr);\n"
+           "  }\n"
+           "}\n"
+           "var card = document.getElementById(wid + '-card');\n"
+           "if (card) {\n"
+           "  var cashEl = document.getElementById(wid + '-cash');\n"
+           "  var stratEl = document.getElementById(wid + '-strategy');\n"
+           "  var tgtEl = document.getElementById(wid + '-target-src');\n"
+           "  if (cashEl) { cashEl.oninput = updateUI; cashEl.onchange = updateUI; }\n"
+           "  if (stratEl) stratEl.onchange = updateUI;\n"
+           "  if (tgtEl) tgtEl.onchange = updateUI;\n"
+           "  var pBtns = card.querySelectorAll('[data-aa-preset]');\n"
+           "  for (var i = 0; i < pBtns.length; i++) {\n"
+           "    pBtns[i].onclick = function() {\n"
+           "      var p = this.getAttribute('data-aa-preset');\n"
+           "      var t = getSelectedTargets(), vTot = sumArr(D.actuals);\n"
+           "      var val = 0.0;\n"
+           "      if (p === 'exact') val = exactRebalanceCash(D.actuals, t);\n"
+           "      else if (p === 'clear') val = 0.0;\n"
+           "      else val = Math.max(0.0, vTot * parseFloat(p));\n"
+           "      if (cashEl) cashEl.value = val.toFixed(2);\n"
+           "      updateUI();\n"
+           "    };\n"
+           "  }\n"
+           "}\n"
+           "updateUI();\n"
+           "})();\n")))
+    (gnc:make-html-text
+     (string-append
+      "<style type='text/css'>\n"
+      ".aa-contrib-card { border:1px solid #d9dee3; border-radius:6px; background:#fffdf6; padding:12px 14px; margin:10px 0 18px 0; box-sizing:border-box; }\n"
+      ".aa-contrib-controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-bottom:8px; }\n"
+      ".aa-contrib-left { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }\n"
+      ".aa-contrib-ctrl { font-size:0.88em; color:#334155; display:inline-flex; align-items:center; gap:5px; }\n"
+      ".aa-contrib-ctrl select { padding:3px 6px; border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#1f2937; }\n"
+      ".aa-contrib-cash-input { width:115px; padding:3px 6px; border:1px solid #2563eb; border-radius:3px; text-align:right; font-weight:600; background:#ffffff; }\n"
+      ".aa-contrib-presets { display:inline-flex; flex-wrap:wrap; gap:4px; }\n"
+      ".aa-contrib-presets button { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#334155; padding:3px 8px; font-size:0.82em; cursor:pointer; }\n"
+      ".aa-contrib-presets button:hover { background:#eff6ff; border-color:#93c5fd; }\n"
+      ".aa-contrib-presets button.accent { background:#eef6ff; border-color:#2563eb; color:#1d4ed8; font-weight:600; }\n"
+      ".aa-contrib-desc { font-size:0.84em; color:#475569; margin-bottom:6px; }\n"
+      ".aa-contrib-summary { font-size:0.85em; color:#1e293b; background:#f8fafc; border:1px solid #e2e8f0; border-radius:4px; padding:6px 9px; margin-bottom:8px; }\n"
+      ".aa-contrib-tbl { width:100%; border-collapse:collapse; font-size:0.86em; background:#ffffff; border:1px solid #e5e7eb; }\n"
+      ".aa-contrib-tbl th { background:#f8fafc; color:#334155; text-align:left; padding:6px 8px; border-bottom:1px solid #cbd5e1; }\n"
+      ".aa-contrib-tbl td { padding:5px 8px; border-bottom:1px solid #f1f5f9; }\n"
+      ".aa-contrib-tbl th.aa-num, .aa-contrib-tbl td.aa-num { text-align:right; white-space:nowrap; }\n"
+      ".aa-contrib-amt { font-weight:600; color:#1d4ed8; }\n"
+      ".aa-contrib-total td { font-weight:600; background:#f8fafc; border-top:1px solid #cbd5e1; }\n"
+      ".aa-cbar-wrap { display:inline-block; width:46px; height:8px; background:#e2e8f0; border-radius:4px; overflow:hidden; vertical-align:middle; }\n"
+      ".aa-cbar-fill { display:block; height:100%; background:#2563eb; }\n"
+      "</style>\n"
+      "<div class='aa-contrib-card' id='" wid "-card' style='width:" width-css ";'>\n"
+      "  <div class='aa-contrib-controls'>\n"
+      "    <div class='aa-contrib-left'>\n"
+      "      <label class='aa-contrib-ctrl'>" (gnc:html-string-sanitize (format #f (G_ "Contribution Cash (~a)") cur-iso))
+      " <input type='number' class='aa-contrib-cash-input' id='" wid "-cash' min='0' step='any' value='" (format #f "~,2f" cash) "' /></label>\n"
+      "      <div class='aa-contrib-presets'>\n"
+      "        <button type='button' data-aa-preset='0.01'>+1%</button>\n"
+      "        <button type='button' data-aa-preset='0.02'>+2%</button>\n"
+      "        <button type='button' data-aa-preset='0.05'>+5%</button>\n"
+      "        <button type='button' data-aa-preset='0.10'>+10%</button>\n"
+      "        <button type='button' class='accent' data-aa-preset='exact'>" (gnc:html-string-sanitize (G_ "Exact Rebalance")) "</button>\n"
+      "        <button type='button' data-aa-preset='clear'>" (gnc:html-string-sanitize (G_ "Clear")) "</button>\n"
+      "      </div>\n"
+      "    </div>\n"
+      "    <div class='aa-contrib-left'>\n"
+      "      <label class='aa-contrib-ctrl'>" (gnc:html-string-sanitize (G_ "Strategy"))
+      " <select id='" wid "-strategy'>\n" strategy-select-html "</select></label>\n"
+      target-select-html
+      "    </div>\n"
+      "  </div>\n"
+      "  <div class='aa-contrib-desc' id='" wid "-desc'>"
+      (gnc:html-string-sanitize
+       (cond
+        ((string=? cur-strat "waterfill-l2")
+         (G_ "Absolute Water-Filling projects onto the non-negative simplex to minimize Euclidean (L2 / percentage-point RMSE) deviation across all macro classes."))
+        ((string=? cur-strat "min-active-risk")
+         (G_ "Min Active Risk uses the historical macro class covariance matrix to direct cash where it reduces annualized tracking error variance the most."))
+        ((string=? cur-strat "proportional")
+         (G_ "Proportional allocates cash in proportion to each underweight class's positive currency deficit at V + C."))
+        (else
+         (G_ "Relative Water-Filling equalizes the post-contribution funding ratio (Actual / Target) across the most underweight macro classes first — minimizing worst relative shortfall, chi-squared drift, and KL divergence without selling."))))
+      "</div>\n"
+      "  <div class='aa-contrib-summary' id='" wid "-summary'>"
+      (gnc:html-string-sanitize summary-text)
+      "</div>\n"
+      "  <div style='overflow-x:auto;'>\n"
+      "    <table class='aa-contrib-tbl' id='" wid "-tbl'>\n"
+      "      <thead><tr>"
+      "<th>" (gnc:html-string-sanitize (G_ "Macro Class")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Current Value")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Current %")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Target %")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Contribution")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "% of Cash")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "New Value")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "New %")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Remaining Diff (% pts)")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Remaining Diff vs Target")) "</th>"
+      "</tr></thead>\n"
+      "      <tbody>\n" rows-html "      </tbody>\n"
+      "      <tfoot><tr class='aa-contrib-total'>"
+      "<td>" (gnc:html-string-sanitize (G_ "Total")) "</td>"
+      "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency total-before))) "</td>"
+      "<td class='aa-num'>100.00%</td><td class='aa-num'>100.00%</td>"
+      "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency cash))) "</td>"
+      "<td class='aa-num'>" (if (> cash 1e-9) "100.0%" "0.0%") "</td>"
+      "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency total-after))) "</td>"
+      "<td class='aa-num'>100.00%</td><td class='aa-num'>0.00%</td><td class='aa-num'>0.00%</td>"
+      "</tr></tfoot>\n"
+      "    </table>\n"
+      "  </div>\n"
+      "</div>\n"
+      "<script type='text/javascript'>\n"
+      js-script
+      "</script>\n"))))
+
 (define (compute-macro-optimization-context root active-macro-nodes dates-list
                                             report-currency exchange-fn
                                             opt-min-w-pct opt-max-w-pct
@@ -1866,12 +2910,15 @@
 
          (alloc-str (get-option pagename-allocation optname-target-allocations))
          (account-levels (get-option pagename-allocation optname-levels))
+         (contrib-cash (get-option pagename-allocation optname-contribution-cash))
+         (contrib-strategy (get-option pagename-allocation optname-contribution-strategy))
          (macro-classes-str (get-option pagename-macro-classes optname-macro-classes))
 
          (show-fullname? (get-option gnc:pagename-display optname-fullname))
          (show-pie-chart? (get-option gnc:pagename-display optname-show-pie-chart))
          (show-time-chart? (get-option gnc:pagename-display optname-show-time-chart))
          (show-table? (get-option gnc:pagename-display optname-show-table))
+         (show-contribution? (get-option gnc:pagename-display optname-show-contribution))
          (show-optimization? (get-option gnc:pagename-display optname-show-optimization))
          (opt-min-w-pct (get-option pagename-optimization optname-opt-min-weight))
          (opt-max-w-pct (get-option pagename-optimization optname-opt-max-weight))
@@ -1922,13 +2969,39 @@
                     (G_ "Missing target accounts")
                     (G_ "One or more configured target accounts no longer exist in this book. Please update Report Options."))))
 
+                 ((> outside-macros-direct 1e-6)
+                  (let* ((outside-nodes
+                          (filter (lambda (n)
+                                    (and (> (node-direct n) 1e-6)
+                                         (not (hash-ref acct->eff-macro
+                                                        (gncAccountGetGUID (node-acct n))))))
+                                  all-nodes))
+                         (details
+                          (if (null? outside-nodes)
+                              (format #f "~,2f%" outside-macros-direct)
+                              (string-join
+                               (map (lambda (n)
+                                      (format #f "~a (~,2f%)"
+                                              (acct->name (node-acct n))
+                                              (node-direct n)))
+                                    outside-nodes)
+                               ", "))))
+                    (gnc:html-document-add-object!
+                     document
+                     (gnc:html-make-generic-warning
+                      report-title (gnc:report-id report-obj)
+                      (G_ "Target accounts must belong to a Macro Class")
+                      (format #f
+                              (G_ "Standalone account target allocations outside Macro Classes are not allowed (~a). Please assign every targeted account to a Macro Class in Report Options.")
+                              details)))))
+
                  ((<= total-allocation 1e-6)
                   (gnc:html-document-add-object!
                    document
                    (gnc:html-make-generic-warning
                     report-title (gnc:report-id report-obj)
                     (G_ "No target allocations configured")
-                    (G_ "Open Report Options (Allocation tab) to assign target percentages to your accounts and/or macro classes so they sum to 100%."))))
+                    (G_ "Open Report Options (Macro Classes and Allocation tabs) to define Macro Classes so their target percentages sum to 100%."))))
 
                  ((pair? exceeded-macros)
                   (let ((details
@@ -1957,7 +3030,7 @@
                       report-title (gnc:report-id report-obj)
                       (G_ "Target allocations must sum to 100%")
                       (format #f
-                              (G_ "The total target allocation (accounts outside macro classes + macro classes) is ~,2f% (difference: ~a). Please adjust the percentages in Report Options so they equal 100.00%.")
+                              (G_ "The total target allocation across Macro Classes is ~,2f% (difference: ~a). Please adjust the percentages in Report Options so they equal 100.00%.")
                               total-allocation
                               (format-signed-pct diff 2))))))
 
@@ -2139,10 +3212,15 @@
                        (macro-chart-score
                         (lambda (m)
                           (max (macro-effective m) (macro-actual-pct m))))
+                       (chart-macro-candidates
+                        (filter (lambda (m) (< (macro-effective m) 99.99))
+                                active-macro-nodes))
                        (chart-macro-nodes
                         (stable-sort
-                         (filter (lambda (m) (> (macro-chart-score m) 10.0))
-                                 active-macro-nodes)
+                         (if (null? chart-nodes)
+                             chart-macro-candidates
+                             (filter (lambda (m) (> (macro-chart-score m) 10.0))
+                                     chart-macro-candidates))
                          (lambda (a b)
                            (> (macro-chart-score a) (macro-chart-score b)))))
                        ;; Unified chart plot entries: (label target-val actual-val diff-val
@@ -2191,15 +3269,26 @@
                               root active-macro-nodes dates-list
                               report-currency exchange-fn
                               opt-min-w-pct opt-max-w-pct opt-fallback-rf-pct)))
-                       (opt-res (and opt-ctx (assoc-ref opt-ctx 'result))))
+                       (opt-res (and opt-ctx (assoc-ref opt-ctx 'result)))
+                       (contrib-ctx
+                        (and show-contribution?
+                             (pair? active-macro-nodes)
+                             (build-contribution-context
+                              active-macro-nodes outside-macros-direct
+                              total-end-val contrib-cash contrib-strategy
+                              opt-res)))
+                       (acct-end-val
+                        (lambda (acct)
+                          (let ((series (hash-ref acct->val-series acct)))
+                            (if series (last series) 0.0))))
+                       (macro-tree-data
+                        (build-macro-alloc-tree-data
+                         active-macro-nodes acct->direct acct->eff-macro
+                         acct-end-val total-end-val acct->name)))
 
                   ;; 1. Interactive recursive drill-down Pie Chart (Actual + Target dual rings, Account Tree + Macro Classes)
                   (when show-pie-chart?
-                    (let* ((acct-end-val
-                            (lambda (acct)
-                              (let ((series (hash-ref acct->val-series acct)))
-                                (if series (last series) 0.0))))
-                           (account-pie-tree
+                    (let* ((account-pie-tree
                             (build-account-pie-tree root acct->direct acct->eff-macro
                                                     acct-end-val total-end-val
                                                     total-allocation acct->name))
@@ -2231,185 +3320,29 @@
                                (G_ "No accounts meet the chart filter threshold (>= ~,1f%). All target accounts are listed in the table below.")
                                chart-min-pct)))))
 
-                  ;; 2. Detailed rebalancing table (always lists all target accounts)
-                  (when show-table?
-                    (when (pair? table-nodes)
-                      (let* ((table (gnc:make-html-table))
-                             (min-depth (apply min (map node-depth table-nodes))))
-                        (gnc:html-table-set-style!
-                         table "table"
-                         'attribute (list "border" 0)
-                         'attribute (list "cellspacing" 0)
-                         'attribute (list "cellpadding" 4))
-                        (gnc:html-table-set-col-headers!
-                         table
-                         (append
-                          (list (G_ "Account"))
-                          (if any-macro-assigned? (list (G_ "Macro Class")) '())
-                          (list (G_ "Direct Target")
-                                (G_ "Effective Target")
-                                (G_ "Target Value")
-                                (G_ "Actual Value")
-                                (G_ "Actual %")
-                                (G_ "Difference")
-                                (G_ "Diff (% pts)")
-                                (G_ "Diff vs Target"))))
-                        (for-each
-                         (lambda (n)
-                           (let* ((indent-levels (max 0 (- (node-depth n) min-depth)))
-                                  (indent-str (string-concatenate
-                                               (make-list (* 3 indent-levels) "&#160;")))
-                                  (name-cell (string-append indent-str
-                                                            (acct->name (node-acct n))))
-                                  (macro-name (or (hash-ref acct->macro (node-acct n)) "—"))
-                                  (direct-str (if (> (node-direct n) 1e-6)
-                                                  (format #f "~,2f%" (node-direct n))
-                                                  "—"))
-                                  (eff-str (format #f "~,2f%" (node-effective n)))
-                                  (diff-val (node-diff-val n))
-                                  (diff-cell (gnc:make-html-table-cell/markup
-                                              "number-cell"
-                                              (format-signed-currency
-                                               report-currency diff-val))))
-                             (gnc:html-table-append-row!
-                              table
-                              (append
-                               (list name-cell)
-                               (if any-macro-assigned? (list macro-name) '())
-                               (list
-                                (gnc:make-html-table-cell/markup "number-cell" direct-str)
-                                (gnc:make-html-table-cell/markup "number-cell" eff-str)
-                                (gnc:make-html-table-cell/markup
-                                 "number-cell"
-                                 (float->monetary report-currency (node-target-val n)))
-                                (gnc:make-html-table-cell/markup
-                                 "number-cell"
-                                 (float->monetary report-currency (node-actual-val n)))
-                                (gnc:make-html-table-cell/markup
-                                 "number-cell"
-                                 (format #f "~,2f%" (node-actual-pct n)))
-                                diff-cell
-                                (gnc:make-html-table-cell/markup
-                                 "number-cell"
-                                 (format-signed-pct (node-diff-pct-pts n) 2))
-                                (gnc:make-html-table-cell/markup
-                                 "number-cell"
-                                 (format-signed-pct (node-rel-diff-pct n) 2)))))))
-                         table-nodes)
-                        (gnc:html-table-append-row/markup!
-                         table "grand-total"
-                         (append
-                          (list (gnc:make-html-table-cell/markup "total-label-cell"
-                                                                 (G_ "Total Portfolio")))
-                          (if any-macro-assigned?
-                              (list (gnc:make-html-table-cell/markup "total-label-cell" ""))
-                              '())
-                          (list
-                           (gnc:make-html-table-cell/markup "total-number-cell"
-                                                            (format #f "~,2f%" total-direct))
-                           (gnc:make-html-table-cell/markup "total-number-cell"
-                                                            (format #f "~,2f%" total-allocation))
-                           (gnc:make-html-table-cell/markup
-                            "total-number-cell"
-                            (float->monetary report-currency total-end-val))
-                           (gnc:make-html-table-cell/markup
-                            "total-number-cell"
-                            (float->monetary report-currency total-end-val))
-                           (gnc:make-html-table-cell/markup "total-number-cell" "100.00%")
-                           (gnc:make-html-table-cell/markup
-                            "total-number-cell"
-                            (float->monetary report-currency 0.0))
-                           (gnc:make-html-table-cell/markup "total-number-cell" "0.00%")
-                           (gnc:make-html-table-cell/markup "total-number-cell" "0.00%"))))
-                        (gnc:html-document-add-object! document table)))
+                  ;; 2. Hierarchical Macro Class -> Component Account Allocations tree-table
+                  (when (and show-table? (pair? macro-tree-data))
+                    (gnc:html-document-add-object!
+                     document
+                     (make-macro-allocation-tree-table-widget
+                      (symbol->string (gensym "alloctbl"))
+                      report-title (last dates-list) report-currency
+                      width total-end-val total-allocation
+                      macro-tree-data)))
 
-                    ;; 2b. Dedicated Macro Class Allocations section
-                    (when (pair? active-macro-nodes)
-                      (gnc:html-document-add-object!
-                       document
-                       (gnc:make-html-text
-                        (gnc:html-markup "h3" (G_ "Macro Class Allocations"))))
-                      (let ((mtable (gnc:make-html-table)))
-                        (gnc:html-table-set-style!
-                         mtable "table"
-                         'attribute (list "border" 0)
-                         'attribute (list "cellspacing" 0)
-                         'attribute (list "cellpadding" 4))
-                        (gnc:html-table-set-col-headers!
-                         mtable
-                         (list (G_ "Macro Class")
-                               (G_ "Accounts")
-                               (G_ "Explicit Target")
-                               (G_ "Accounts Sum")
-                               (G_ "Effective Target")
-                               (G_ "Target Value")
-                               (G_ "Actual Value")
-                               (G_ "Actual %")
-                               (G_ "Difference")
-                               (G_ "Diff (% pts)")
-                               (G_ "Diff vs Target")))
-                        (for-each
-                         (lambda (m)
-                           (let* ((acct-names (string-join
-                                               (map acct->name (macro-assigned-accts m))
-                                               ", "))
-                                  (exp-str (if (> (macro-explicit-target m) 1e-6)
-                                               (format #f "~,2f%" (macro-explicit-target m))
-                                               "—"))
-                                  (sum-str (format #f "~,2f%" (macro-accounts-sum m)))
-                                  (eff-str (format #f "~,2f%" (macro-effective m))))
-                             (gnc:html-table-append-row!
-                              mtable
-                              (list (macro-name m)
-                                    (if (string-null? acct-names) "—" acct-names)
-                                    (gnc:make-html-table-cell/markup "number-cell" exp-str)
-                                    (gnc:make-html-table-cell/markup "number-cell" sum-str)
-                                    (gnc:make-html-table-cell/markup "number-cell" eff-str)
-                                    (gnc:make-html-table-cell/markup
-                                     "number-cell"
-                                     (float->monetary report-currency (macro-target-val m)))
-                                    (gnc:make-html-table-cell/markup
-                                     "number-cell"
-                                     (float->monetary report-currency (macro-actual-val m)))
-                                    (gnc:make-html-table-cell/markup
-                                     "number-cell"
-                                     (format #f "~,2f%" (macro-actual-pct m)))
-                                    (gnc:make-html-table-cell/markup
-                                     "number-cell"
-                                     (format-signed-currency report-currency (macro-diff-val m)))
-                                    (gnc:make-html-table-cell/markup
-                                     "number-cell"
-                                     (format-signed-pct (macro-diff-pct-pts m) 2))
-                                    (gnc:make-html-table-cell/markup
-                                     "number-cell"
-                                     (format-signed-pct (macro-rel-diff-pct m) 2))))))
-                         active-macro-nodes)
-                        (when (null? table-nodes)
-                          (gnc:html-table-append-row/markup!
-                           mtable "grand-total"
-                           (list (gnc:make-html-table-cell/markup "total-label-cell"
-                                                                  (G_ "Total Portfolio"))
-                                 (gnc:make-html-table-cell/markup "total-label-cell" "")
-                                 (gnc:make-html-table-cell/markup "total-number-cell" "—")
-                                 (gnc:make-html-table-cell/markup "total-number-cell" "0.00%")
-                                 (gnc:make-html-table-cell/markup
-                                  "total-number-cell"
-                                  (format #f "~,2f%" total-allocation))
-                                 (gnc:make-html-table-cell/markup
-                                  "total-number-cell"
-                                  (float->monetary report-currency total-end-val))
-                                 (gnc:make-html-table-cell/markup
-                                  "total-number-cell"
-                                  (float->monetary report-currency total-end-val))
-                                 (gnc:make-html-table-cell/markup "total-number-cell" "100.00%")
-                                 (gnc:make-html-table-cell/markup
-                                  "total-number-cell"
-                                  (float->monetary report-currency 0.0))
-                                 (gnc:make-html-table-cell/markup "total-number-cell" "0.00%")
-                                 (gnc:make-html-table-cell/markup "total-number-cell" "0.00%"))))
-                        (gnc:html-document-add-object! document mtable))))
+                  ;; 2c. Macro Class Contribution Planner
+                  (when contrib-ctx
+                    (gnc:html-document-add-object!
+                     document
+                     (gnc:make-html-text
+                      (gnc:html-markup "h3" (G_ "Macro Class Contribution Planner"))))
+                    (gnc:html-document-add-object!
+                     document
+                     (make-contribution-allocator-widget
+                      (symbol->string (gensym "alloccontrib"))
+                      report-currency width contrib-ctx)))
 
-                  ;; 2c. Macro Class Portfolio Optimization
+                  ;; 2d. Macro Class Portfolio Optimization
                   (when opt-ctx
                     (gnc:html-document-add-object!
                      document
@@ -2678,81 +3611,118 @@
 
                   ;; 4. CSV export
                   (when (eq? export-type 'csv)
-                    (let* ((acct-csv-rows
-                            (if (null? table-nodes)
+                    (let* ((flat-alloc-rows (flatten-alloc-tree-rows macro-tree-data))
+                           (alloc-csv-rows
+                            (if (null? flat-alloc-rows)
                                 '()
                                 (cons
+                                 (list (G_ "Level")
+                                       (G_ "Macro Class")
+                                       (G_ "Account")
+                                       (G_ "Target (% Portfolio)")
+                                       (G_ "Target (% of Macro)")
+                                       (G_ "Target Value")
+                                       (G_ "Actual Value")
+                                       (G_ "Actual (% Portfolio)")
+                                       (G_ "Actual (% of Macro)")
+                                       (G_ "Difference")
+                                       (G_ "Diff (% pts)")
+                                       (G_ "Diff vs Target (%)"))
                                  (append
-                                  (list (G_ "Account"))
-                                  (if any-macro-assigned? (list (G_ "Macro Class")) '())
-                                  (list (G_ "Direct Target (%)")
-                                        (G_ "Effective Target (%)")
-                                        (G_ "Target Value")
-                                        (G_ "Actual Value")
-                                        (G_ "Actual (%)")
-                                        (G_ "Difference")
-                                        (G_ "Diff (% pts)")
-                                        (G_ "Diff vs Target (%)")))
-                                 (append
-                                  (map (lambda (n)
-                                         (append
-                                          (list (gnc-account-get-full-name (node-acct n)))
-                                          (if any-macro-assigned?
-                                              (list (or (hash-ref acct->macro (node-acct n)) ""))
-                                              '())
-                                          (list (node-direct n)
-                                                (node-effective n)
-                                                (node-target-val n)
-                                                (node-actual-val n)
-                                                (node-actual-pct n)
-                                                (node-diff-val n)
-                                                (node-diff-pct-pts n)
-                                                (node-rel-diff-pct n))))
-                                       table-nodes)
+                                  (map (lambda (row)
+                                         (let* ((rtype (assoc-ref row 'rowType))
+                                                (lvl (case rtype
+                                                       ((macro) (G_ "Macro"))
+                                                       ((flexible) (G_ "Flexible"))
+                                                       (else (G_ "Account"))))
+                                                (mname (assoc-ref row 'macroName))
+                                                (aname (if (eq? rtype 'macro)
+                                                           ""
+                                                           (assoc-ref row 'fullName))))
+                                           (list lvl
+                                                 mname
+                                                 aname
+                                                 (assoc-ref row 'targetPct)
+                                                 (assoc-ref row 'targetPctOfMacro)
+                                                 (assoc-ref row 'targetVal)
+                                                 (assoc-ref row 'actualVal)
+                                                 (assoc-ref row 'actualPct)
+                                                 (assoc-ref row 'actualPctOfMacro)
+                                                 (assoc-ref row 'diffVal)
+                                                 (assoc-ref row 'diffPctPts)
+                                                 (assoc-ref row 'relDiffPct))))
+                                       flat-alloc-rows)
                                   (list
-                                   (append
-                                    (list (G_ "Total Portfolio"))
-                                    (if any-macro-assigned? (list "") '())
-                                    (list total-direct
-                                          total-allocation
-                                          total-end-val
-                                          total-end-val
+                                   (list (G_ "Total")
+                                         (G_ "Total Portfolio")
+                                         ""
+                                         total-allocation
+                                         100.0
+                                         total-end-val
+                                         total-end-val
+                                         100.0
+                                         100.0
+                                         0.0
+                                         0.0
+                                         0.0))))))
+                           (contrib-csv-rows
+                            (if (or (not contrib-ctx) (<= contrib-cash 1e-6))
+                                '()
+                                (let* ((alloc (assoc-ref contrib-ctx 'alloc))
+                                       (c-names (vector->list (assoc-ref contrib-ctx 'names)))
+                                       (c-actuals (assoc-ref contrib-ctx 'actuals))
+                                       (c-cur-w (assoc-ref alloc 'curWeights))
+                                       (c-tgt-w (assoc-ref alloc 'targetWeights))
+                                       (c-amts (assoc-ref alloc 'amounts))
+                                       (c-pct-c (assoc-ref alloc 'pctOfCash))
+                                       (c-new-v (assoc-ref alloc 'newValues))
+                                       (c-new-w (assoc-ref alloc 'newWeights))
+                                       (c-tot-b (assoc-ref alloc 'totalBefore))
+                                       (c-tot-a (assoc-ref alloc 'totalAfter))
+                                       (c-cash (assoc-ref alloc 'cash))
+                                       (c-strat (assoc-ref alloc 'strategy)))
+                                  (append
+                                   (if (null? alloc-csv-rows) '() (list '()))
+                                   (list
+                                    (list (format #f (G_ "Macro Class Contribution Plan (~a)") c-strat)
+                                          (G_ "Current Value")
+                                          (G_ "Current (%)")
+                                          (G_ "Target (%)")
+                                          (G_ "Contribution")
+                                          (G_ "% of Cash")
+                                          (G_ "New Value")
+                                          (G_ "New (%)")
+                                          (G_ "Remaining Diff (% pts)")
+                                          (G_ "Remaining Diff vs Target (%)")))
+                                   (map
+                                    (lambda (idx cname)
+                                      (let* ((tw (* 100.0 (vector-ref c-tgt-w idx)))
+                                             (nw (* 100.0 (vector-ref c-new-w idx)))
+                                             (rem-pp (- nw tw))
+                                             (rem-rel (if (> tw 1e-6) (* 100.0 (/ rem-pp tw)) 0.0)))
+                                        (list cname
+                                              (vector-ref c-actuals idx)
+                                              (* 100.0 (vector-ref c-cur-w idx))
+                                              tw
+                                              (vector-ref c-amts idx)
+                                              (* 100.0 (vector-ref c-pct-c idx))
+                                              (vector-ref c-new-v idx)
+                                              nw
+                                              rem-pp
+                                              rem-rel)))
+                                    (iota (length c-names))
+                                    c-names)
+                                   (list
+                                    (list (G_ "Total")
+                                          c-tot-b
+                                          100.0
+                                          100.0
+                                          c-cash
+                                          100.0
+                                          c-tot-a
                                           100.0
                                           0.0
-                                          0.0
-                                          0.0)))))))
-                           (macro-csv-rows
-                            (if (null? active-macro-nodes)
-                                '()
-                                (append
-                                 (if (null? table-nodes) '() (list '()))
-                                 (cons (list (G_ "Macro Class")
-                                             (G_ "Accounts")
-                                             (G_ "Explicit Target (%)")
-                                             (G_ "Accounts Sum (%)")
-                                             (G_ "Effective Target (%)")
-                                             (G_ "Target Value")
-                                             (G_ "Actual Value")
-                                             (G_ "Actual (%)")
-                                             (G_ "Difference")
-                                             (G_ "Diff (% pts)")
-                                             (G_ "Diff vs Target (%)"))
-                                       (map (lambda (m)
-                                              (list (macro-name m)
-                                                    (string-join
-                                                     (map gnc-account-get-full-name
-                                                          (macro-assigned-accts m))
-                                                     ", ")
-                                                    (macro-explicit-target m)
-                                                    (macro-accounts-sum m)
-                                                    (macro-effective m)
-                                                    (macro-target-val m)
-                                                    (macro-actual-val m)
-                                                    (macro-actual-pct m)
-                                                    (macro-diff-val m)
-                                                    (macro-diff-pct-pts m)
-                                                    (macro-rel-diff-pct m)))
-                                            active-macro-nodes)))))
+                                          0.0))))))
                            (opt-csv-rows
                             (if (or (not opt-res) (not (assoc-ref opt-res 'ok)))
                                 '()
@@ -2762,9 +3732,7 @@
                                        (cur-actual (assoc-ref opt-res 'currentActual))
                                        (all-cols (append (list cur-target cur-actual) strategies)))
                                   (append
-                                   (if (and (null? table-nodes) (null? active-macro-nodes))
-                                       '()
-                                       (list '()))
+                                   (if (null? alloc-csv-rows) '() (list '()))
                                    (list
                                     (append
                                      (list (G_ "Macro Class Optimization")
@@ -2791,7 +3759,7 @@
                                           (map (lambda (col) (assoc-ref col 'divRatio)) all-cols))))))))
                       (gnc:html-document-set-export-string
                        document
-                       (gnc:lists->csv (append acct-csv-rows macro-csv-rows opt-csv-rows))))))))))))))))))
+                       (gnc:lists->csv (append alloc-csv-rows contrib-csv-rows opt-csv-rows))))))))))))))))))
 
     (unless (gnc:html-document-export-string document)
       (gnc:html-document-set-export-error document (G_ "No exportable data")))
