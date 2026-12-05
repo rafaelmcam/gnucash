@@ -61,6 +61,8 @@
 (define optname-opt-min-weight (N_ "Minimum Weight per Macro Class (%)"))
 (define optname-opt-max-weight (N_ "Maximum Weight per Macro Class (%)"))
 (define optname-opt-fallback-rf (N_ "Fallback Risk-Free Rate (% p.a.)"))
+(define optname-opt-cov-estimator (N_ "Covariance estimator"))
+(define optname-opt-bl-view-weight (N_ "Black-Litterman Historical Weight (%)"))
 
 (define *cdi-fetch-status* (make-hash-table))
 
@@ -73,6 +75,7 @@
 (define optname-fullname (N_ "Show long account names"))
 (define optname-show-pie-chart (N_ "Show allocation pie chart"))
 (define optname-show-time-chart (N_ "Show allocation over time chart"))
+(define optname-show-drift-series (N_ "Show historical drift / tracking error"))
 (define optname-show-table (N_ "Show table"))
 (define optname-chart-filter-mode (N_ "Chart Account Filter"))
 (define optname-chart-top-n (N_ "Maximum Accounts in Charts"))
@@ -196,6 +199,19 @@
       "c" (N_ "Fallback annual risk-free rate (% p.a.) used when CDI benchmark cache is unavailable.")
       10.5 0.0 50.0 0.25)
 
+    (gnc-register-multichoice-option options
+      pagename-optimization optname-opt-cov-estimator
+      "d" (N_ "Covariance matrix estimator used by optimization and active risk calculations.")
+      "ledoit-wolf"
+      (list
+       (vector 'ledoit-wolf (G_ "Ledoit-Wolf Shrinkage (Robust)"))
+       (vector 'sample (G_ "Sample Covariance"))))
+
+    (gnc-register-number-range-option options
+      pagename-optimization optname-opt-bl-view-weight
+      "e" (N_ "Blend weight (%) given to historical returns vs your Target Allocation equilibrium prior in the Black-Litterman strategy (0% = pure target prior, 100% = pure historical).")
+      35.0 0.0 100.0 5.0)
+
     ;; General tab
     (gnc:options-add-date-interval!
      options gnc:pagename-general
@@ -223,6 +239,10 @@
     (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-time-chart
       "c" (N_ "Display a line chart of actual vs target percentages over time?") #t)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-drift-series
+      "c1" (N_ "Overlay historical portfolio turnover drift and annualized ex-ante tracking error from target allocation on the Allocation Over Time chart.") #f)
 
     (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-table
@@ -1840,8 +1860,12 @@
             (periodsPerYear . ,(assoc-ref opt-result 'periodsPerYear))
             (rfSource . ,(assoc-ref opt-result 'rfSource))
             (rfAnnual . ,(assoc-ref opt-result 'rfAnnual))
+            (covEstimator . ,(assoc-ref opt-result 'covEstimator))
+            (shrinkageLambda . ,(assoc-ref opt-result 'shrinkageLambda))
+            (blViewWeight . ,(assoc-ref opt-result 'blViewWeight))
             (rfPeriod . ,(assoc-ref opt-result 'rfPeriod))
             (muPeriod . ,(assoc-ref opt-result 'muPeriod))
+            (muBLPeriod . ,(assoc-ref opt-result 'muBLPeriod))
             (covMatrix . ,(assoc-ref opt-result 'covMatrix))
             (minWeights . ,min-w-vec)
             (maxWeights . ,max-w-vec)
@@ -2148,6 +2172,7 @@
            "    { bg: '#16a34a', bd: '#15803d', shape: 'circle' },\n"
            "    { bg: '#9333ea', bd: '#7e22ce', shape: 'rectRounded' },\n"
            "    { bg: '#ea580c', bd: '#c2410c', shape: 'crossRot' },\n"
+           "    { bg: '#db2777', bd: '#be185d', shape: 'star' },\n"
            "    { bg: '#6b7280', bd: '#374151', shape: 'dash' }\n"
            "  ];\n"
            "  for (var s = 0; s < stratsArr.length; s++) {\n"
@@ -2239,7 +2264,8 @@
            "    wrap(D.strategies[1], optMaxSharpe(mu, rf, cov, lo, hi)),\n"
            "    wrap(D.strategies[2], optRiskParity(cov, lo, hi)),\n"
            "    wrap(D.strategies[3], optMaxDiv(cov, lo, hi)),\n"
-           "    D.strategies[4]\n"
+           "    wrap(D.strategies[4], optMaxSharpe(D.muBLPeriod || mu, rf, cov, lo, hi)),\n"
+           "    D.strategies[5]\n"
            "  ];\n"
            "  var frontier = computeFrontierJS(mu, cov, lo, hi, P, rf);\n"
            "  if (optChart) { optChart.data.datasets = buildDatasets(frontier, strats); optChart.update(); }\n"
@@ -3149,7 +3175,8 @@
 (define (compute-macro-optimization-context root active-macro-nodes dates-list
                                             report-currency exchange-fn
                                             opt-min-w-pct opt-max-w-pct
-                                            opt-fallback-rf-pct)
+                                            opt-fallback-rf-pct
+                                            opt-cov-estimator opt-bl-view-pct)
   (if (< (length active-macro-nodes) 2)
       `((result . ((ok . #f)
                    (reason . insufficient-macros)
@@ -3234,7 +3261,9 @@
                      min-w-list
                      max-w-list
                      cur-tgt-norm
-                     cur-act-norm)))
+                     cur-act-norm
+                     #:cov-estimator opt-cov-estimator
+                     #:bl-view-weight (/ opt-bl-view-pct 100.0))))
           `((result . ,res)
             (excludedMacros . ,excluded)
             (cdiNeedsFetch . ,cdi-needs-fetch?)
@@ -3273,12 +3302,15 @@
          (show-fullname? (get-option gnc:pagename-display optname-fullname))
          (show-pie-chart? (get-option gnc:pagename-display optname-show-pie-chart))
          (show-time-chart? (get-option gnc:pagename-display optname-show-time-chart))
+         (show-drift-series? (get-option gnc:pagename-display optname-show-drift-series))
          (show-table? (get-option gnc:pagename-display optname-show-table))
          (show-contribution? (get-option gnc:pagename-display optname-show-contribution))
          (show-optimization? (get-option gnc:pagename-display optname-show-optimization))
          (opt-min-w-pct (get-option pagename-optimization optname-opt-min-weight))
          (opt-max-w-pct (get-option pagename-optimization optname-opt-max-weight))
          (opt-fallback-rf-pct (get-option pagename-optimization optname-opt-fallback-rf))
+         (opt-cov-estimator (get-option pagename-optimization optname-opt-cov-estimator))
+         (opt-bl-view-pct (get-option pagename-optimization optname-opt-bl-view-weight))
          (chart-filter-mode (get-option gnc:pagename-display optname-chart-filter-mode))
          (chart-top-n (get-option gnc:pagename-display optname-chart-top-n))
          (chart-min-pct (get-option gnc:pagename-display optname-chart-min-pct))
@@ -3619,12 +3651,13 @@
                                         chart-min-pct))
                                (else #f))))
                        (opt-ctx
-                        (and show-optimization?
+                        (and (or show-optimization? show-contribution? show-drift-series?)
                              (pair? active-macro-nodes)
                              (compute-macro-optimization-context
                               root active-macro-nodes dates-list
                               report-currency exchange-fn
-                              opt-min-w-pct opt-max-w-pct opt-fallback-rf-pct)))
+                              opt-min-w-pct opt-max-w-pct opt-fallback-rf-pct
+                              opt-cov-estimator opt-bl-view-pct)))
                        (opt-res (and opt-ctx (assoc-ref opt-ctx 'result)))
                        (acct-end-val
                         (lambda (acct)
@@ -3699,7 +3732,7 @@
                       report-currency width contrib-ctx)))
 
                   ;; 2d. Macro Class Portfolio Optimization
-                  (when opt-ctx
+                  (when (and show-optimization? opt-ctx)
                     (gnc:html-document-add-object!
                      document
                      (gnc:make-html-text
@@ -3727,15 +3760,24 @@
                                (rf-msg
                                 (if (and opt-res (assoc-ref opt-res 'ok))
                                     (let ((rf-pct (* 100.0 (assoc-ref opt-res 'rfAnnual)))
-                                          (nper (assoc-ref opt-res 'numPeriods)))
-                                      (if (equal? (assoc-ref opt-res 'rfSource) "cdi")
-                                          (if cdi-needs-fetch?
-                                              (format #f (G_ "Risk-free rate: CDI (~,2f% p.a. over ~a periods; cache partially outdated)")
-                                                      rf-pct nper)
-                                              (format #f (G_ "Risk-free rate: CDI (~,2f% p.a. over ~a periods)")
-                                                      rf-pct nper))
-                                          (format #f (G_ "CDI cache unavailable — using fallback Rf = ~,2f% p.a. over ~a periods")
-                                                  rf-pct nper)))
+                                          (nper (assoc-ref opt-res 'numPeriods))
+                                          (cov-est (assoc-ref opt-res 'covEstimator))
+                                          (sh-lam (or (assoc-ref opt-res 'shrinkageLambda) 0.0))
+                                          (bl-vw (or (assoc-ref opt-res 'blViewWeight) 0.35)))
+                                      (string-append
+                                       (if (equal? (assoc-ref opt-res 'rfSource) "cdi")
+                                           (if cdi-needs-fetch?
+                                               (format #f (G_ "Risk-free rate: CDI (~,2f% p.a. over ~a periods; cache partially outdated)")
+                                                       rf-pct nper)
+                                               (format #f (G_ "Risk-free rate: CDI (~,2f% p.a. over ~a periods)")
+                                                       rf-pct nper))
+                                           (format #f (G_ "CDI cache unavailable — using fallback Rf = ~,2f% p.a. over ~a periods")
+                                                   rf-pct nper))
+                                       (if (equal? cov-est "ledoit-wolf")
+                                           (format #f (G_ " | Cov: Ledoit-Wolf Shrinkage (lambda = ~,2f)") sh-lam)
+                                           (G_ " | Cov: Sample Covariance"))
+                                       (format #f (G_ " | BL Prior: ~,0f% Target / ~,0f% Historical")
+                                               (* 100.0 (- 1.0 bl-vw)) (* 100.0 bl-vw))))
                                     (if cdi-needs-fetch?
                                         (G_ "CDI cache missing or outdated for this period.")
                                         (G_ "CDI cache up to date for this period."))))
@@ -3952,9 +3994,11 @@
                               (gnc:html-document-add-object! document ctable))))))
 
                   ;; 3. Over-time line chart: solid Actual % vs dashed Target % with matching color
-                  (when (and show-time-chart? (pair? chart-plot-entries))
+                  (when (and show-time-chart?
+                             (or (pair? chart-plot-entries)
+                                 (and show-drift-series? (pair? active-macro-nodes))))
                     (let ((line-chart (gnc:make-html-chart))
-                          (colors (gnc:assign-colors (length chart-plot-entries))))
+                          (colors (gnc:assign-colors (max 1 (length chart-plot-entries)))))
                       (gnc:html-chart-set-type! line-chart 'line)
                       (gnc:html-chart-set-title!
                        line-chart
@@ -4001,6 +4045,41 @@
                             'pointRadius 0)))
                        chart-plot-entries
                        colors)
+
+                      (when (and show-drift-series? (pair? active-macro-nodes))
+                        (let* ((macro-pcts (map macro-actual-pct-series active-macro-nodes))
+                               (macro-tgts (map (lambda (m) (/ (macro-effective m) 100.0))
+                                                active-macro-nodes))
+                               (cov-ok? (and opt-res
+                                             (assoc-ref opt-res 'ok)
+                                             (equal? (vector->list (assoc-ref opt-res 'names))
+                                                     (map macro-name active-macro-nodes))))
+                               (cov-for-te (and cov-ok? (assoc-ref opt-res 'covMatrix)))
+                               (ppy-for-te (if cov-ok?
+                                               (assoc-ref opt-res 'periodsPerYear)
+                                               12.0))
+                               (drift-res (gnc:compute-historical-drift-series
+                                           macro-pcts macro-tgts cov-for-te ppy-for-te))
+                               (turnover-series (assoc-ref drift-res 'turnoverDrift))
+                               (te-series (assoc-ref drift-res 'trackingError)))
+                          (when (pair? turnover-series)
+                            (gnc:html-chart-add-data-series!
+                             line-chart
+                             (G_ "Portfolio Drift (Turnover %)")
+                             turnover-series
+                             "#1e293b"
+                             'fill #f
+                             'borderWidth (+ line-width 0.5)
+                             'borderDash '(2 2)))
+                          (when (pair? te-series)
+                            (gnc:html-chart-add-data-series!
+                             line-chart
+                             (G_ "Tracking Error (% p.a.)")
+                             te-series
+                             "#b91c1c"
+                             'fill #f
+                             'borderWidth line-width
+                             'borderDash '(4 3)))))
 
                       (gnc:html-document-add-object! document line-chart)))
 

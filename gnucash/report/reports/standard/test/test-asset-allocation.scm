@@ -51,6 +51,7 @@
   (recursive-pie-drilldown-test)
   (portfolio-optimization-test)
   (contribution-allocator-test)
+  (phase4-robust-opt-and-drift-test)
   (csv-export-test)
   (test-end "test-asset-allocation"))
 
@@ -1269,6 +1270,7 @@
                    (st-sh (find-strat "max-sharpe"))
                    (st-rp (find-strat "risk-parity"))
                    (st-md (find-strat "max-div"))
+                   (st-bl (find-strat "black-litterman"))
                    (st-eq (find-strat "equal-weight"))
                    (template (gnc:find-report-template asset-allocation-uuid))
                    (report-id (gnc:make-report asset-allocation-uuid options))
@@ -1281,7 +1283,8 @@
                 "cdi" (assoc-ref opt-data "rfSource"))
               (test-assert "CDI annualized rate > 5%"
                 (> (assoc-ref opt-data "rfAnnual") 0.05))
-              (test-equal "Computes all 5 optimization strategies" 5 (length strategies))
+              (test-equal "Computes all 6 optimization strategies" 6 (length strategies))
+              (test-assert "Black-Litterman strategy is present" (and st-bl #t))
               (test-assert "Frontier curve has >= 2 points"
                 (>= (vector-length (assoc-ref opt-data "frontier")) 2))
               (for-each
@@ -1300,6 +1303,7 @@
                      (string-contains sxml-text "Risk Contribution (% of Portfolio Variance)")
                      (string-contains sxml-text "Min Variance")
                      (string-contains sxml-text "Max Sharpe (CDI)")
+                     (string-contains sxml-text "Black-Litterman (Target Prior)")
                      (string-contains sxml-text "Risk Parity (ERC)")
                      (string-contains sxml-text "Sharpe Ratio (vs CDI)")
                      (string-contains sxml-text "Corr: Acoes")))
@@ -1343,6 +1347,7 @@
                      (string-contains csv "Macro Class Optimization")
                      (string-contains csv "Risk Contribution (% of Variance)")
                      (string-contains csv "Max Sharpe (CDI) (%)")
+                     (string-contains csv "Black-Litterman (Target Prior) (%)")
                      (string-contains csv "Sharpe Ratio (vs CDI)"))))
 
             ;; Edge case: high fallback Rf (40%) when CDI cache is removed -> negativeExcess=#t, fallback source
@@ -1685,4 +1690,159 @@
                                              "test-asset-allocation" "contrib-off")))
           (test-assert "Disabling Show contribution allocator omits contrib JSON"
             (not (extract-contrib-data-json html-off))))))
+    (teardown)))
+
+(define (phase4-robust-opt-and-drift-test)
+  (test-group-with-cleanup "phase4-robust-opt-and-drift"
+    ;; 1. Unit tests: Ledoit-Wolf shrinkage on short noisy series
+    (let* ((ret-vecs #(#(0.05 -0.03 0.06 -0.02 0.04)
+                       #(0.04 -0.02 0.05 -0.01 0.03)
+                       #(-0.02 0.03 -0.01 0.02 0.00)))
+           (mu-vec #(0.02 0.018 0.004))
+           (lw-res (gnc:ledoit-wolf-shrinkage ret-vecs mu-vec))
+           (sigma (car lw-res))
+           (lam (cdr lw-res))
+           ;; Compute unbiased sample covariance manually for comparison
+           (s00 (/ (+ (* 0.03 0.03) (* -0.05 -0.05) (* 0.04 0.04) (* -0.04 -0.04) (* 0.02 0.02)) 4.0))
+           (s11 (/ (+ (* 0.022 0.022) (* -0.038 -0.038) (* 0.032 0.032) (* -0.028 -0.028) (* 0.012 0.012)) 4.0))
+           (s22 (/ (+ (* -0.024 -0.024) (* 0.026 0.026) (* -0.014 -0.014) (* 0.016 0.016) (* -0.004 -0.004)) 4.0))
+           (s01 (/ (+ (* 0.03 0.022) (* -0.05 -0.038) (* 0.04 0.032) (* -0.04 -0.028) (* 0.02 0.012)) 4.0))
+           (tr-lw (+ (vector-ref (vector-ref sigma 0) 0)
+                     (vector-ref (vector-ref sigma 1) 1)
+                     (vector-ref (vector-ref sigma 2) 2)))
+           (tr-s (+ s00 s11 s22)))
+      (test-assert "Ledoit-Wolf shrinkage lambda in (0, 1]"
+        (and (> lam 0.0) (<= lam 1.0)))
+      (test-assert "Ledoit-Wolf covariance is symmetric"
+        (< (abs (- (vector-ref (vector-ref sigma 0) 1)
+                   (vector-ref (vector-ref sigma 1) 0)))
+           1e-12))
+      (test-assert "Ledoit-Wolf preserves trace of unbiased sample covariance"
+        (< (abs (- tr-lw tr-s)) 1e-10))
+      (test-assert "Ledoit-Wolf shrinks off-diagonal covariances toward 0"
+        (< (abs (vector-ref (vector-ref sigma 0) 1)) (abs s01))))
+
+    ;; 2. Unit tests: Black-Litterman posterior vs target equilibrium & historical
+    (let* ((cov #(#(0.0025 0.0)
+                  #(0.0    0.0004)))
+           (mu #(0.012 0.005))
+           (rf 0.003)
+           (tgt #(0.40 0.60))
+           (mu-bl-0 (gnc:black-litterman-posterior mu rf cov tgt 2.5 0.0))
+           (mu-bl-1 (gnc:black-litterman-posterior mu rf cov tgt 2.5 1.0))
+           (mu-bl-mid (gnc:black-litterman-posterior mu rf cov tgt 2.5 0.35))
+           (w-prior (gnc:optimize-max-sharpe mu-bl-0 rf cov #(0.0 0.0) #(1.0 1.0)))
+           (w-hist (gnc:optimize-max-sharpe mu rf cov #(0.0 0.0) #(1.0 1.0))))
+      (test-assert "BL with 0% historical weight recovers target allocation"
+        (and (< (abs (- (vector-ref w-prior 0) 0.40)) 1e-3)
+             (< (abs (- (vector-ref w-prior 1) 0.60)) 1e-3)))
+      (test-assert "BL with 100% historical weight matches sample Max Sharpe"
+        (< (abs (- (vector-ref mu-bl-1 0) (vector-ref mu 0))) 1e-12))
+      (test-assert "BL with 35% historical weight blends prior and historical linearly"
+        (< (abs (- (vector-ref mu-bl-mid 0)
+                   (+ (* 0.65 (vector-ref mu-bl-0 0))
+                      (* 0.35 (vector-ref mu 0)))))
+           1e-12)))
+
+    ;; 3. Unit tests: Historical Turnover Drift & Ex-Ante Tracking Error
+    (let* ((actuals '((0.50 0.40 0.60)
+                      (0.50 0.60 0.40)))
+           (tgt #(0.40 0.60))
+           (cov #(#(0.01 0.0)
+                  #(0.0  0.01)))
+           (res (gnc:compute-historical-drift-series actuals tgt cov 12.0))
+           (turn (assoc-ref res 'turnoverDrift))
+           (te (assoc-ref res 'trackingError)))
+      (test-assert "Turnover drift is 10%, 0%, 20%"
+        (and (= (length turn) 3)
+             (< (abs (- (list-ref turn 0) 0.10)) 1e-9)
+             (< (abs (- (list-ref turn 1) 0.00)) 1e-9)
+             (< (abs (- (list-ref turn 2) 0.20)) 1e-9)))
+      ;; At t=0: d=(0.1, -0.1), d^T Cov d = 0.01*(0.01+0.01)=0.0002, *12=0.0024, sqrt=0.0489898
+      (test-assert "Tracking Error matches analytical sqrt(P * d^T Sigma d)"
+        (and (list? te)
+             (< (abs (- (list-ref te 0) (sqrt 0.0024))) 1e-9)
+             (< (abs (- (list-ref te 1) 0.0)) 1e-9))))
+
+    ;; 4. End-to-end report test: Estimator switch, Black-Litterman & Over-Time Drift Overlay
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "Equities")
+                            (list "Bonds")
+                            (list "Income" (list (cons 'type ACCT-TYPE-INCOME)))
+                            (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (eq-acct (cdr (assoc "Equities" accounts)))
+           (bd-acct (cdr (assoc "Bonds" accounts)))
+           (inc-acct (cdr (assoc "Income" accounts)))
+           (equity (cdr (assoc "Equity" accounts))))
+      (env-transfer env 02 01 2025 equity eq-acct 500)
+      (env-transfer env 02 01 2025 equity bd-acct 500)
+      ;; Feb..May varying income flows so sample covariance and Ledoit-Wolf differ cleanly
+      (env-transfer env 15 02 2025 inc-acct eq-acct 30)
+      (env-transfer env 15 02 2025 inc-acct bd-acct 5)
+      (env-transfer env 15 03 2025 eq-acct inc-acct 15)
+      (env-transfer env 15 03 2025 inc-acct bd-acct 8)
+      (env-transfer env 15 04 2025 inc-acct eq-acct 40)
+      (env-transfer env 15 04 2025 inc-acct bd-acct 4)
+      (env-transfer env 15 05 2025 inc-acct eq-acct 10)
+      (env-transfer env 15 05 2025 inc-acct bd-acct 6)
+
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 05 2025)))
+        (set-option! options "General" "Step Size" 'MonthDelta)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec (alloc-macro-pair eq-acct 40.0 "Stocks")
+                                 (alloc-macro-pair bd-acct 60.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes" "Stocks=40.00;Fixed=60.00")
+        (set-option! options "Optimization" "Covariance estimator" 'ledoit-wolf)
+        (set-option! options "Optimization" "Black-Litterman Historical Weight (%)" 35.0)
+        (set-option! options "Display" "Show historical drift / tracking error" #t)
+
+        (let* ((html-lw (gnc:options->render asset-allocation-uuid options
+                                             "test-asset-allocation" "phase4-lw"))
+               (sxml-lw (gnc:options->sxml asset-allocation-uuid options
+                                           "test-asset-allocation" "phase4-lw"
+                                           #:strip-tag "script"))
+               (opt-lw (extract-opt-data-json html-lw))
+               (charts (extract-chartjs-json-list html-lw))
+               (line-chart (car charts))
+               (line-datasets (vector->list
+                               (assoc-ref (assoc-ref line-chart "data") "datasets")))
+               (find-ds (lambda (lbl)
+                          (find (lambda (d) (equal? (assoc-ref d "label") lbl))
+                                line-datasets))))
+          (test-assert "Phase 4 XHTML with Ledoit-Wolf + Drift renders cleanly" sxml-lw)
+          (test-equal "covEstimator JSON is ledoit-wolf"
+            "ledoit-wolf" (assoc-ref opt-lw "covEstimator"))
+          (test-assert "shrinkageLambda > 0 and muBLPeriod present in opt JSON"
+            (and (> (assoc-ref opt-lw "shrinkageLambda") 0.0)
+                 (assoc-ref opt-lw "muBLPeriod")))
+          (test-assert "Over-time chart includes Portfolio Drift and Tracking Error datasets"
+            (and (find-ds "Portfolio Drift (Turnover %)")
+                 (find-ds "Tracking Error (% p.a.)"))))
+
+        ;; Switch to Sample Covariance and disable drift overlay
+        (set-option! options "Optimization" "Covariance estimator" 'sample)
+        (set-option! options "Display" "Show historical drift / tracking error" #f)
+        (let* ((html-sm (gnc:options->render asset-allocation-uuid options
+                                             "test-asset-allocation" "phase4-sm"))
+               (opt-sm (extract-opt-data-json html-sm))
+               (charts-sm (extract-chartjs-json-list html-sm))
+               (line-ds-sm (vector->list
+                            (assoc-ref (assoc-ref (car charts-sm) "data") "datasets"))))
+          (test-equal "covEstimator JSON switches to sample"
+            "sample" (assoc-ref opt-sm "covEstimator"))
+          (test-equal "shrinkageLambda is 0.0 for sample covariance"
+            0.0 (assoc-ref opt-sm "shrinkageLambda"))
+          (test-assert "Drift dataset omitted when Show historical drift is #f"
+            (not (find (lambda (d)
+                         (equal? (assoc-ref d "label") "Portfolio Drift (Turnover %)"))
+                       line-ds-sm))))))
     (teardown)))
