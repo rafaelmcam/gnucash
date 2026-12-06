@@ -1177,6 +1177,115 @@
              (< (abs (- (vector-ref w-odd3 0) (* 0.5 (/ 0.01 0.0195)))) 1e-5)
              (< (abs (- (vector-ref w-odd3 2) (* 0.5 (/ 0.01 0.0195)))) 1e-5))))
 
+    ;; 1c. Ill-conditioned 6-asset and tightly constrained 7-asset Efficient Frontier alignment tests
+    (let* ((opt-mod (resolve-module '(gnucash reports portfolio-opt)))
+           (compute-frontier (module-ref opt-mod 'compute-efficient-frontier))
+           (frontier-return-at-vol
+            (lambda (fr vol)
+              (let ((m (vector-length fr)))
+                (cond
+                 ((= m 0) #f)
+                 ((<= vol (assoc-ref (vector-ref fr 0) 'annVol))
+                  (assoc-ref (vector-ref fr 0) 'annReturn))
+                 ((>= vol (assoc-ref (vector-ref fr (- m 1)) 'annVol))
+                  (assoc-ref (vector-ref fr (- m 1)) 'annReturn))
+                 (else
+                  (let loop ((i 0))
+                    (let* ((p0 (vector-ref fr i))
+                           (p1 (vector-ref fr (+ i 1)))
+                           (x0 (assoc-ref p0 'annVol))
+                           (x1 (assoc-ref p1 'annVol)))
+                      (if (<= vol x1)
+                          (let ((t (if (> (- x1 x0) 1e-12) (/ (- vol x0) (- x1 x0)) 0.0)))
+                            (+ (assoc-ref p0 'annReturn)
+                               (* t (- (assoc-ref p1 'annReturn) (assoc-ref p0 'annReturn)))))
+                          (loop (+ i 1))))))))))
+           (build-cov
+            (lambda (vols-list corr-mat)
+              (let ((vols (list->vector vols-list))
+                    (n (length vols-list)))
+                (list->vector
+                 (map (lambda (i)
+                        (list->vector
+                         (map (lambda (j)
+                                (* (vector-ref vols i) (vector-ref vols j)
+                                   (vector-ref (vector-ref corr-mat i) j)))
+                              (iota n))))
+                      (iota n))))))
+           ;; 6-asset ill-conditioned portfolio: Selic 0.20%, CDB 0.25% (rho=0.98) .. Crypto 75%
+           (cov6 (build-cov
+                  (list (/ 0.002 (sqrt 12.0)) (/ 0.0025 (sqrt 12.0)) (/ 0.08 (sqrt 12.0))
+                        (/ 0.20 (sqrt 12.0)) (/ 0.16 (sqrt 12.0)) (/ 0.75 (sqrt 12.0)))
+                  #(#(1.00 0.98 0.10 0.02 0.00 0.00)
+                    #(0.98 1.00 0.12 0.03 0.01 0.00)
+                    #(0.10 0.12 1.00 0.45 0.25 0.10)
+                    #(0.02 0.03 0.45 1.00 0.50 0.25)
+                    #(0.00 0.01 0.25 0.50 1.00 0.35)
+                    #(0.00 0.00 0.10 0.25 0.35 1.00))))
+           (mu6 (vector (/ 0.115 12.0) (/ 0.125 12.0) (/ 0.135 12.0)
+                        (/ 0.14 12.0) (/ 0.20 12.0) (/ 0.55 12.0)))
+           (rf6 (/ 0.115 12.0))
+           (lo6 #(0.0 0.0 0.0 0.0 0.0 0.0))
+           (hi6 #(1.0 1.0 1.0 1.0 1.0 1.0))
+           (w6-mv (gnc:optimize-min-variance cov6 lo6 hi6))
+           (w6-sh (gnc:optimize-max-sharpe mu6 rf6 cov6 lo6 hi6))
+           (w6-rp (gnc:optimize-risk-parity cov6 lo6 hi6))
+           (w6-hrp (gnc:optimize-hrp cov6 lo6 hi6))
+           (w6-md (gnc:optimize-max-diversification cov6 lo6 hi6))
+           (w6-bl (gnc:optimize-max-sharpe
+                   (gnc:black-litterman-posterior mu6 rf6 cov6 #(0.2 0.2 0.2 0.2 0.15 0.05) 2.5 0.35)
+                   rf6 cov6 lo6 hi6))
+           (fr6 (compute-frontier mu6 cov6 lo6 hi6 12.0 rf6 w6-sh))
+           (m6-mv (gnc:portfolio-metrics w6-mv mu6 rf6 cov6 12.0))
+           (m6-sh (gnc:portfolio-metrics w6-sh mu6 rf6 cov6 12.0))
+           ;; 7-asset tightly constrained portfolio
+           (cov7 (build-cov
+                  (list (/ 0.0015 (sqrt 12.0)) (/ 0.04 (sqrt 12.0)) (/ 0.11 (sqrt 12.0))
+                        (/ 0.14 (sqrt 12.0)) (/ 0.22 (sqrt 12.0)) (/ 0.17 (sqrt 12.0)) (/ 0.72 (sqrt 12.0)))
+                  #(#(1.00 0.15 0.05 0.05 0.02 0.00 0.00)
+                    #(0.15 1.00 0.75 0.35 0.25 0.10 0.05)
+                    #(0.05 0.75 1.00 0.55 0.45 0.20 0.10)
+                    #(0.05 0.35 0.55 1.00 0.65 0.25 0.15)
+                    #(0.02 0.25 0.45 0.65 1.00 0.45 0.25)
+                    #(0.00 0.10 0.20 0.25 0.45 1.00 0.35)
+                    #(0.00 0.05 0.10 0.15 0.25 0.35 1.00))))
+           (mu7 (vector (/ 0.115 12.0) (/ 0.125 12.0) (/ 0.105 12.0) (/ 0.095 12.0)
+                        (/ 0.100 12.0) (/ 0.220 12.0) (/ 0.580 12.0)))
+           (rf7 (/ 0.115 12.0))
+           (lo7 #(0.05 0.05 0.05 0.05 0.05 0.10 0.00))
+           (hi7 #(0.35 0.30 0.25 0.20 0.30 0.45 0.02))
+           (w7-sh (gnc:optimize-max-sharpe mu7 rf7 cov7 lo7 hi7))
+           (fr7 (compute-frontier mu7 cov7 lo7 hi7 12.0 rf7 w7-sh))
+           (m7-sh (gnc:portfolio-metrics w7-sh mu7 rf7 cov7 12.0)))
+      (test-assert "Ill-conditioned 6-asset Min Variance converges cleanly (vol < 0.202%)"
+        (< (assoc-ref m6-mv 'annVol) 0.00202))
+      (test-assert "Ill-conditioned 6-asset Max Sharpe lies ON the Efficient Frontier (< 0.01%pp)"
+        (< (abs (- (assoc-ref m6-sh 'annReturn)
+                   (frontier-return-at-vol fr6 (assoc-ref m6-sh 'annVol))))
+           1e-4))
+      (test-assert "All 6-asset feasible strategies lie ON or BELOW the Efficient Frontier"
+        (every (lambda (w)
+                 (let ((m (gnc:portfolio-metrics w mu6 rf6 cov6 12.0)))
+                   (<= (assoc-ref m 'annReturn)
+                       (+ (frontier-return-at-vol fr6 (assoc-ref m 'annVol)) 1e-4))))
+               (list w6-mv w6-sh w6-rp w6-hrp w6-md w6-bl)))
+      (test-assert "Tightly constrained 7-asset frontier is smooth (>= 12 points)"
+        (>= (vector-length fr7) 12))
+      (test-assert "Tightly constrained 7-asset Max Sharpe lies ON the Efficient Frontier (< 0.01%pp)"
+        (< (abs (- (assoc-ref m7-sh 'annReturn)
+                   (frontier-return-at-vol fr7 (assoc-ref m7-sh 'annVol))))
+           1e-4))
+      (test-assert "All 7-asset constrained strategies lie ON or BELOW the Efficient Frontier"
+        (every (lambda (w)
+                 (let ((m (gnc:portfolio-metrics w mu7 rf7 cov7 12.0)))
+                   (<= (assoc-ref m 'annReturn)
+                       (+ (frontier-return-at-vol fr7 (assoc-ref m 'annVol)) 1e-4))))
+               (list (gnc:optimize-min-variance cov7 lo7 hi7)
+                     w7-sh
+                     (gnc:optimize-risk-parity cov7 lo7 hi7)
+                     (gnc:optimize-hrp cov7 lo7 hi7)
+                     (gnc:optimize-max-diversification cov7 lo7 hi7)))))
+
     ;; 2. Box constraints [0.20, 0.60] on 3 assets
     (let* ((cov3 #(#(0.010 0.002 -0.001)
                    #(0.002 0.040  0.005)
