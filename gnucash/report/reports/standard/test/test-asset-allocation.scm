@@ -1085,6 +1085,7 @@
            (w-mv (gnc:optimize-min-variance cov2 0.0 1.0))
            (w-sh (gnc:optimize-max-sharpe mu2 rf2 cov2 0.0 1.0))
            (w-rp (gnc:optimize-risk-parity cov2 0.0 1.0))
+           (w-hrp (gnc:optimize-hrp cov2 0.0 1.0))
            (w-md (gnc:optimize-max-diversification cov2 0.0 1.0))
            (m-mv (gnc:portfolio-metrics w-mv mu2 rf2 cov2 1.0))
            (m-sh (gnc:portfolio-metrics w-sh mu2 rf2 cov2 1.0))
@@ -1104,9 +1105,63 @@
       (test-assert "Risk Parity equalizes risk contributions (~0.5 each)"
         (and (< (abs (- (vector-ref rp-rc 0) (vector-ref rp-rc 1))) 1e-4)
              (< (abs (- (+ (vector-ref w-rp 0) (vector-ref w-rp 1)) 1.0)) 1e-6)))
+      (test-assert "Analytical 2-asset HRP equals exact inverse-variance (0.80, 0.20)"
+        (and (< (abs (- (vector-ref w-hrp 0) 0.80)) 1e-5)
+             (< (abs (- (vector-ref w-hrp 1) 0.20)) 1e-5)
+             (< (abs (- (+ (vector-ref w-hrp 0) (vector-ref w-hrp 1)) 1.0)) 1e-6)))
       (test-assert "Max Diversification beats Equal Weight & Min Variance in divRatio"
         (and (>= (assoc-ref m-md 'divRatio) (- (assoc-ref m-eq 'divRatio) 1e-6))
              (>= (assoc-ref m-md 'divRatio) (- (assoc-ref m-mv 'divRatio) 1e-6)))))
+
+    ;; 1b. Analytical & structural HRP properties (López de Prado 2016)
+    (let* (;; Diagonal covariance: HRP must reduce to exact inverse-variance weights
+           (cov-diag #(#(0.01 0.0  0.0  0.0)
+                       #(0.0  0.04 0.0  0.0)
+                       #(0.0  0.0  0.09 0.0)
+                       #(0.0  0.0  0.0  0.16)))
+           (iv-raw (list (/ 1.0 0.01) (/ 1.0 0.04) (/ 1.0 0.09) (/ 1.0 0.16)))
+           (iv-sum (apply + iv-raw))
+           (w-diag-exp (list->vector (map (lambda (x) (/ x iv-sum)) iv-raw)))
+           (w-diag-hrp (gnc:optimize-hrp cov-diag 0.0 1.0))
+           ;; Correlated pair (0,1) with rho=0.95, uncorrelated (2,3), equal var=0.01
+           ;; V((0,1)) = 0.00975, V((2,3)) = 0.005 -> alpha_left = 0.005 / 0.01475
+           (cov-cluster #(#(0.01   0.0095 0.0    0.0)
+                          #(0.0095 0.01   0.0    0.0)
+                          #(0.0    0.0    0.01   0.0)
+                          #(0.0    0.0    0.0    0.01)))
+           (w-cl (gnc:optimize-hrp cov-cluster 0.0 1.0))
+           (exp-corr (* 0.5 (/ 0.005 0.01475)))
+           (exp-uncorr (* 0.5 (/ 0.00975 0.01475)))
+           ;; Scrambled permutation: pair at (1,3), uncorrelated at (0,2)
+           (cov-perm #(#(0.01   0.0    0.0    0.0)
+                       #(0.0    0.01   0.0    0.0095)
+                       #(0.0    0.0    0.01   0.0)
+                       #(0.0    0.0095 0.0    0.01)))
+           (w-perm (gnc:optimize-hrp cov-perm 0.0 1.0))
+           ;; Odd N=3: pair (0,2) with rho=0.90, singleton 1 uncorrelated, var=0.01
+           ;; Root splits (0,2) [V=0.0095] vs (1) [V=0.01] -> w[1] = 0.0095/0.0195
+           (cov-odd3 #(#(0.01  0.0   0.009)
+                       #(0.0   0.01  0.0)
+                       #(0.009 0.0   0.01)))
+           (w-odd3 (gnc:optimize-hrp cov-odd3 0.0 1.0)))
+      (test-assert "4-asset diagonal HRP matches exact IVP weights"
+        (every (lambda (i)
+                 (< (abs (- (vector-ref w-diag-hrp i) (vector-ref w-diag-exp i))) 1e-5))
+               '(0 1 2 3)))
+      (test-assert "4-asset correlated-pair HRP matches closed-form tree allocation"
+        (and (< (abs (- (vector-ref w-cl 0) exp-corr)) 1e-5)
+             (< (abs (- (vector-ref w-cl 1) exp-corr)) 1e-5)
+             (< (abs (- (vector-ref w-cl 2) exp-uncorr)) 1e-5)
+             (< (abs (- (vector-ref w-cl 3) exp-uncorr)) 1e-5)))
+      (test-assert "4-asset HRP is permutation-invariant across column/row shuffles"
+        (and (< (abs (- (vector-ref w-perm 0) exp-uncorr)) 1e-5)
+             (< (abs (- (vector-ref w-perm 2) exp-uncorr)) 1e-5)
+             (< (abs (- (vector-ref w-perm 1) exp-corr)) 1e-5)
+             (< (abs (- (vector-ref w-perm 3) exp-corr)) 1e-5)))
+      (test-assert "3-asset odd-N HRP clusters correlated pair (0,2) and isolates singleton 1"
+        (and (< (abs (- (vector-ref w-odd3 1) (/ 0.0095 0.0195))) 1e-5)
+             (< (abs (- (vector-ref w-odd3 0) (* 0.5 (/ 0.01 0.0195)))) 1e-5)
+             (< (abs (- (vector-ref w-odd3 2) (* 0.5 (/ 0.01 0.0195)))) 1e-5))))
 
     ;; 2. Box constraints [0.20, 0.60] on 3 assets
     (let* ((cov3 #(#(0.010 0.002 -0.001)
@@ -1117,6 +1172,7 @@
            (all-w (list (gnc:optimize-min-variance cov3 0.20 0.60)
                         (gnc:optimize-max-sharpe mu3 rf3 cov3 0.20 0.60)
                         (gnc:optimize-risk-parity cov3 0.20 0.60)
+                        (gnc:optimize-hrp cov3 0.20 0.60)
                         (gnc:optimize-max-diversification cov3 0.20 0.60))))
       (for-each
        (lambda (w)
@@ -1134,6 +1190,7 @@
              (asym-w (list (gnc:optimize-min-variance cov3 lo-vec hi-vec)
                            (gnc:optimize-max-sharpe mu3 rf3 cov3 lo-vec hi-vec)
                            (gnc:optimize-risk-parity cov3 lo-vec hi-vec)
+                           (gnc:optimize-hrp cov3 lo-vec hi-vec)
                            (gnc:optimize-max-diversification cov3 lo-vec hi-vec))))
         (for-each
          (lambda (w)
@@ -1272,6 +1329,7 @@
                    (st-mv (find-strat "min-variance"))
                    (st-sh (find-strat "max-sharpe"))
                    (st-rp (find-strat "risk-parity"))
+                   (st-hrp (find-strat "hrp"))
                    (st-md (find-strat "max-div"))
                    (st-bl (find-strat "black-litterman"))
                    (st-eq (find-strat "equal-weight"))
@@ -1286,8 +1344,12 @@
                 "cdi" (assoc-ref opt-data "rfSource"))
               (test-assert "CDI annualized rate > 5%"
                 (> (assoc-ref opt-data "rfAnnual") 0.05))
-              (test-equal "Computes all 6 optimization strategies" 6 (length strategies))
+              (test-equal "Computes all 7 optimization strategies" 7 (length strategies))
+              (test-assert "HRP strategy is present" (and st-hrp #t))
               (test-assert "Black-Litterman strategy is present" (and st-bl #t))
+              (test-assert "HTML includes optHRP and contribution hrp option"
+                (and (string-contains html "function optHRP")
+                     (string-contains html "<option value='hrp'")))
               (test-assert "Frontier curve has >= 2 points"
                 (>= (vector-length (assoc-ref opt-data "frontier")) 2))
               (for-each
@@ -1308,6 +1370,7 @@
                      (string-contains sxml-text "Max Sharpe (CDI)")
                      (string-contains sxml-text "Black-Litterman (Target Prior)")
                      (string-contains sxml-text "Risk Parity (ERC)")
+                     (string-contains sxml-text "Hierarchical Risk Parity (HRP)")
                      (string-contains sxml-text "Sharpe Ratio (vs CDI)")
                      (string-contains sxml-text "Corr: Acoes")))
               (test-assert "Risk Contribution table shows ~33.33% for Risk Parity column"
@@ -1350,6 +1413,7 @@
                      (string-contains csv "Macro Class Optimization")
                      (string-contains csv "Risk Contribution (% of Variance)")
                      (string-contains csv "Max Sharpe (CDI) (%)")
+                     (string-contains csv "Hierarchical Risk Parity (HRP) (%)")
                      (string-contains csv "Black-Litterman (Target Prior) (%)")
                      (string-contains csv "Sharpe Ratio (vs CDI)"))))
 
@@ -2236,6 +2300,7 @@
                (sigma-het (car lw-het))
                (w-mv (gnc:optimize-min-variance sigma-het #(0.0 0.0 0.0) #(1.0 1.0 1.0)))
                (w-rp (gnc:optimize-risk-parity sigma-het #(0.0 0.0 0.0) #(1.0 1.0 1.0)))
+               (w-hrp (gnc:optimize-hrp sigma-het #(0.0 0.0 0.0) #(1.0 1.0 1.0)))
                (m-rp (gnc:portfolio-metrics w-rp mu-het 0.009 sigma-het 12.0))
                (rc-rp (assoc-ref m-rp 'riskContrib)))
           (test-assert "Heterogeneous LW Min Variance favors low-vol Selic (> 85%, not 1/N)"
@@ -2243,6 +2308,10 @@
           (test-assert "Heterogeneous LW Risk Parity preserves inverse-risk ordering Selic > Eq > Crypto"
             (and (> (vector-ref w-rp 0) (vector-ref w-rp 1))
                  (> (vector-ref w-rp 1) (vector-ref w-rp 2))))
+          (test-assert "Heterogeneous LW HRP preserves inverse-risk ordering Selic > Eq > Crypto and sums to 1"
+            (and (> (vector-ref w-hrp 0) (vector-ref w-hrp 1))
+                 (> (vector-ref w-hrp 1) (vector-ref w-hrp 2))
+                 (< (abs (- (fold + 0.0 (vector->list w-hrp)) 1.0)) 1e-6)))
           (test-assert "Heterogeneous Risk Parity equalizes risk contributions (~33.3% each)"
             (and (< (abs (- (vector-ref rc-rp 0) (/ 1.0 3.0))) 0.02)
                  (< (abs (- (vector-ref rc-rp 1) (/ 1.0 3.0))) 0.02)
