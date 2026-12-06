@@ -38,10 +38,15 @@
 (use-modules (ice-9 rdelim))
 
 (export gnc:benchmark-cache-dir)
+(export gnc:read-benchmark-cache-meta)
 (export gnc:read-benchmark-cache)
+(export gnc:benchmark-spec->key)
 (export gnc:benchmark-needs-fetch?)
 (export gnc:compute-cdi-return-series)
 (export gnc:run-benchmark-fetch)
+(export gnc:commodity->history-spec)
+(export gnc:compute-ticker-brl-price-series)
+(export gnc:stitch-macro-twr-with-backfill)
 (export gnc:compute-account-set-twr-series)
 (export gnc:project-capped-simplex)
 (export gnc:optimize-min-variance)
@@ -91,17 +96,100 @@
           (string-concatenate-reverse lines)
           (loop (cons line lines))))))
 
-(define (gnc:read-benchmark-cache cache-path)
-  (if (not (file-exists? cache-path))
-      (list #f #f '())
+(define (ascii-fold-lower str)
+  (let* ((replacements
+          '(("á" . "a") ("à" . "a") ("â" . "a") ("ã" . "a") ("ä" . "a")
+            ("Á" . "a") ("À" . "a") ("Â" . "a") ("Ã" . "a") ("Ä" . "a")
+            ("é" . "e") ("è" . "e") ("ê" . "e") ("ë" . "e")
+            ("É" . "e") ("È" . "e") ("Ê" . "e") ("Ë" . "e")
+            ("í" . "i") ("ì" . "i") ("î" . "i") ("ï" . "i")
+            ("Í" . "i") ("Ì" . "i") ("Î" . "i") ("Ï" . "i")
+            ("ó" . "o") ("ò" . "o") ("ô" . "o") ("õ" . "o") ("ö" . "o")
+            ("Ó" . "o") ("Ò" . "o") ("Ô" . "o") ("Õ" . "o") ("Ö" . "o")
+            ("ú" . "u") ("ù" . "u") ("û" . "u") ("ü" . "u")
+            ("Ú" . "u") ("Ù" . "u") ("Û" . "u") ("Ü" . "u")
+            ("ç" . "c") ("Ç" . "c") ("ñ" . "n") ("Ñ" . "n")))
+         (s (string-downcase
+             (fold (lambda (pair acc)
+                     (gnc:substring-replace acc (car pair) (cdr pair)))
+                   (or str "")
+                   replacements))))
+    s))
+
+(define (sanitize-key-chars str allow-upper?)
+  (let* ((chars (string->list (or str "")))
+         (mapped
+          (map (lambda (c)
+                 (if (or (and (char>=? c #\0) (char<=? c #\9))
+                         (and (char>=? c #\a) (char<=? c #\z))
+                         (and allow-upper? (char>=? c #\A) (char<=? c #\Z))
+                         (char=? c #\.) (char=? c #\_) (char=? c #\-))
+                     c
+                     #\_))
+               chars)))
+    (list->string mapped)))
+
+(define (sanitize-tesouro-key-part str)
+  (let* ((lowered (ascii-fold-lower str))
+         (len (string-length lowered)))
+    (let loop ((i 0) (in-sep? #t) (acc '()))
+      (if (>= i len)
+          (let ((trimmed
+                 (let trim ((lst acc))
+                   (if (and (pair? lst) (char=? (car lst) #\_))
+                       (trim (cdr lst))
+                       (reverse lst)))))
+            (if (null? trimmed) "bond" (list->string trimmed)))
+          (let* ((c (string-ref lowered i))
+                 (ok? (or (and (char>=? c #\0) (char<=? c #\9))
+                          (and (char>=? c #\a) (char<=? c #\z))
+                          (char=? c #\.) (char=? c #\_) (char=? c #\-))))
+            (cond
+             (ok? (loop (1+ i) #f (cons c acc)))
+             ((not in-sep?) (loop (1+ i) #t (cons #\_ acc)))
+             (else (loop (1+ i) #t acc))))))))
+
+(define (gnc:benchmark-spec->key spec)
+  (cond
+   ((member spec '("CDI" "IPCA" "IBOVESPA" "SP500_BRL")) spec)
+   ((string-prefix? "YAHOO:" spec)
+    (let ((ticker (string-trim-both (substring spec (string-length "YAHOO:")))))
+      (string-append "YAHOO_" (sanitize-key-chars ticker #t))))
+   ((string-prefix? "FX:" spec)
+    (let ((parts (string-split spec #\:)))
+      (if (= (length parts) 3)
+          (string-append "FX_"
+                         (sanitize-key-chars (string-upcase (string-trim-both (list-ref parts 1))) #t)
+                         "_"
+                         (sanitize-key-chars (string-upcase (string-trim-both (list-ref parts 2))) #t))
+          #f)))
+   ((string-prefix? "TESOURO:" spec)
+    (let* ((body (string-trim-both (substring spec (string-length "TESOURO:"))))
+           (pipe-idx (string-index body #\|))
+           (sym (string-trim-both (if pipe-idx (substring body 0 pipe-idx) body))))
+      (string-append "TESOURO_" (sanitize-tesouro-key-part sym))))
+   (else #f)))
+
+(define (gnc:read-benchmark-cache-meta cache-path)
+  (if (or (not (string? cache-path)) (not (file-exists? cache-path)))
+      '((fetchedStart . #f)
+        (fetchedEnd . #f)
+        (currency . #f)
+        (source . #f)
+        (earliestAvailable . #f)
+        (rows . ()))
       (call-with-input-file cache-path
         (lambda (port)
-          (let loop ((f-start #f) (f-end #f) (rows '()))
+          (let loop ((f-start #f) (f-end #f) (curr #f) (src #f) (earliest #f) (rows '()))
             (let ((line (read-line port)))
               (cond
                ((eof-object? line)
-                (list f-start f-end
-                      (sort rows (lambda (a b) (string<? (car a) (car b))))))
+                `((fetchedStart . ,f-start)
+                  (fetchedEnd . ,f-end)
+                  (currency . ,curr)
+                  (source . ,src)
+                  (earliestAvailable . ,earliest)
+                  (rows . ,(sort rows (lambda (a b) (string<? (car a) (car b)))))))
                (else
                 (let ((trimmed (string-trim-both line)))
                   (cond
@@ -112,12 +200,24 @@
                       (if sep
                           (loop (substring range-str 0 sep)
                                 (substring range-str (+ sep 2))
-                                rows)
-                          (loop f-start f-end rows))))
+                                curr src earliest rows)
+                          (loop f-start f-end curr src earliest rows))))
+                   ((string-prefix? "# currency:" trimmed)
+                    (let ((v (string-trim-both
+                              (substring trimmed (string-length "# currency:")))))
+                      (loop f-start f-end (if (string-null? v) #f v) src earliest rows)))
+                   ((string-prefix? "# source:" trimmed)
+                    (let ((v (string-trim-both
+                              (substring trimmed (string-length "# source:")))))
+                      (loop f-start f-end curr (if (string-null? v) #f v) earliest rows)))
+                   ((string-prefix? "# earliest_available:" trimmed)
+                    (let ((v (string-trim-both
+                              (substring trimmed (string-length "# earliest_available:")))))
+                      (loop f-start f-end curr src (if (string-null? v) #f v) rows)))
                    ((or (string-null? trimmed)
                         (string-prefix? "#" trimmed)
                         (string=? trimmed "date,value"))
-                    (loop f-start f-end rows))
+                    (loop f-start f-end curr src earliest rows))
                    (else
                     (let ((comma (string-index trimmed #\,)))
                       (if comma
@@ -125,9 +225,15 @@
                                 (v (string->number
                                     (string-trim-both (substring trimmed (1+ comma))))))
                             (if (and (not (string-null? d)) v)
-                                (loop f-start f-end (cons (cons d v) rows))
-                                (loop f-start f-end rows)))
-                          (loop f-start f-end rows))))))))))))))
+                                (loop f-start f-end curr src earliest (cons (cons d v) rows))
+                                (loop f-start f-end curr src earliest rows)))
+                          (loop f-start f-end curr src earliest rows))))))))))))))
+
+(define (gnc:read-benchmark-cache cache-path)
+  (let ((meta (gnc:read-benchmark-cache-meta cache-path)))
+    (list (assoc-ref meta 'fetchedStart)
+          (assoc-ref meta 'fetchedEnd)
+          (assoc-ref meta 'rows))))
 
 (define (gnc:benchmark-needs-fetch? f-start f-end from-iso to-iso today-iso)
   (let ((eff-end (if (string<=? to-iso today-iso) to-iso today-iso)))
@@ -180,19 +286,24 @@
      ((and configured-py (file-exists? configured-py)) configured-py)
      (else "python3"))))
 
-(define (gnc:run-benchmark-fetch cache-dir from-iso to-iso specs)
+(define* (gnc:run-benchmark-fetch cache-dir from-iso to-iso specs
+                                 #:key (target-currency #f))
   (let ((script-path (gnc-build-scm-path "gnucash/reports/support/benchmark-fetch.py"))
         (python-exe (resolve-benchmark-python)))
     (if (not (file-exists? script-path))
         (format #f (G_ "Fetcher script not found: ~a") script-path)
         (catch #t
           (lambda ()
-            (let* ((port (apply open-pipe* OPEN_READ
-                                python-exe script-path
-                                "--cache-dir" cache-dir
-                                "--start" from-iso
-                                "--end" to-iso
-                                specs))
+            (let* ((base-args (list python-exe script-path
+                                    "--cache-dir" cache-dir
+                                    "--start" from-iso
+                                    "--end" to-iso))
+                   (curr-args (if (and (string? target-currency)
+                                       (not (string-null? target-currency)))
+                                  (list "--target-currency" target-currency)
+                                  '()))
+                   (port (apply open-pipe* OPEN_READ
+                                (append base-args curr-args specs)))
                    (output (read-all-from-port port))
                    (status (close-pipe port))
                    (exit-code (status:exit-val status)))
@@ -605,7 +716,8 @@
       #()
       (make-vector n (/ 1.0 n))))
 
-(define (pgd-minimize obj-and-grad w0 lo hi max-iters init-step)
+(define* (pgd-minimize obj-and-grad w0 lo hi max-iters init-step
+                        #:optional (max-step (* init-step 64.0)))
   (let* ((n (vector-length w0))
          (w-start (gnc:project-capped-simplex w0 lo hi)))
     (let loop ((iter 0)
@@ -632,11 +744,18 @@
                                ((or (<= desc lin) (< (- f-cand f) -1e-15))
                                 (if (< (vec-linf-diff cand w) 1e-10)
                                     cand
-                                    (loop (1+ iter) cand (min (* init-step 8.0) (* alpha 1.25)))))
+                                    (loop (1+ iter) cand (min max-step (* alpha 1.5)))))
                                ((>= bt 35)
                                 w)
                                (else
                                 (loop-bt (* 0.5 alpha) (1+ bt)))))))))))))))))
+
+(define (cov-diag-min-max cov n)
+  (let loop ((i 0) (mn #f) (mx 0.0))
+    (if (>= i n)
+        (cons (max 1e-12 (or mn 1e-12)) (max 1e-12 mx))
+        (let ((d (max 1e-12 (vector-ref (vector-ref cov i) i))))
+          (loop (1+ i) (if mn (min mn d) d) (max mx d))))))
 
 (define (gnc:optimize-min-variance cov-in lo hi)
   (let* ((cov (regularize-cov cov-in))
@@ -644,13 +763,15 @@
     (if (<= n 1)
         (make-uniform-weights n)
         (let* ((tr (max 1e-12 (mat-trace cov)))
-               (init-step (/ 2.0 tr)))
+               (mm (cov-diag-min-max cov n))
+               (init-step (/ 2.0 tr))
+               (max-step (/ 2.0 (car mm))))
           (pgd-minimize
            (lambda (w)
              (let ((gw (mat-vec-mul cov w)))
                (values (* 0.5 (vec-dot w gw)) gw)))
            (make-uniform-weights n)
-           lo hi 800 init-step)))))
+           lo hi 800 init-step max-step)))))
 
 (define (gnc:optimize-mean-var-gamma mu-in cov-in gamma lo hi)
   (let* ((mu (ensure-fvec mu-in))
@@ -659,7 +780,9 @@
     (if (<= n 1)
         (make-uniform-weights n)
         (let* ((tr (max 1e-12 (mat-trace cov)))
-               (init-step (/ 2.0 tr)))
+               (mm (cov-diag-min-max cov n))
+               (init-step (/ 2.0 tr))
+               (max-step (/ 2.0 (car mm))))
           (pgd-minimize
            (lambda (w)
              (let* ((sw (mat-vec-mul cov w))
@@ -667,7 +790,7 @@
                     (grad (vec-add-scaled sw (- gamma) mu)))
                (values obj grad)))
            (make-uniform-weights n)
-           lo hi 800 init-step)))))
+           lo hi 800 init-step max-step)))))
 
 (define (optimize-ratio-max num-in cov-in lo hi)
   (let* ((a (ensure-fvec num-in))
@@ -1014,99 +1137,211 @@
             (loop (1+ t) (cons r acc)))))))
 
 (define (gnc:ledoit-wolf-shrinkage ret-vecs mu-vec)
-  "Compute Ledoit-Wolf (2004) analytical shrinkage covariance matrix toward the
-scaled identity target (tr(S)/N)*I. Returns (cons shrunk-cov shrinkage-lambda)."
+  "Compute Ledoit-Wolf (2004) variance-preserving analytical shrinkage covariance matrix:
+Constant-Correlation target (F_ij = r_bar * sqrt(s_ii * s_jj)) for N >= 3, and
+Diagonal target (F_ij = 0 for i != j) for N = 2. Always preserves exact sample variances
+on the diagonal so low-volatility and high-volatility macro classes retain true risk scaling."
   (let* ((n (vector-length ret-vecs))
          (k (if (> n 0) (vector-length (vector-ref ret-vecs 0)) 0)))
     (if (or (<= n 0) (<= k 0))
         (cons (make-vector (max 0 n) #()) 1.0)
         (let* ((denom-unb (exact->inexact (max 1 (- k 1))))
                (denom-mle (exact->inexact (max 1 k)))
+               (x-mat (make-vector n #()))
                (s-unb (make-vector n #()))
                (s-mle (make-vector n #())))
+          (let loop-x ((i 0))
+            (when (< i n)
+              (let ((ri (vector-ref ret-vecs i))
+                    (mui (vector-ref mu-vec i))
+                    (xi (make-vector k 0.0)))
+                (let loop-t ((t 0))
+                  (when (< t k)
+                    (vector-set! xi t (- (exact->inexact (vector-ref ri t))
+                                         (exact->inexact mui)))
+                    (loop-t (1+ t))))
+                (vector-set! x-mat i xi))
+              (loop-x (1+ i))))
           (let loop-i ((i 0))
             (when (< i n)
               (let ((row-u (make-vector n 0.0))
                     (row-m (make-vector n 0.0))
-                    (ri (vector-ref ret-vecs i))
-                    (mui (vector-ref mu-vec i)))
+                    (xi (vector-ref x-mat i)))
                 (let loop-j ((j 0))
                   (when (< j n)
-                    (let ((rj (vector-ref ret-vecs j))
-                          (muj (vector-ref mu-vec j)))
+                    (let ((xj (vector-ref x-mat j)))
                       (let loop-t ((t 0) (acc 0.0))
                         (if (>= t k)
                             (begin
                               (vector-set! row-u j (/ acc denom-unb))
                               (vector-set! row-m j (/ acc denom-mle)))
-                            (loop-t (1+ t)
-                                    (+ acc (* (- (vector-ref ri t) mui)
-                                              (- (vector-ref rj t) muj)))))))
+                            (loop-t (1+ t) (+ acc (* (vector-ref xi t)
+                                                      (vector-ref xj t)))))))
                     (loop-j (1+ j))))
                 (vector-set! s-unb i row-u)
                 (vector-set! s-mle i row-m))
               (loop-i (1+ i))))
-          (let* ((v-bar-mle (/ (mat-trace s-mle) n))
-                 (v-bar-unb (/ (mat-trace s-unb) n))
-                 (d2
-                  (let loop-i ((i 0) (acc 0.0))
-                    (if (>= i n)
-                        acc
-                        (let ((row (vector-ref s-mle i)))
-                          (loop-i (1+ i)
-                                  (+ acc
-                                     (let loop-j ((j 0) (a2 0.0))
-                                       (if (>= j n)
-                                           a2
-                                           (let* ((fij (if (= i j) v-bar-mle 0.0))
-                                                  (diff (- (vector-ref row j) fij)))
-                                             (loop-j (1+ j) (+ a2 (* diff diff))))))))))))
-                 (lambda-raw
-                  (if (or (<= k 1) (<= d2 1e-18))
-                      1.0
-                      (let* ((b2-sum
-                              (let loop-t ((t 0) (acc-t 0.0))
-                                (if (>= t k)
-                                    acc-t
-                                    (loop-t
-                                     (1+ t)
-                                     (+ acc-t
-                                        (let loop-i ((i 0) (acc-i 0.0))
-                                          (if (>= i n)
-                                              acc-i
-                                              (let ((di (- (vector-ref (vector-ref ret-vecs i) t)
-                                                           (vector-ref mu-vec i)))
-                                                    (row-m (vector-ref s-mle i)))
-                                                (loop-i
-                                                 (1+ i)
-                                                 (+ acc-i
-                                                    (let loop-j ((j 0) (acc-j 0.0))
-                                                      (if (>= j n)
-                                                          acc-j
-                                                          (let* ((dj (- (vector-ref (vector-ref ret-vecs j) t)
-                                                                        (vector-ref mu-vec j)))
-                                                                 (e (- (* di dj)
-                                                                       (vector-ref row-m j))))
-                                                            (loop-j (1+ j)
-                                                                    (+ acc-j (* e e))))))))))))))))
-                             (b2-bar (/ b2-sum (* denom-mle denom-mle)))
-                             (b2 (min b2-bar d2)))
-                        (clamp-val (/ b2 d2) 0.0 1.0))))
-                 (sigma-lw (make-vector n #())))
-            (let loop-i ((i 0))
-              (when (< i n)
-                (let ((row (make-vector n 0.0))
-                      (row-u (vector-ref s-unb i)))
-                  (let loop-j ((j 0))
-                    (when (< j n)
-                      (let ((sij (vector-ref row-u j))
-                            (fij (if (= i j) v-bar-unb 0.0)))
-                        (vector-set! row j (+ (* (- 1.0 lambda-raw) sij)
-                                              (* lambda-raw fij))))
-                      (loop-j (1+ j))))
-                  (vector-set! sigma-lw i row))
-                (loop-i (1+ i))))
-            (cons sigma-lw lambda-raw))))))
+          (if (< n 2)
+              (cons s-unb 0.0)
+              (let* ((sd-m (make-vector n 0.0))
+                     (sd-u (make-vector n 0.0)))
+                (let loop-sd ((i 0))
+                  (when (< i n)
+                    (let ((vm (vector-ref (vector-ref s-mle i) i))
+                          (vu (vector-ref (vector-ref s-unb i) i)))
+                      (vector-set! sd-m i (if (> vm 1e-18) (sqrt vm) 0.0))
+                      (vector-set! sd-u i (if (> vu 1e-18) (sqrt vu) 0.0)))
+                    (loop-sd (1+ i))))
+                (let* ((pi-mat (make-vector n #()))
+                       (pi-hat
+                        (let loop-i ((i 0) (tot 0.0))
+                          (if (>= i n)
+                              tot
+                              (let ((row-p (make-vector n 0.0))
+                                    (xi (vector-ref x-mat i))
+                                    (row-m (vector-ref s-mle i)))
+                                (let loop-j ((j 0) (row-acc 0.0))
+                                  (if (>= j n)
+                                      (begin
+                                        (vector-set! pi-mat i row-p)
+                                        (loop-i (1+ i) (+ tot row-acc)))
+                                      (let* ((xj (vector-ref x-mat j))
+                                             (sm-ij (vector-ref row-m j))
+                                             (pij (/ (let loop-t ((t 0) (acc 0.0))
+                                                       (if (>= t k)
+                                                           acc
+                                                           (let ((d (- (* (vector-ref xi t)
+                                                                          (vector-ref xj t))
+                                                                       sm-ij)))
+                                                             (loop-t (1+ t) (+ acc (* d d))))))
+                                                     denom-mle)))
+                                        (vector-set! row-p j pij)
+                                        (loop-j (1+ j) (+ row-acc pij)))))))))
+                       ;; N >= 3: Constant-Correlation target; N = 2: Diagonal zero-correlation target
+                       (r-bar
+                        (if (= n 2)
+                            0.0
+                            (let loop-i ((i 0) (r-sum 0.0) (r-cnt 0))
+                              (if (>= i n)
+                                  (if (> r-cnt 0)
+                                      (clamp-val (/ r-sum r-cnt)
+                                                 (/ -0.99 (- n 1))
+                                                 0.99)
+                                      0.0)
+                                  (let ((sdi (vector-ref sd-m i))
+                                        (row-m (vector-ref s-mle i)))
+                                    (let loop-j ((j (1+ i)) (rs r-sum) (rc r-cnt))
+                                      (if (>= j n)
+                                          (loop-i (1+ i) rs rc)
+                                          (let ((sdj (vector-ref sd-m j)))
+                                            (if (and (> sdi 1e-12) (> sdj 1e-12))
+                                                (loop-j (1+ j)
+                                                        (+ rs (clamp-val
+                                                               (/ (vector-ref row-m j) (* sdi sdj))
+                                                               -1.0 1.0))
+                                                        (1+ rc))
+                                                (loop-j (1+ j) rs rc))))))))))
+                       (f-mle (make-vector n #()))
+                       (f-unb (make-vector n #())))
+                  (let loop-f ((i 0))
+                    (when (< i n)
+                      (let ((rm (make-vector n 0.0))
+                            (ru (make-vector n 0.0))
+                            (sm-i (vector-ref s-mle i))
+                            (su-i (vector-ref s-unb i))
+                            (sdm-i (vector-ref sd-m i))
+                            (sdu-i (vector-ref sd-u i)))
+                        (let loop-fj ((j 0))
+                          (when (< j n)
+                            (vector-set! rm j (if (= i j)
+                                                  (vector-ref sm-i j)
+                                                  (* r-bar sdm-i (vector-ref sd-m j))))
+                            (vector-set! ru j (if (= i j)
+                                                  (vector-ref su-i j)
+                                                  (* r-bar sdu-i (vector-ref sd-u j))))
+                            (loop-fj (1+ j))))
+                        (vector-set! f-mle i rm)
+                        (vector-set! f-unb i ru))
+                      (loop-f (1+ i))))
+                  (let* ((gamma-hat
+                          (let loop-i ((i 0) (acc 0.0))
+                            (if (>= i n)
+                                acc
+                                (let ((rf (vector-ref f-mle i))
+                                      (rs (vector-ref s-mle i)))
+                                  (loop-i (1+ i)
+                                          (+ acc (let loop-j ((j 0) (a2 0.0))
+                                                   (if (>= j n)
+                                                       a2
+                                                       (let ((d (- (vector-ref rf j)
+                                                                   (vector-ref rs j))))
+                                                         (loop-j (1+ j) (+ a2 (* d d))))))))))))
+                         (rho-diag
+                          (let loop-d ((i 0) (acc 0.0))
+                            (if (>= i n)
+                                acc
+                                (loop-d (1+ i) (+ acc (vector-ref (vector-ref pi-mat i) i))))))
+                         (rho-off
+                          (if (= n 2)
+                              0.0
+                              (let loop-i ((i 0) (acc 0.0))
+                                (if (>= i n)
+                                    acc
+                                    (let ((xi (vector-ref x-mat i))
+                                          (sdi (vector-ref sd-m i))
+                                          (sm-ii (vector-ref (vector-ref s-mle i) i))
+                                          (row-mi (vector-ref s-mle i)))
+                                      (loop-i
+                                       (1+ i)
+                                       (+ acc
+                                          (let loop-j ((j 0) (aj 0.0))
+                                            (if (>= j n)
+                                                aj
+                                                (if (or (= i j)
+                                                        (<= sdi 1e-12)
+                                                        (<= (vector-ref sd-m j) 1e-12))
+                                                    (loop-j (1+ j) aj)
+                                                    (let* ((xj (vector-ref x-mat j))
+                                                           (sdj (vector-ref sd-m j))
+                                                           (sm-ij (vector-ref row-mi j))
+                                                           (sm-jj (vector-ref (vector-ref s-mle j) j)))
+                                                      (let loop-t ((t 0) (s1 0.0) (s2 0.0))
+                                                        (if (>= t k)
+                                                            (let* ((tii (/ s1 denom-mle))
+                                                                   (tjj (/ s2 denom-mle))
+                                                                   (term (* (* 0.5 r-bar)
+                                                                            (+ (* (/ sdj sdi) tii)
+                                                                               (* (/ sdi sdj) tjj)))))
+                                                              (loop-j (1+ j) (+ aj term)))
+                                                            (let* ((xit (vector-ref xi t))
+                                                                   (xjt (vector-ref xj t))
+                                                                   (d-ij (- (* xit xjt) sm-ij)))
+                                                              (loop-t (1+ t)
+                                                                      (+ s1 (* (- (* xit xit) sm-ii) d-ij))
+                                                                      (+ s2 (* (- (* xjt xjt) sm-jj) d-ij)))))))))))))))))
+                         (rho-hat (+ rho-diag rho-off))
+                         (lambda-raw
+                          (if (or (<= k 1) (<= gamma-hat 1e-18))
+                              0.0
+                              (clamp-val (/ (- pi-hat rho-hat) (* denom-mle gamma-hat))
+                                         0.0 1.0)))
+                         (sigma-lw (make-vector n #())))
+                    (let loop-i ((i 0))
+                      (when (< i n)
+                        (let ((row (make-vector n 0.0))
+                              (row-u (vector-ref s-unb i))
+                              (row-fu (vector-ref f-unb i)))
+                          (let loop-j ((j 0))
+                            (when (< j n)
+                              (vector-set! row j
+                                           (if (= i j)
+                                               (vector-ref row-u j)
+                                               (+ (* (- 1.0 lambda-raw) (vector-ref row-u j))
+                                                  (* lambda-raw (vector-ref row-fu j)))))
+                              (loop-j (1+ j))))
+                          (vector-set! sigma-lw i row))
+                        (loop-i (1+ i))))
+                    (cons sigma-lw lambda-raw)))))))))
 
 (define (gnc:black-litterman-posterior mu-vec rf-period cov-mat target-weights delta view-weight)
   "Compute Black-Litterman posterior period expected returns anchored on the
@@ -2600,3 +2835,344 @@ Returns alist with sleeves, totalReturn, contribSum, residual, and totalProfit, 
               (contribSum . ,contrib-sum)
               (residual . ,residual)
               (totalProfit . ,tot-profit)))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Historical Ticker Backfill & Currency Conversion Helpers
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define *crypto-base-symbols*
+  '("BTC" "ETH" "SOL" "ADA" "XRP" "BNB" "DOGE" "LTC" "AVAX" "LINK" "DOT" "POL"))
+
+(define *b3-namespaces*
+  '("b3" "bvmf" "bovespa" "bmf" "fii" "bdr"))
+
+(define *us-alpha-namespaces*
+  '("nasdaq" "nyse" "amex" "arca" "nyse arca" "us" "usa" "etf" "stock" "stocks" "fund"))
+
+(define (ascii-alpha-1-6? str)
+  (let ((len (string-length str)))
+    (and (>= len 1)
+         (<= len 6)
+         (every (lambda (c)
+                  (or (and (char>=? c #\A) (char<=? c #\Z))
+                      (and (char>=? c #\a) (char<=? c #\z))))
+                (string->list str)))))
+
+(define (gnc:commodity->history-spec comm target-curr-code)
+  (if (or (not comm) (null? comm))
+      #f
+      (let* ((mnemonic (string-trim-both (or (gnc-commodity-get-mnemonic comm) "")))
+             (ns (string-trim-both (or (gnc-commodity-get-namespace comm) "")))
+             (fullname (string-trim-both (or (gnc-commodity-get-fullname comm) "")))
+             (target-up (string-upcase (or target-curr-code "BRL"))))
+        (cond
+         ((or (string-null? mnemonic) (string=? mnemonic "XXX")) #f)
+         ((gnc-commodity-is-currency comm)
+          (let ((up (string-upcase mnemonic)))
+            (cond
+             ((string=? up target-up)
+              (if (string=? target-up "BRL") 'brl-cash #f))
+             (else (string-append "FX:" up ":" target-up)))))
+         (else
+          (let* ((lower-ns (string-downcase ns))
+                 (upper-sym (string-upcase mnemonic)))
+            (cond
+             ((string=? lower-ns "tesouro direto")
+              (string-append "TESOURO:" mnemonic "|" fullname))
+             ((or (member upper-sym *crypto-base-symbols*)
+                  (string-contains lower-ns "crypto")
+                  (string-contains lower-ns "cripto"))
+              (if (or (string-index mnemonic #\-) (string-index mnemonic #\.))
+                  (string-append "YAHOO:" upper-sym)
+                  (string-append "YAHOO:" upper-sym "-USD")))
+             ((or (string-index mnemonic #\.)
+                  (string-index mnemonic #\-)
+                  (string-index mnemonic #\^)
+                  (string-index mnemonic #\=))
+              (string-append "YAHOO:" mnemonic))
+             ((member lower-ns *b3-namespaces*)
+              (string-append "YAHOO:" upper-sym ".SA"))
+             ((or (member lower-ns *us-alpha-namespaces*)
+                  (ascii-alpha-1-6? upper-sym))
+              (string-append "YAHOO:" upper-sym))
+             (else #f))))))))
+
+(define (iso-date->day-num d-iso)
+  (if (or (not (string? d-iso)) (< (string-length d-iso) 10))
+      #f
+      (let ((y (string->number (substring d-iso 0 4)))
+            (m (string->number (substring d-iso 5 7)))
+            (d (string->number (substring d-iso 8 10))))
+        (and (integer? y) (integer? m) (integer? d)
+             (let* ((y0 (if (<= m 2) (- y 1) y))
+                    (era (floor/ y0 400))
+                    (yoe (- y0 (* era 400)))
+                    (mp (+ m (if (> m 2) -3 9)))
+                    (doy (+ (quotient (+ (* 153 mp) 2) 5) d -1))
+                    (doe (+ (* yoe 365) (quotient yoe 4) (- (quotient yoe 100)) doy)))
+               (+ (* era 146097) doe -719468))))))
+
+(define (rows->day-vector rows)
+  (list->vector
+   (filter-map
+    (lambda (r)
+      (let ((dn (iso-date->day-num (car r)))
+            (v (exact->inexact (cdr r))))
+        (and dn (> v 0.0) (vector dn (car r) v))))
+    rows)))
+
+(define (lookup-day-vec-at-or-before vec target-day max-staleness)
+  (let ((len (vector-length vec)))
+    (if (or (zero? len) (not target-day))
+        #f
+        (let loop ((lo 0) (hi (- len 1)) (best -1))
+          (if (> lo hi)
+              (and (>= best 0)
+                   (let* ((entry (vector-ref vec best))
+                          (d (vector-ref entry 0))
+                          (v (vector-ref entry 2)))
+                     (and (<= (- target-day d) max-staleness) v)))
+              (let* ((mid (quotient (+ lo hi) 2))
+                     (md (vector-ref (vector-ref vec mid) 0)))
+                (cond
+                 ((= md target-day)
+                  (vector-ref (vector-ref vec mid) 2))
+                 ((< md target-day)
+                  (loop (1+ mid) hi mid))
+                 (else
+                  (loop lo (- mid 1) best)))))))))
+
+(define (infer-yahoo-currency-fallback spec target-up)
+  (let* ((ticker (if (string-prefix? "YAHOO:" spec)
+                     (string-upcase (substring spec (string-length "YAHOO:")))
+                     "")))
+    (cond
+     ((or (string-suffix? ".SA" ticker) (string-suffix? "-BRL" ticker)) "BRL")
+     ((string-suffix? "-USD" ticker) "USD")
+     (else target-up))))
+
+(define (strip-frozen-yahoo-plateaus rows min-run)
+  "Remove corrupted Yahoo runs where >= min-run consecutive trading days repeat the exact same price."
+  (if (or (null? rows) (< (length rows) min-run))
+      rows
+      (let loop ((rest rows) (cur-run '()) (cur-val #f) (acc '()))
+        (if (null? rest)
+            (reverse (if (>= (length cur-run) min-run) acc (append cur-run acc)))
+            (let* ((item (car rest))
+                   (v (exact->inexact (cdr item)))
+                   (same? (and cur-val
+                               (<= (abs (- v cur-val))
+                                   (* 1e-9 (max 1.0 (abs cur-val)))))))
+              (if same?
+                  (loop (cdr rest) (cons item cur-run) cur-val acc)
+                  (let ((flushed (if (>= (length cur-run) min-run) acc (append cur-run acc))))
+                    (loop (cdr rest) (list item) v flushed))))))))
+
+(define (chain-tesouro-selic-with-cdi rows cdi-rows)
+  "Prepend pre-issuance dates scaled smoothly from CDI so Tesouro Selic matches long CDI history."
+  (if (or (null? rows) (null? cdi-rows))
+      rows
+      (let* ((first-iso (caar rows))
+             (first-pu (exact->inexact (cdar rows)))
+             (first-dn (iso-date->day-num first-iso))
+             (sorted-cdi (filter (lambda (r) (iso-date->day-num (car r))) cdi-rows)))
+        (if (or (<= first-pu 0.0) (null? sorted-cdi))
+            rows
+            (let loop-cum ((rs sorted-cdi) (f 1.0) (bond-f #f) (pre-rev '()))
+              (if (null? rs)
+                  (if (and bond-f (> bond-f 0.0) (pair? pre-rev))
+                      (let ((scaled (map (lambda (p)
+                                           (cons (car p) (* first-pu (/ (cdr p) bond-f))))
+                                         (reverse pre-rev))))
+                        (append scaled rows))
+                      rows)
+                  (let* ((d-iso (caar rs))
+                         (dn (iso-date->day-num d-iso))
+                         (nf (* f (+ 1.0 (/ (exact->inexact (cdar rs)) 100.0)))))
+                    (if (and first-dn (<= dn first-dn))
+                        (loop-cum (cdr rs) nf nf
+                                  (if (string<? d-iso first-iso)
+                                      (cons (cons d-iso nf) pre-rev)
+                                      pre-rev))
+                        (loop-cum '() nf (or bond-f f) pre-rev)))))))))
+
+(define (gnc:compute-ticker-brl-price-series spec cache-dir date-isos target-curr-code
+                                             cdi-rows proxy-brl-cdi?)
+  (let* ((target-up (string-upcase (or target-curr-code "BRL")))
+         (max-stale 15)
+         (day-nums (map iso-date->day-num date-isos)))
+    (cond
+     ((eq? spec 'brl-cash)
+      (if (and proxy-brl-cdi? (string=? target-up "BRL") (pair? cdi-rows))
+          (let* ((sorted-cdi (map (lambda (r) (list (iso-date->day-num (car r)) (car r) (exact->inexact (cdr r))))
+                                  (filter (lambda (r) (iso-date->day-num (car r))) cdi-rows)))
+                 (first-day (if (pair? sorted-cdi) (caar sorted-cdi) #f))
+                 (last-day (if (pair? sorted-cdi) (car (last sorted-cdi)) #f)))
+            (if (not first-day)
+                #f
+                (let loop ((ds day-nums) (rs sorted-cdi) (factor 1.0) (acc '()))
+                  (if (null? ds)
+                      (list->vector (reverse acc))
+                      (let ((dn (car ds)))
+                        (let inner ((rs rs) (f factor))
+                          (if (and (pair? rs) dn (<= (caar rs) dn))
+                              (inner (cdr rs) (* f (+ 1.0 (/ (caddar rs) 100.0))))
+                              (let ((ok? (and dn first-day last-day
+                                              (>= dn first-day)
+                                              (<= (- dn last-day) max-stale))))
+                                (loop (cdr ds) rs f (cons (if ok? f #f) acc))))))))))
+          #f))
+     ((not (string? spec)) #f)
+     (else
+      (let* ((key (gnc:benchmark-spec->key spec))
+             (cache-path (and key (string-append cache-dir "/" key ".csv")))
+             (meta (if cache-path
+                       (gnc:read-benchmark-cache-meta cache-path)
+                       '((rows . ()))))
+             (raw-rows (or (assoc-ref meta 'rows) '()))
+             (cleaned-rows (if (string-prefix? "YAHOO:" spec)
+                               (strip-frozen-yahoo-plateaus raw-rows 15)
+                               raw-rows))
+             (rows (if (and proxy-brl-cdi?
+                            (string=? target-up "BRL")
+                            (string-prefix? "TESOURO:" spec)
+                            (string-contains (ascii-fold-lower spec) "tesouro selic"))
+                       (chain-tesouro-selic-with-cdi cleaned-rows cdi-rows)
+                       cleaned-rows)))
+        (if (null? rows)
+            #f
+            (let* ((pvec (rows->day-vector rows))
+                   (native-curr
+                    (cond
+                     ((string-prefix? "FX:" spec) target-up)
+                     ((string-prefix? "TESOURO:" spec) "BRL")
+                     ((assoc-ref meta 'currency) => string-upcase)
+                     (else (infer-yahoo-currency-fallback spec target-up))))
+                   (fx-vec
+                    (if (string=? native-curr target-up)
+                        #f
+                        (let* ((fx-key (gnc:benchmark-spec->key
+                                        (string-append "FX:" native-curr ":" target-up)))
+                               (fx-meta (gnc:read-benchmark-cache-meta
+                                         (string-append cache-dir "/" fx-key ".csv")))
+                               (fx-rows (or (assoc-ref fx-meta 'rows) '())))
+                          (if (null? fx-rows) #f (rows->day-vector fx-rows))))))
+              (if (and (not (string=? native-curr target-up)) (not fx-vec))
+                  #f
+                  (list->vector
+                   (map (lambda (dn)
+                          (let ((p (lookup-day-vec-at-or-before pvec dn max-stale)))
+                            (and p
+                                 (if fx-vec
+                                     (let ((fx (lookup-day-vec-at-or-before fx-vec dn max-stale)))
+                                       (and fx (* p fx)))
+                                     p))))
+                        day-nums))))))))))
+
+(define (gnc:stitch-macro-twr-with-backfill gnc-twr gnc-active constituent-entries
+                                            date-isos cache-dir target-curr-code
+                                            cdi-rows proxy-brl-cdi?)
+  (let* ((t-len (length date-isos))
+         (p-len (max 0 (- t-len 1))))
+    (if (< t-len 2)
+        (values gnc-twr gnc-active
+                '((gncPeriods . 0) (backfillPeriods . 0) (usedCdiProxy . #f)
+                  (specsUsed . ()) (earliestDate . #f)))
+        (let* ((gnc-tvec (and gnc-twr (list->vector gnc-twr)))
+               (gnc-avec (and gnc-active (list->vector gnc-active)))
+               (const-ret-entries
+                (filter-map
+                 (lambda (entry)
+                   (let* ((spec (car entry))
+                          (w (exact->inexact (cdr entry)))
+                          (pvec (and (> w 0.0)
+                                     (gnc:compute-ticker-brl-price-series
+                                      spec cache-dir date-isos target-curr-code
+                                      cdi-rows proxy-brl-cdi?))))
+                     (if (not pvec)
+                         #f
+                         (let ((rvec (make-vector p-len #f))
+                               (any-r? #f))
+                           (let loop ((p 0))
+                             (when (< p p-len)
+                               (let ((p0 (vector-ref pvec p))
+                                     (p1 (vector-ref pvec (1+ p))))
+                                 (when (and (number? p0) (number? p1) (> p0 0.0) (> p1 0.0))
+                                   (vector-set! rvec p (- (/ p1 p0) 1.0))
+                                   (set! any-r? #t)))
+                               (loop (1+ p))))
+                           (and any-r? (list spec w rvec))))))
+                 constituent-entries))
+               (period-ret (make-vector p-len #f))
+               (period-src (make-vector p-len #f))
+               (specs-used '())
+               (used-cdi? #f))
+          (let loop-p ((p 0))
+            (when (< p p-len)
+              (let ((gnc-ok? (and gnc-tvec gnc-avec
+                                  (vector-ref gnc-avec p)
+                                  (vector-ref gnc-avec (1+ p)))))
+                (if gnc-ok?
+                    (let* ((prev (+ 1.0 (exact->inexact (vector-ref gnc-tvec p))))
+                           (curr (+ 1.0 (exact->inexact (vector-ref gnc-tvec (1+ p)))))
+                           (r (if (> prev 1e-9) (- (/ curr prev) 1.0) 0.0)))
+                      (vector-set! period-ret p r)
+                      (vector-set! period-src p 'gnc))
+                    (let ((w-sum 0.0)
+                          (wr-sum 0.0))
+                      (for-each
+                       (lambda (ce)
+                         (let* ((spec (list-ref ce 0))
+                                (w (list-ref ce 1))
+                                (r (vector-ref (list-ref ce 2) p)))
+                           (when (number? r)
+                             (set! w-sum (+ w-sum w))
+                             (set! wr-sum (+ wr-sum (* w r)))
+                             (if (eq? spec 'brl-cash)
+                                 (set! used-cdi? #t)
+                                 (unless (member spec specs-used)
+                                   (set! specs-used (cons spec specs-used)))))))
+                       const-ret-entries)
+                      (when (> w-sum 1e-12)
+                        (vector-set! period-ret p (/ wr-sum w-sum))
+                        (vector-set! period-src p 'backfill)))))
+              (loop-p (1+ p))))
+
+          ;; Find contiguous trailing active block ending at latest active period.
+          (let ((last-p (let find-last ((p (- p-len 1)))
+                          (cond ((< p 0) #f)
+                                ((vector-ref period-src p) p)
+                                (else (find-last (- p 1)))))))
+            (if (not last-p)
+                (values gnc-twr gnc-active
+                        '((gncPeriods . 0) (backfillPeriods . 0) (usedCdiProxy . #f)
+                          (specsUsed . ()) (earliestDate . #f)))
+                (let* ((first-p
+                        (let find-first ((p last-p))
+                          (if (and (>= (- p 1) 0) (vector-ref period-src (- p 1)))
+                              (find-first (- p 1))
+                              p)))
+                       (twr-vec (make-vector t-len 0.0))
+                       (act-vec (make-vector t-len #f))
+                       (gnc-cnt 0)
+                       (bf-cnt 0))
+                  (vector-set! act-vec first-p #t)
+                  (let loop-build ((p 0) (factor 1.0))
+                    (when (< p p-len)
+                      (let* ((in-run? (and (>= p first-p) (<= p last-p)))
+                             (r (if in-run? (vector-ref period-ret p) 0.0))
+                             (nf (* factor (+ 1.0 r))))
+                        (when in-run?
+                          (vector-set! act-vec (1+ p) #t)
+                          (if (eq? (vector-ref period-src p) 'gnc)
+                              (set! gnc-cnt (1+ gnc-cnt))
+                              (set! bf-cnt (1+ bf-cnt))))
+                        (vector-set! twr-vec (1+ p) (- nf 1.0))
+                        (loop-build (1+ p) nf))))
+                  (values (vector->list twr-vec)
+                          (vector->list act-vec)
+                          `((gncPeriods . ,gnc-cnt)
+                            (backfillPeriods . ,bf-cnt)
+                            (usedCdiProxy . ,used-cdi?)
+                            (specsUsed . ,(reverse specs-used))
+                            (earliestDate . ,(list-ref date-isos first-p)))))))))))

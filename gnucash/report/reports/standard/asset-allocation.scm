@@ -64,6 +64,8 @@
 (define optname-opt-fallback-rf (N_ "Fallback Risk-Free Rate (% p.a.)"))
 (define optname-opt-cov-estimator (N_ "Covariance estimator"))
 (define optname-opt-bl-view-weight (N_ "Black-Litterman Historical Weight (%)"))
+(define optname-opt-history-lookback (N_ "History Lookback"))
+(define optname-opt-proxy-brl-cdi (N_ "Proxy BRL cash/fixed accounts with CDI"))
 
 (define *cdi-fetch-status* (make-hash-table))
 
@@ -226,6 +228,23 @@
       "e" (N_ "Blend weight (%) given to historical returns vs your Target Allocation equilibrium prior in the Black-Litterman strategy (0% = pure target prior, 100% = pure historical).")
       35.0 0.0 100.0 5.0)
 
+    (gnc-register-multichoice-option options
+      pagename-optimization optname-opt-history-lookback
+      "f" (N_ "Historical lookback horizon used for portfolio optimization. Extends short GnuCash account histories using cached underlying ticker and Tesouro Direto histories (converted to Report Currency).")
+      "auto-10y"
+      (list
+       (vector 'auto-10y (G_ "Auto (10Y -> 5Y -> 3Y -> 1Y fallback)"))
+       (vector '10y (G_ "10 Years"))
+       (vector '5y (G_ "5 Years"))
+       (vector '3y (G_ "3 Years"))
+       (vector '1y (G_ "1 Year"))
+       (vector 'report-period (G_ "Report Date Interval Only"))))
+
+    (gnc-register-simple-boolean-option options
+      pagename-optimization optname-opt-proxy-brl-cdi
+      "g" (N_ "When extending BRL cash/bank accounts without a market ticker beyond their GnuCash history, proxy their historical return using cached CDI.")
+      #t)
+
     ;; General tab
     (gnc:options-add-date-interval!
      options gnc:pagename-general
@@ -328,6 +347,24 @@
     (set-tm:hour bdt 12)
     (set-tm:isdst bdt -1)
     (gnc-mktime bdt)))
+
+(define (subtract-years-time64 t64 years)
+  (let* ((bdt (gnc-localtime t64))
+         (yr (+ (tm:year bdt) 1900))
+         (mon (+ (tm:mon bdt) 1))
+         (day (tm:mday bdt))
+         (target-yr (- yr years))
+         (clamped-day (if (and (= mon 2) (= day 29)) 28 day)))
+    (gnc:time64-start-day-time (gnc-dmy2time64 clamped-day mon target-yr))))
+
+(define (iso-date->start-time64 d-iso)
+  (and (string? d-iso)
+       (>= (string-length d-iso) 10)
+       (let ((y (string->number (substring d-iso 0 4)))
+             (m (string->number (substring d-iso 5 7)))
+             (d (string->number (substring d-iso 8 10))))
+         (and (integer? y) (integer? m) (integer? d)
+              (gnc:time64-start-day-time (gnc-dmy2time64 d m y))))))
 
 (define (parse-percent-number str)
   (let ((normalized
@@ -1904,6 +1941,7 @@
                                      (optMax . ,(or (list-ref m 3) #f))))
                                  (or macro-specs '()))))
             (names . ,names-vec)
+            (numPeriods . ,(assoc-ref opt-result 'numPeriods))
             (periodsPerYear . ,(assoc-ref opt-result 'periodsPerYear))
             (rfSource . ,(assoc-ref opt-result 'rfSource))
             (rfAnnual . ,(assoc-ref opt-result 'rfAnnual))
@@ -2025,8 +2063,9 @@
            "  return out;\n"
            "}\n"
            "function uniformW(k) { var w = new Array(k); for (var i = 0; i < k; i++) w[i] = 1.0 / k; return w; }\n"
-           "function pgdMin(objGrad, w0, lo, hi, maxIters, initStep) {\n"
-           "  var w = projectCappedSimplex(w0, lo, hi), step = initStep;\n"
+           "function covDiagMin(m) { var mn = null; for (var i = 0; i < m.length; i++) { var d = Math.max(1e-12, m[i][i]); if (mn === null || d < mn) mn = d; } return Math.max(1e-12, mn || 1e-12); }\n"
+           "function pgdMin(objGrad, w0, lo, hi, maxIters, initStep, maxStepOpt) {\n"
+           "  var w = projectCappedSimplex(w0, lo, hi), step = initStep, maxS = maxStepOpt || (initStep * 64.0);\n"
            "  for (var it = 0; it < maxIters; it++) {\n"
            "    var res = objGrad(w), f = res.f, grad = res.grad;\n"
            "    if (vecL2(grad) < 1e-15) break;\n"
@@ -2039,7 +2078,7 @@
            "        var diff = vecLinfDiff(cand, w);\n"
            "        w = cand; accepted = true;\n"
            "        if (diff < 1e-10) return w;\n"
-           "        step = Math.min(initStep * 8.0, alpha * 1.25);\n"
+           "        step = Math.min(maxS, alpha * 1.5);\n"
            "        break;\n"
            "      }\n"
            "      alpha *= 0.5;\n"
@@ -2051,12 +2090,12 @@
            "function optMinVariance(covRaw, lo, hi) {\n"
            "  var cov = regularizeCov(covRaw), tr = Math.max(1e-12, matTrace(cov));\n"
            "  return pgdMin(function(w) { var gw = matVecMul(cov, w); return { f: 0.5 * vecDot(w, gw), grad: gw }; },\n"
-           "                uniformW(cov.length), lo, hi, 800, 2.0 / tr);\n"
+           "                uniformW(cov.length), lo, hi, 800, 2.0 / tr, 2.0 / covDiagMin(cov));\n"
            "}\n"
            "function optGamma(mu, covRaw, gamma, lo, hi) {\n"
            "  var cov = regularizeCov(covRaw), tr = Math.max(1e-12, matTrace(cov));\n"
            "  return pgdMin(function(w) { var sw = matVecMul(cov, w); return { f: 0.5 * vecDot(w, sw) - gamma * vecDot(mu, w), grad: vecAddScaled(sw, -gamma, mu) }; },\n"
-           "                uniformW(cov.length), lo, hi, 800, 2.0 / tr);\n"
+           "                uniformW(cov.length), lo, hi, 800, 2.0 / tr, 2.0 / covDiagMin(cov));\n"
            "}\n"
            "function optRatioMax(a, covRaw, lo, hi) {\n"
            "  var cov = regularizeCov(covRaw), k = cov.length;\n"
@@ -3306,106 +3345,278 @@
       js-script
       "</script>\n"))))
 
+(define (lookback-option->years sym)
+  (case sym
+    ((auto-10y 10y) 10)
+    ((5y) 5)
+    ((3y) 3)
+    ((1y) 1)
+    (else #f)))
+
+(define (collect-macro-constituents macro-node target-curr-code acct-end-val acct->direct)
+  (let* ((accts (macro-universe-accts macro-node))
+         (raw-entries
+          (filter-map
+           (lambda (a)
+             (let* ((comm (xaccAccountGetCommodity a))
+                    (spec (and comm (gnc:commodity->history-spec comm target-curr-code))))
+               (and spec
+                    (list spec
+                          (max 0.0 (acct-end-val a))
+                          (max 0.0 (or (hash-ref acct->direct a) 0.0))))))
+           accts)))
+    (if (null? raw-entries)
+        '()
+        (let* ((val-sum (fold + 0.0 (map cadr raw-entries)))
+               (tgt-sum (fold + 0.0 (map caddr raw-entries)))
+               (grouped (make-hash-table))
+               (order '()))
+          (for-each
+           (lambda (item)
+             (let* ((spec (car item))
+                    (w (cond ((> val-sum 1e-6) (cadr item))
+                             ((> tgt-sum 1e-6) (caddr item))
+                             (else 1.0))))
+               (when (> w 0.0)
+                 (unless (hash-ref grouped spec)
+                   (set! order (cons spec order)))
+                 (hash-set! grouped spec (+ (or (hash-ref grouped spec) 0.0) w)))))
+           raw-entries)
+          (map (lambda (s) (cons s (hash-ref grouped s)))
+               (reverse order))))))
+
+(define (extend-opt-dates-list dates-list interval start-t64 to-t64)
+  (if (or (null? dates-list) (>= start-t64 (car dates-list)))
+      dates-list
+      (let* ((opt-interval (if (memq interval '(DayDelta WeekDelta TwoWeekDelta))
+                               'MonthDelta
+                               interval))
+             (raw (dedupe-sorted-numbers
+                   (map gnc:time64-end-day-time
+                        (gnc:make-date-list
+                         (time64-midday start-t64)
+                         (time64-midday to-t64)
+                         (gnc:deltasym-to-delta opt-interval)))))
+             (with-end (cond
+                        ((null? raw) (list start-t64 to-t64))
+                        ((< (last raw) to-t64) (append raw (list to-t64)))
+                        (else raw))))
+        (if (< (length with-end) (length dates-list))
+            dates-list
+            with-end))))
+
 (define (compute-macro-optimization-context root active-macro-nodes dates-list
                                             report-currency exchange-fn
                                             opt-min-w-pct opt-max-w-pct
                                             opt-fallback-rf-pct
-                                            opt-cov-estimator opt-bl-view-pct)
+                                            opt-cov-estimator opt-bl-view-pct
+                                            opt-history-lookback opt-proxy-brl-cdi?
+                                            interval acct-end-val acct->direct)
   (if (< (length active-macro-nodes) 2)
       `((result . ((ok . #f)
                    (reason . insufficient-macros)
                    (message . ,(G_ "Configure at least 2 macro classes to compute portfolio optimization strategies."))))
         (excludedMacros . ())
         (cdiNeedsFetch . #f)
+        (historyNeedsFetch . #f)
         (cacheDir . "")
         (fromIso . "")
         (toIso . "")
+        (fetchStartIso . "")
+        (optFromIso . "")
+        (optToIso . "")
+        (targetCurrency . "BRL")
+        (fetchSpecs . ("CDI"))
+        (macroProvenance . ())
         (macrosTargetSum . 0.0)
         (macrosActualSum . 0.0))
-      (let* ((return-accts
-              (if root
-                  (filter (lambda (a)
-                            (memv (xaccAccountGetType a)
-                                  (list ACCT-TYPE-INCOME ACCT-TYPE-EXPENSE)))
-                          (gnc-account-get-descendants root))
-                  '()))
-             (return-acct-set (let ((h (make-hash-table)))
-                                (for-each (cut hash-set! h <> #t) return-accts)
-                                h))
-             (included '())
-             (excluded '()))
-        (for-each
-         (lambda (m)
-           (call-with-values
-               (lambda ()
-                 (gnc:compute-account-set-twr-series
-                  (macro-universe-accts m) dates-list report-currency
-                  exchange-fn return-acct-set))
-             (lambda (twr act)
-               (if twr
-                   (set! included (cons (list m twr act) included))
-                   (set! excluded (cons (macro-name m) excluded))))))
-         active-macro-nodes)
-        (set! included (reverse included))
-        (set! excluded (reverse excluded))
-        (let* ((iso-date (qof-date-format-get-string QOF-DATE-FORMAT-ISO))
-               (date-isos (map (cut gnc-print-time64 <> iso-date) dates-list))
-               (from-iso (car date-isos))
-               (to-iso (last date-isos))
-               (today-iso (gnc-print-time64 (gnc:get-today) iso-date))
-               (cache-dir (gnc:benchmark-cache-dir))
-               (cdi-path (string-append cache-dir "/CDI.csv"))
-               (cached (gnc:read-benchmark-cache cdi-path))
-               (f-start (car cached))
-               (f-end (cadr cached))
-               (rows (caddr cached))
-               (cdi-needs-fetch?
-                (gnc:benchmark-needs-fetch? f-start f-end from-iso to-iso today-iso))
-               (cdi-series (gnc:compute-cdi-return-series rows date-isos))
-               (inc-macros (map car included))
-               (tgt-raw (map macro-effective inc-macros))
-               (act-raw (map macro-actual-pct inc-macros))
-               (tgt-sum (fold + 0.0 tgt-raw))
-               (act-sum (fold + 0.0 act-raw))
-               (n-inc (length inc-macros))
-               (unif (if (> n-inc 0) (/ 1.0 n-inc) 1.0))
-               (cur-tgt-norm
-                (if (> tgt-sum 1e-6)
-                    (map (lambda (v) (/ v tgt-sum)) tgt-raw)
-                    (make-list n-inc unif)))
-               (cur-act-norm
-                (if (> act-sum 1e-6)
-                    (map (lambda (v) (/ v act-sum)) act-raw)
-                    (make-list n-inc unif)))
-               (min-w-list
-                (map (lambda (m)
-                       (/ (or (macro-opt-min m) opt-min-w-pct) 100.0))
-                     inc-macros))
-               (max-w-list
-                (map (lambda (m)
-                       (/ (or (macro-opt-max m) opt-max-w-pct) 100.0))
-                     inc-macros))
-               (res (gnc:portfolio-optimize-macro-classes
-                     (map macro-name inc-macros)
-                     (map cadr included)
-                     (map caddr included)
-                     dates-list
-                     cdi-series
-                     (/ opt-fallback-rf-pct 100.0)
-                     min-w-list
-                     max-w-list
-                     cur-tgt-norm
-                     cur-act-norm
-                     #:cov-estimator opt-cov-estimator
-                     #:bl-view-weight (/ opt-bl-view-pct 100.0))))
-          `((result . ,res)
-            (excludedMacros . ,excluded)
-            (cdiNeedsFetch . ,cdi-needs-fetch?)
-            (cacheDir . ,cache-dir)
-            (fromIso . ,from-iso)
-            (toIso . ,to-iso)
-            (macrosTargetSum . ,tgt-sum)
-            (macrosActualSum . ,act-sum))))))
+      (let* ((iso-date (qof-date-format-get-string QOF-DATE-FORMAT-ISO))
+             (target-curr-code (string-upcase (or (gnc-commodity-get-mnemonic report-currency) "BRL")))
+             (lookback-years (lookback-option->years opt-history-lookback))
+             (rep-from-t64 (car dates-list))
+             (rep-to-t64 (last dates-list))
+             (rep-from-iso (gnc-print-time64 rep-from-t64 iso-date))
+             (rep-to-iso (gnc-print-time64 rep-to-t64 iso-date))
+             (today-iso (gnc-print-time64 (gnc:get-today) iso-date))
+             (fetch-start-t64 (if lookback-years
+                                  (min rep-from-t64 (subtract-years-time64 rep-to-t64 lookback-years))
+                                  rep-from-t64))
+             (fetch-start-iso (gnc-print-time64 fetch-start-t64 iso-date))
+             (cache-dir (gnc:benchmark-cache-dir))
+             (cdi-path (string-append cache-dir "/CDI.csv"))
+             (cdi-meta (gnc:read-benchmark-cache-meta cdi-path))
+             (cdi-f-start (assoc-ref cdi-meta 'fetchedStart))
+             (cdi-f-end (assoc-ref cdi-meta 'fetchedEnd))
+             (cdi-rows (or (assoc-ref cdi-meta 'rows) '()))
+             (cdi-needs-fetch?
+              (gnc:benchmark-needs-fetch? cdi-f-start cdi-f-end
+                                          (if lookback-years fetch-start-iso rep-from-iso)
+                                          rep-to-iso today-iso))
+             (macro-constituents-map
+              (map (lambda (m)
+                     (cons m (collect-macro-constituents m target-curr-code acct-end-val acct->direct)))
+                   active-macro-nodes))
+             (market-specs
+              (delete-duplicates
+               (filter string?
+                       (append-map (lambda (p) (map car (cdr p)))
+                                   macro-constituents-map))
+               string=?))
+             (fetch-specs (cons "CDI" market-specs))
+             (history-needs-fetch? cdi-needs-fetch?)
+             (earliest-market-iso #f))
+        (when lookback-years
+          (for-each
+           (lambda (spec)
+             (let* ((key (gnc:benchmark-spec->key spec))
+                    (meta (if key
+                              (gnc:read-benchmark-cache-meta (string-append cache-dir "/" key ".csv"))
+                              '((rows . ()))))
+                    (f-start (assoc-ref meta 'fetchedStart))
+                    (f-end (assoc-ref meta 'fetchedEnd))
+                    (rows (or (assoc-ref meta 'rows) '()))
+                    (earliest (or (assoc-ref meta 'earliestAvailable)
+                                  (and (pair? rows) (caar rows)))))
+               (when (gnc:benchmark-needs-fetch? f-start f-end fetch-start-iso rep-to-iso today-iso)
+                 (set! history-needs-fetch? #t))
+               (when (and (string? earliest) (pair? rows))
+                 (when (or (not earliest-market-iso) (string<? earliest earliest-market-iso))
+                   (set! earliest-market-iso earliest)))
+               ;; Check FX cache when a cached Yahoo ticker uses a foreign currency.
+               (when (and (string-prefix? "YAHOO:" spec) (assoc-ref meta 'currency))
+                 (let ((nc (string-upcase (assoc-ref meta 'currency))))
+                   (unless (string=? nc target-curr-code)
+                     (let* ((fx-spec (string-append "FX:" nc ":" target-curr-code))
+                            (fx-key (gnc:benchmark-spec->key fx-spec))
+                            (fx-meta (gnc:read-benchmark-cache-meta
+                                      (string-append cache-dir "/" fx-key ".csv"))))
+                       (when (gnc:benchmark-needs-fetch?
+                              (assoc-ref fx-meta 'fetchedStart)
+                              (assoc-ref fx-meta 'fetchedEnd)
+                              fetch-start-iso rep-to-iso today-iso)
+                         (set! history-needs-fetch? #t))))))))
+           market-specs))
+
+        (let* ((use-extended? (and lookback-years
+                                   earliest-market-iso
+                                   (string<? earliest-market-iso rep-from-iso)))
+               (opt-start-t64
+                (if use-extended?
+                    (max fetch-start-t64
+                         (min rep-from-t64
+                              (or (iso-date->start-time64 earliest-market-iso) fetch-start-t64)))
+                    rep-from-t64))
+               (opt-dates-list
+                (if (and use-extended? (< opt-start-t64 rep-from-t64))
+                    (extend-opt-dates-list dates-list interval opt-start-t64 rep-to-t64)
+                    dates-list))
+               (opt-date-isos (map (cut gnc-print-time64 <> iso-date) opt-dates-list))
+               (opt-from-iso (car opt-date-isos))
+               (opt-to-iso (last opt-date-isos))
+               (return-accts
+                (if root
+                    (filter (lambda (a)
+                              (memv (xaccAccountGetType a)
+                                    (list ACCT-TYPE-INCOME ACCT-TYPE-EXPENSE)))
+                            (gnc-account-get-descendants root))
+                    '()))
+               (return-acct-set (let ((h (make-hash-table)))
+                                  (for-each (cut hash-set! h <> #t) return-accts)
+                                  h))
+               (included '())
+               (excluded '())
+               (prov-list '()))
+          (for-each
+           (lambda (pair)
+             (let* ((m (car pair))
+                    (const-entries (cdr pair)))
+               (call-with-values
+                   (lambda ()
+                     (gnc:compute-account-set-twr-series
+                      (macro-universe-accts m) opt-dates-list report-currency
+                      exchange-fn return-acct-set))
+                 (lambda (gnc-twr gnc-act)
+                   (if (and lookback-years (pair? const-entries))
+                       (call-with-values
+                           (lambda ()
+                             (gnc:stitch-macro-twr-with-backfill
+                              gnc-twr gnc-act const-entries opt-date-isos
+                              cache-dir target-curr-code cdi-rows opt-proxy-brl-cdi?))
+                         (lambda (st-twr st-act prov)
+                           (let ((tot-p (+ (assoc-ref prov 'gncPeriods)
+                                           (assoc-ref prov 'backfillPeriods))))
+                             (set! prov-list (cons (cons (macro-name m) prov) prov-list))
+                             (if (and st-twr (>= tot-p 2))
+                                 (set! included (cons (list m st-twr st-act) included))
+                                 (set! excluded (cons (macro-name m) excluded))))))
+                       (begin
+                         (set! prov-list
+                           (cons (cons (macro-name m)
+                                       `((gncPeriods . ,(if gnc-twr (- (length opt-dates-list) 1) 0))
+                                         (backfillPeriods . 0)
+                                         (usedCdiProxy . #f)
+                                         (specsUsed . ())
+                                         (earliestDate . ,opt-from-iso)))
+                                 prov-list))
+                         (if gnc-twr
+                             (set! included (cons (list m gnc-twr gnc-act) included))
+                             (set! excluded (cons (macro-name m) excluded)))))))))
+           macro-constituents-map)
+          (set! included (reverse included))
+          (set! excluded (reverse excluded))
+          (set! prov-list (reverse prov-list))
+          (let* ((cdi-series (gnc:compute-cdi-return-series cdi-rows opt-date-isos))
+                 (inc-macros (map car included))
+                 (tgt-raw (map macro-effective inc-macros))
+                 (act-raw (map macro-actual-pct inc-macros))
+                 (tgt-sum (fold + 0.0 tgt-raw))
+                 (act-sum (fold + 0.0 act-raw))
+                 (n-inc (length inc-macros))
+                 (unif (if (> n-inc 0) (/ 1.0 n-inc) 1.0))
+                 (cur-tgt-norm
+                  (if (> tgt-sum 1e-6)
+                      (map (lambda (v) (/ v tgt-sum)) tgt-raw)
+                      (make-list n-inc unif)))
+                 (cur-act-norm
+                  (if (> act-sum 1e-6)
+                      (map (lambda (v) (/ v act-sum)) act-raw)
+                      (make-list n-inc unif)))
+                 (min-w-list
+                  (map (lambda (m)
+                         (/ (or (macro-opt-min m) opt-min-w-pct) 100.0))
+                       inc-macros))
+                 (max-w-list
+                  (map (lambda (m)
+                         (/ (or (macro-opt-max m) opt-max-w-pct) 100.0))
+                       inc-macros))
+                 (res (gnc:portfolio-optimize-macro-classes
+                       (map macro-name inc-macros)
+                       (map cadr included)
+                       (map caddr included)
+                       opt-dates-list
+                       cdi-series
+                       (/ opt-fallback-rf-pct 100.0)
+                       min-w-list
+                       max-w-list
+                       cur-tgt-norm
+                       cur-act-norm
+                       #:cov-estimator opt-cov-estimator
+                       #:bl-view-weight (/ opt-bl-view-pct 100.0))))
+            `((result . ,res)
+              (excludedMacros . ,excluded)
+              (cdiNeedsFetch . ,cdi-needs-fetch?)
+              (historyNeedsFetch . ,history-needs-fetch?)
+              (cacheDir . ,cache-dir)
+              (fromIso . ,rep-from-iso)
+              (toIso . ,rep-to-iso)
+              (fetchStartIso . ,fetch-start-iso)
+              (optFromIso . ,opt-from-iso)
+              (optToIso . ,opt-to-iso)
+              (targetCurrency . ,target-curr-code)
+              (fetchSpecs . ,fetch-specs)
+              (macroProvenance . ,prov-list)
+              (macrosTargetSum . ,tgt-sum)
+              (macrosActualSum . ,act-sum)))))))
 
 (define (asset-allocation-renderer report-obj export-type)
 
@@ -3447,6 +3658,8 @@
          (opt-fallback-rf-pct (get-option pagename-optimization optname-opt-fallback-rf))
          (opt-cov-estimator (get-option pagename-optimization optname-opt-cov-estimator))
          (opt-bl-view-pct (get-option pagename-optimization optname-opt-bl-view-weight))
+         (opt-history-lookback (get-option pagename-optimization optname-opt-history-lookback))
+         (opt-proxy-brl-cdi? (get-option pagename-optimization optname-opt-proxy-brl-cdi))
          (chart-filter-mode (get-option gnc:pagename-display optname-chart-filter-mode))
          (chart-top-n (get-option gnc:pagename-display optname-chart-top-n))
          (chart-min-pct (get-option gnc:pagename-display optname-chart-min-pct))
@@ -3786,6 +3999,10 @@
                                         (length chart-candidates)
                                         chart-min-pct))
                                (else #f))))
+                       (acct-end-val
+                        (lambda (acct)
+                          (let ((series (hash-ref acct->val-series acct)))
+                            (if series (last series) 0.0))))
                        (opt-ctx
                         (and (or show-optimization? show-contribution? show-drift-series?)
                              (pair? active-macro-nodes)
@@ -3793,12 +4010,10 @@
                               root active-macro-nodes dates-list
                               report-currency exchange-fn
                               opt-min-w-pct opt-max-w-pct opt-fallback-rf-pct
-                              opt-cov-estimator opt-bl-view-pct)))
+                              opt-cov-estimator opt-bl-view-pct
+                              opt-history-lookback opt-proxy-brl-cdi?
+                              interval acct-end-val acct->direct)))
                        (opt-res (and opt-ctx (assoc-ref opt-ctx 'result)))
-                       (acct-end-val
-                        (lambda (acct)
-                          (let ((series (hash-ref acct->val-series acct)))
-                            (if series (last series) 0.0))))
                        (macro-tree-data
                         (build-macro-alloc-tree-data
                          active-macro-nodes acct->direct acct->eff-macro
@@ -3881,9 +4096,20 @@
                       (gnc:html-markup "h3" (G_ "Macro Class Portfolio Optimization"))))
                     (let* ((excluded-macros (assoc-ref opt-ctx 'excludedMacros))
                            (cdi-needs-fetch? (assoc-ref opt-ctx 'cdiNeedsFetch))
+                           (history-needs-fetch? (assoc-ref opt-ctx 'historyNeedsFetch))
                            (cache-dir (assoc-ref opt-ctx 'cacheDir))
                            (from-iso (assoc-ref opt-ctx 'fromIso))
                            (to-iso (assoc-ref opt-ctx 'toIso))
+                           (fetch-start-iso (or (assoc-ref opt-ctx 'fetchStartIso) from-iso))
+                           (opt-from-iso (or (assoc-ref opt-ctx 'optFromIso) from-iso))
+                           (opt-to-iso (or (assoc-ref opt-ctx 'optToIso) to-iso))
+                           (target-curr (or (assoc-ref opt-ctx 'targetCurrency) "BRL"))
+                           (fetch-specs (or (assoc-ref opt-ctx 'fetchSpecs) '("CDI")))
+                           (macro-prov (or (assoc-ref opt-ctx 'macroProvenance) '()))
+                           (total-bf-periods
+                            (fold (lambda (p acc)
+                                    (+ acc (or (assoc-ref (cdr p) 'backfillPeriods) 0)))
+                                  0 macro-prov))
                            (macros-tgt-sum (assoc-ref opt-ctx 'macrosTargetSum))
                            (macros-act-sum (assoc-ref opt-ctx 'macrosActualSum)))
                       (when (and (not (eq? export-type 'csv))
@@ -3893,7 +4119,8 @@
                                  report-obj
                                  (lambda ()
                                    (let ((msg (gnc:run-benchmark-fetch
-                                               cache-dir from-iso to-iso '("CDI"))))
+                                               cache-dir fetch-start-iso to-iso fetch-specs
+                                               #:target-currency target-curr)))
                                      (hashv-set! *cdi-fetch-status*
                                                  (gnc:report-id report-obj)
                                                  msg)))))
@@ -3907,22 +4134,33 @@
                                           (sh-lam (or (assoc-ref opt-res 'shrinkageLambda) 0.0))
                                           (bl-vw (or (assoc-ref opt-res 'blViewWeight) 0.35)))
                                       (string-append
+                                       (format #f (G_ "Window: ~a..~a (~a, ~a periods)")
+                                               opt-from-iso opt-to-iso target-curr nper)
+                                       (if (> total-bf-periods 0)
+                                           (G_ " [extended via ticker cache]")
+                                           "")
+                                       " | "
                                        (if (equal? (assoc-ref opt-res 'rfSource) "cdi")
                                            (if cdi-needs-fetch?
-                                               (format #f (G_ "Risk-free rate: CDI (~,2f% p.a. over ~a periods; cache partially outdated)")
-                                                       rf-pct nper)
-                                               (format #f (G_ "Risk-free rate: CDI (~,2f% p.a. over ~a periods)")
-                                                       rf-pct nper))
-                                           (format #f (G_ "CDI cache unavailable — using fallback Rf = ~,2f% p.a. over ~a periods")
-                                                   rf-pct nper))
+                                               (format #f (G_ "CDI: ~,2f% p.a. (cache partially outdated)")
+                                                       rf-pct)
+                                               (format #f (G_ "CDI: ~,2f% p.a.")
+                                                       rf-pct))
+                                           (format #f (G_ "Fallback Rf = ~,2f% p.a. (CDI cache unavailable)")
+                                                   rf-pct))
                                        (if (equal? cov-est "ledoit-wolf")
-                                           (format #f (G_ " | Cov: Ledoit-Wolf Shrinkage (lambda = ~,2f)") sh-lam)
-                                           (G_ " | Cov: Sample Covariance"))
-                                       (format #f (G_ " | BL Prior: ~,0f% Target / ~,0f% Historical")
-                                               (* 100.0 (- 1.0 bl-vw)) (* 100.0 bl-vw))))
-                                    (if cdi-needs-fetch?
-                                        (G_ "CDI cache missing or outdated for this period.")
-                                        (G_ "CDI cache up to date for this period."))))
+                                           (format #f (G_ " | Cov: Ledoit-Wolf (lambda = ~,2f)") sh-lam)
+                                           (G_ " | Cov: Sample"))
+                                       (format #f (G_ " | BL Prior: ~,0f% Target / ~,0f% Hist")
+                                               (* 100.0 (- 1.0 bl-vw)) (* 100.0 bl-vw))
+                                       (if history-needs-fetch?
+                                           (format #f (G_ " | Ticker/CDI cache incomplete for ~a..~a")
+                                                   fetch-start-iso to-iso)
+                                           "")))
+                                    (if history-needs-fetch?
+                                        (format #f (G_ "Market ticker / CDI cache missing or outdated for ~a..~a.")
+                                                fetch-start-iso to-iso)
+                                        (G_ "Market ticker / CDI cache up to date for this period."))))
                                (full-msg (if last-status
                                              (string-append last-status " — " rf-msg)
                                              rf-msg)))
@@ -3936,7 +4174,7 @@
                               "a"
                               (format #f "href=~s style='display:inline-block;padding:4px 10px;background:#0074D9;color:#ffffff;text-decoration:none;border-radius:3px;font-weight:bold;margin-right:10px;'"
                                       fetch-url)
-                              (G_ "Fetch / Update CDI"))
+                              (gnc:html-string-sanitize (G_ "Fetch / Update CDI & Market History")))
                              (gnc:html-markup/attr
                               "span" "style='color:#333333;'"
                               (gnc:html-string-sanitize full-msg)))))))
@@ -3958,6 +4196,35 @@
                                  (cur-actual (assoc-ref opt-res 'currentActual))
                                  (macro-stats (vector->list (assoc-ref opt-res 'macroStats)))
                                  (corr-mat (vector->list (assoc-ref opt-res 'corrMatrix))))
+                            (when (> total-bf-periods 0)
+                              (let ((prov-summary
+                                     (string-join
+                                      (map (lambda (p)
+                                             (let* ((mname (car p))
+                                                    (info (cdr p))
+                                                    (gp (or (assoc-ref info 'gncPeriods) 0))
+                                                    (bp (or (assoc-ref info 'backfillPeriods) 0))
+                                                    (cdi? (assoc-ref info 'usedCdiProxy))
+                                                    (specs (or (assoc-ref info 'specsUsed) '()))
+                                                    (src-parts
+                                                     (append
+                                                      (if (> gp 0) (list (format #f "~ap GnuCash" gp)) '())
+                                                      (if (> bp 0) (list (format #f "~ap ticker~a" bp
+                                                                                 (cond ((and (pair? specs) cdi?)
+                                                                                        (format #f " (~a+CDI)" (string-join specs "/")))
+                                                                                       ((pair? specs)
+                                                                                        (format #f " (~a)" (string-join specs "/")))
+                                                                                       (cdi? " (CDI)" )
+                                                                                       (else ""))))
+                                                          '()))))
+                                               (format #f "~a: ~a" mname
+                                                       (if (pair? src-parts) (string-join src-parts " + ") "—"))))
+                                           macro-prov)
+                                      "; ")))
+                                (set! notes
+                                  (cons (format #f (G_ "History backfill (~a): ~a.")
+                                                target-curr prov-summary)
+                                        notes))))
                             (when (pair? excluded-macros)
                               (set! notes
                                 (cons (format #f (G_ "Excluded macro classes without historical returns: ~a.")

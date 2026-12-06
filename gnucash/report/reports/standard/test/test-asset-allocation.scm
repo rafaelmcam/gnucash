@@ -54,6 +54,7 @@
   (contribution-allocator-test)
   (phase4-robust-opt-and-drift-test)
   (live-options-persistence-test)
+  (ticker-backfill-and-fx-optimization-test)
   (csv-export-test)
   (test-end "test-asset-allocation"))
 
@@ -2006,4 +2007,259 @@
                        (< (abs (- (vector-ref lo 1) 0.25)) 1e-6)
                        (< (abs (- (vector-ref hi 0) 0.75)) 1e-6)
                        (< (abs (- (vector-ref hi 1) 0.85)) 1e-6)))))))))
+    (teardown)))
+
+(define (write-test-csv path headers rows)
+  (call-with-output-file path
+    (lambda (port)
+      (for-each (lambda (h) (format port "~a\n" h)) headers)
+      (format port "date,value\n")
+      (for-each (lambda (r) (format port "~a,~,6f\n" (car r) (cdr r))) rows))))
+
+(define (make-monthly-isos start-yr start-mo count)
+  (let loop ((i 0) (yr start-yr) (mo start-mo) (acc '()))
+    (if (>= i count)
+        (reverse acc)
+        (let* ((d-iso (format #f "~4,'0d-~2,'0d-15" yr mo))
+               (next-mo (if (= mo 12) 1 (+ mo 1)))
+               (next-yr (if (= mo 12) (+ yr 1) yr)))
+          (loop (1+ i) next-yr next-mo (cons d-iso acc))))))
+
+(define (ticker-backfill-and-fx-optimization-test)
+  (test-group "Ticker historical backfill and FX BRL conversion"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (comm-table (gnc-commodity-table-get-table book))
+           (brl (gnc-commodity-table-lookup comm-table "CURRENCY" "BRL"))
+           (usd (gnc-commodity-table-lookup comm-table "CURRENCY" "USD"))
+           (vwra-comm (gnc-commodity-new book "VWRA.L" "ETF" "VWRA.L" "VWRA.L" 10000))
+           (ivvb-comm (gnc-commodity-new book "IVVB11" "B3" "IVVB11" "IVVB11" 10000))
+           (btc-comm (gnc-commodity-new book "BTC" "CRYPTO" "BTC" "BTC" 100000000))
+           (td-comm (gnc-commodity-new book "Tesouro IPCA+ 2045" "Tesouro Direto"
+                                       "Tesouro IPCA+ 2045" "Tesouro IPCA+ 2045" 10000))
+           (_ins (begin
+                   (gnc-commodity-table-insert comm-table vwra-comm)
+                   (gnc-commodity-table-insert comm-table ivvb-comm)
+                   (gnc-commodity-table-insert comm-table btc-comm)
+                   (gnc-commodity-table-insert comm-table td-comm)))
+           (prev-cache-dir (getenv "GNC_BENCHMARK_CACHE_DIR"))
+           (tmpdir (format #f "/tmp/gnc-aa-backfill-~a" (getpid))))
+      (test-equal "VWRA.L maps to YAHOO:VWRA.L"
+        "YAHOO:VWRA.L" (gnc:commodity->history-spec vwra-comm "BRL"))
+      (test-equal "B3 IVVB11 maps to YAHOO:IVVB11.SA"
+        "YAHOO:IVVB11.SA" (gnc:commodity->history-spec ivvb-comm "BRL"))
+      (test-equal "BTC maps to YAHOO:BTC-USD"
+        "YAHOO:BTC-USD" (gnc:commodity->history-spec btc-comm "BRL"))
+      (test-equal "Tesouro IPCA+ 2045 maps to TESOURO spec"
+        "TESOURO:Tesouro IPCA+ 2045|Tesouro IPCA+ 2045"
+        (gnc:commodity->history-spec td-comm "BRL"))
+      (test-equal "USD currency maps to FX:USD:BRL"
+        "FX:USD:BRL" (gnc:commodity->history-spec usd "BRL"))
+      (test-equal "BRL currency maps to 'brl-cash"
+        'brl-cash (gnc:commodity->history-spec brl "BRL"))
+
+      (false-if-exception (mkdir tmpdir))
+      (setenv "GNC_BENCHMARK_CACHE_DIR" tmpdir)
+
+      ;; Seed 5.5y IVVB11.SA (BRL), 3y VWRA.L (USD) + FX_USD_BRL, and 5.5y CDI
+      (let* ((dates-5y (make-monthly-isos 2021 1 66))
+             (dates-3y (make-monthly-isos 2023 7 36))
+             (ivvb-rows
+              (map (lambda (d i)
+                     (cons d (+ 200.0 (* i 2.5) (* 8.0 (sin (* 0.7 i))))))
+                   dates-5y (iota (length dates-5y))))
+             (vwra-rows
+              (map (lambda (d i)
+                     (cons d (+ 90.0 (* i 1.2) (* 3.0 (cos (* 0.5 i))))))
+                   dates-3y (iota (length dates-3y))))
+             (fx-rows
+              (map (lambda (d i)
+                     (cons d (+ 4.90 (* 0.02 i) (* 0.12 (sin (* 0.35 i))))))
+                   dates-3y (iota (length dates-3y))))
+             (cdi-rows
+              (map (lambda (d _i) (cons d 0.90))
+                   dates-5y (iota (length dates-5y)))))
+        (write-test-csv (string-append tmpdir "/YAHOO_IVVB11.SA.csv")
+                        '("# fetched: 2021-01-01..2026-06-15" "# currency: BRL" "# source: yahoo")
+                        ivvb-rows)
+        (write-test-csv (string-append tmpdir "/YAHOO_VWRA.L.csv")
+                        '("# fetched: 2023-07-01..2026-06-15" "# currency: USD" "# source: yahoo")
+                        vwra-rows)
+        (write-test-csv (string-append tmpdir "/FX_USD_BRL.csv")
+                        '("# fetched: 2023-07-01..2026-06-15" "# currency: BRL" "# source: yahoo_fx")
+                        fx-rows)
+        (write-test-csv (string-append tmpdir "/CDI.csv")
+                        '("# fetched: 2021-01-01..2026-06-15" "# currency: BRL" "# source: bcb_sgs_12")
+                        cdi-rows)
+
+        ;; Check BRL FX conversion and 15-day staleness cutoff
+        (let* ((converted (gnc:compute-ticker-brl-price-series
+                           "YAHOO:VWRA.L" tmpdir
+                           '("2023-07-20" "2023-08-20" "2026-08-30")
+                           "BRL" cdi-rows #t))
+               (p0 (* (cdar vwra-rows) (cdar fx-rows)))
+               (p1 (* (cdr (cadr vwra-rows)) (cdr (cadr fx-rows)))))
+          (test-assert "USD ETF converts cleanly to BRL via FX_USD_BRL"
+            (and (vector? converted)
+                 (< (abs (- (vector-ref converted 0) p0)) 1e-4)
+                 (< (abs (- (vector-ref converted 1) p1)) 1e-4)))
+          (test-assert "Stale date > 15 days after last cache row returns #f"
+            (not (vector-ref converted 2))))
+
+        ;; Build accounts with ONLY 2 months of GnuCash history (Apr..Jun 2026)
+        (let* ((accounts (env-create-account-structure-alist
+                          env
+                          (list "Root"
+                                (list (cons 'type ACCT-TYPE-ASSET))
+                                (list "Global" (list (cons 'commodity vwra-comm)))
+                                (list "Brasil" (list (cons 'commodity ivvb-comm)))
+                                (list "Caixa" (list (cons 'commodity brl)))
+                                (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY)
+                                                     (cons 'commodity brl))))))
+               (g-acct (cdr (assoc "Global" accounts)))
+               (b-acct (cdr (assoc "Brasil" accounts)))
+               (c-acct (cdr (assoc "Caixa" accounts)))
+               (eq-acct (cdr (assoc "Equity" accounts))))
+          ;; Seed PriceDB in BRL for Apr..Jun 2026 (2 months)
+          (for-each
+           (lambda (dmy p-vwra p-ivvb)
+             (let ((d (car dmy)) (m (cadr dmy)) (y (caddr dmy)))
+               (let ((pv (gnc-price-create book))
+                     (pb (gnc-price-create book)))
+                 (gnc-price-begin-edit pv)
+                 (gnc-price-set-commodity pv vwra-comm)
+                 (gnc-price-set-currency pv brl)
+                 (gnc-price-set-time64 pv (gnc-dmy2time64 d m y))
+                 (gnc-price-set-value pv (inexact->exact (round (* p-vwra 100))))
+                 (gnc-pricedb-add-price (gnc-pricedb-get-db book) pv)
+                 (gnc-price-commit-edit pv)
+                 (gnc-price-begin-edit pb)
+                 (gnc-price-set-commodity pb ivvb-comm)
+                 (gnc-price-set-currency pb brl)
+                 (gnc-price-set-time64 pb (gnc-dmy2time64 d m y))
+                 (gnc-price-set-value pb (inexact->exact (round (* p-ivvb 100))))
+                 (gnc-pricedb-add-price (gnc-pricedb-get-db book) pb)
+                 (gnc-price-commit-edit pb))))
+           '((15 04 2026) (15 05 2026) (15 06 2026))
+           '(720.0 745.0 770.0)
+           '(360.0 372.0 385.0))
+          (env-transfer env 15 04 2026 eq-acct c-acct 1000)
+          ;; Buy shares directly via txns so GnuCash end balances are non-zero
+          (env-create-transaction env (gnc-dmy2time64 15 04 2026) eq-acct g-acct 10)
+          (env-create-transaction env (gnc-dmy2time64 15 04 2026) eq-acct b-acct 20)
+
+          (let ((options (gnc:make-report-options asset-allocation-uuid)))
+            (set-option! options "General" "Start Date"
+                         (cons 'absolute (gnc-dmy2time64 15 04 2026)))
+            (set-option! options "General" "End Date"
+                         (cons 'absolute (gnc-dmy2time64 15 06 2026)))
+            (set-option! options "General" "Step Size" 'MonthDelta)
+            (set-option! options "General" "Report's currency" brl)
+            (set-option! options "Allocation" "Target Allocations"
+                         (alloc-spec (alloc-macro-pair g-acct 40.0 "Global")
+                                     (alloc-macro-pair b-acct 40.0 "Brasil")
+                                     (alloc-macro-pair c-acct 20.0 "Caixa")))
+            (set-option! options "Macro Classes" "Macro Classes"
+                         "Global=40.00;Brasil=40.00;Caixa=20.00")
+            (set-option! options "Optimization" "History Lookback" 'auto-10y)
+            (set-option! options "Optimization" "Proxy BRL cash/fixed accounts with CDI" #t)
+
+            (let* ((html-auto (gnc:options->render asset-allocation-uuid options
+                                                   "test-asset-allocation" "backfill-auto"))
+                   (sxml-auto (gnc:options->sxml asset-allocation-uuid options
+                                                 "test-asset-allocation" "backfill-auto"
+                                                 #:strip-tag "script"))
+                   (opt-auto (extract-opt-data-json html-auto)))
+              (test-assert "Backfill Auto-10Y XHTML parses cleanly" sxml-auto)
+              (test-assert "Backfill extends 2m GnuCash history to >= 30 monthly periods"
+                (and opt-auto
+                     (assoc-ref opt-auto "frontier")
+                     (>= (assoc-ref opt-auto "numPeriods") 30)))
+              (test-assert "HTML shows History backfill (BRL) provenance note"
+                (string-contains html-auto "History backfill (BRL):")))
+
+            ;; Switch lookback to 1Y -> restricts periods to ~11..13
+            (set-option! options "Optimization" "History Lookback" '1y)
+            (let* ((html-1y (gnc:options->render asset-allocation-uuid options
+                                                 "test-asset-allocation" "backfill-1y"))
+                   (opt-1y (extract-opt-data-json html-1y)))
+              (test-assert "Backfill 1Y restricts optimization periods to ~12"
+                (and opt-1y
+                     (>= (assoc-ref opt-1y "numPeriods") 11)
+                     (<= (assoc-ref opt-1y "numPeriods") 14))))
+
+            ;; Switch lookback to report-period -> uses GnuCash-only window (2 months)
+            (set-option! options "Optimization" "History Lookback" 'report-period)
+            (let* ((html-rp (gnc:options->render asset-allocation-uuid options
+                                                 "test-asset-allocation" "backfill-rp"))
+                   (opt-rp (extract-opt-data-json html-rp)))
+              (test-assert "Report-period mode does not backfill from ticker cache"
+                (<= (or (and opt-rp (assoc-ref opt-rp "numPeriods")) 0) 3)))))
+
+        ;; 5. Heterogeneous multi-asset Min Variance & Risk Parity under variance-preserving LW
+        (let* ((k 24)
+               (r-selic (list->vector (map (lambda (i) (+ 0.009 (* 0.0008 (cos (* 1.3 i))))) (iota k))))
+               (r-eq (list->vector (map (lambda (i) (+ 0.011 (* 0.055 (sin (* 0.9 i))))) (iota k))))
+               (r-btc (list->vector (map (lambda (i) (+ 0.025 (* 0.19 (cos (* 0.6 i))))) (iota k))))
+               (ret-vecs (vector r-selic r-eq r-btc))
+               (mean-v (lambda (v) (/ (fold + 0.0 (vector->list v)) (vector-length v))))
+               (mu-het (vector (mean-v r-selic) (mean-v r-eq) (mean-v r-btc)))
+               (lw-het (gnc:ledoit-wolf-shrinkage ret-vecs mu-het))
+               (sigma-het (car lw-het))
+               (w-mv (gnc:optimize-min-variance sigma-het #(0.0 0.0 0.0) #(1.0 1.0 1.0)))
+               (w-rp (gnc:optimize-risk-parity sigma-het #(0.0 0.0 0.0) #(1.0 1.0 1.0)))
+               (m-rp (gnc:portfolio-metrics w-rp mu-het 0.009 sigma-het 12.0))
+               (rc-rp (assoc-ref m-rp 'riskContrib)))
+          (test-assert "Heterogeneous LW Min Variance favors low-vol Selic (> 85%, not 1/N)"
+            (> (vector-ref w-mv 0) 0.85))
+          (test-assert "Heterogeneous LW Risk Parity preserves inverse-risk ordering Selic > Eq > Crypto"
+            (and (> (vector-ref w-rp 0) (vector-ref w-rp 1))
+                 (> (vector-ref w-rp 1) (vector-ref w-rp 2))))
+          (test-assert "Heterogeneous Risk Parity equalizes risk contributions (~33.3% each)"
+            (and (< (abs (- (vector-ref rc-rp 0) (/ 1.0 3.0))) 0.02)
+                 (< (abs (- (vector-ref rc-rp 1) (/ 1.0 3.0))) 0.02)
+                 (< (abs (- (vector-ref rc-rp 2) (/ 1.0 3.0))) 0.02))))
+
+        ;; 6. Frozen Yahoo plateau stripping and Tesouro Selic pre-issuance CDI chaining
+        (let ((frozen-rows
+               (append '(("2022-01-14" . 64.5) ("2022-02-14" . 65.2))
+                       (map (lambda (d) (cons (format #f "2025-12-~2,'0d" (+ d 1)) 63.63)) (iota 20))
+                       '(("2026-06-12" . 97.5) ("2026-06-15" . 98.0))))
+              (selic-bond-rows '(("2025-02-03" . 16000.0) ("2025-03-14" . 16150.0) ("2026-06-15" . 19500.0))))
+          (write-test-csv (string-append tmpdir "/YAHOO_IRFM_TEST.SA.csv")
+                          '("# fetched: 2022-01-01..2026-06-15" "# currency: BRL" "# source: yahoo")
+                          frozen-rows)
+          (write-test-csv (string-append tmpdir "/TESOURO_tesouro_selic_2031.csv")
+                          '("# fetched: 2021-01-01..2026-06-15" "# currency: BRL" "# source: tesouro_direto")
+                          selic-bond-rows)
+          (let ((p-clean (gnc:compute-ticker-brl-price-series
+                          "YAHOO:IRFM_TEST.SA" tmpdir
+                          '("2022-02-15" "2025-12-20" "2026-06-15")
+                          "BRL" cdi-rows #t))
+                (p-selic (gnc:compute-ticker-brl-price-series
+                          "TESOURO:Tesouro Selic 2031|Tesouro Selic 2031" tmpdir
+                          '("2021-02-15" "2025-02-03" "2026-06-15")
+                          "BRL" cdi-rows #t)))
+            (test-assert "Frozen >=15d Yahoo plateau is stripped while valid dates remain"
+              (and (vector? p-clean)
+                   (< (abs (- (vector-ref p-clean 0) 65.2)) 1e-6)
+                   (not (vector-ref p-clean 1))
+                   (< (abs (- (vector-ref p-clean 2) 98.0)) 1e-6)))
+            (test-assert "Tesouro Selic chains pre-issuance CDI smoothly to issuance PU"
+              (and (vector? p-selic)
+                   (number? (vector-ref p-selic 0))
+                   (> (vector-ref p-selic 0) 0.0)
+                   (< (vector-ref p-selic 0) 16000.0)
+                   (< (abs (- (vector-ref p-selic 1) 16000.0)) 1e-4)
+                   (< (abs (- (vector-ref p-selic 2) 19500.0)) 1e-4)))))
+
+        ;; Cleanup temp cache files and restore env
+        (for-each (lambda (fname)
+                    (false-if-exception (delete-file (string-append tmpdir "/" fname))))
+                  '("YAHOO_IVVB11.SA.csv" "YAHOO_VWRA.L.csv" "FX_USD_BRL.csv" "CDI.csv"
+                    "YAHOO_IRFM_TEST.SA.csv" "TESOURO_tesouro_selic_2031.csv"))
+        (false-if-exception (rmdir tmpdir))
+        (if prev-cache-dir
+            (setenv "GNC_BENCHMARK_CACHE_DIR" prev-cache-dir)
+            (unsetenv "GNC_BENCHMARK_CACHE_DIR"))))
     (teardown)))
