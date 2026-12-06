@@ -49,6 +49,7 @@
 (define optname-contribution-cash (N_ "Contribution Cash Amount"))
 (define optname-contribution-strategy (N_ "Contribution Strategy"))
 (define optname-contribution-target-source (N_ "Contribution Target Source"))
+(define optname-alloc-target-source (N_ "Allocation Table Target Source"))
 (define optname-contribution-min-order (N_ "Contribution Minimum Order"))
 (define optname-band-abs-pp (N_ "Rebalance Band (% pts)"))
 (define optname-band-rel-pct (N_ "Rebalance Band (% of Target)"))
@@ -168,6 +169,20 @@
     (gnc-register-multichoice-option options
       pagename-allocation optname-contribution-target-source
       "d0" (N_ "Target weights used by the Contribution Planner (configured targets or an optimization strategy).")
+      "configured"
+      (list
+       (vector 'configured (G_ "Configured Targets"))
+       (vector 'min-variance (G_ "Min Variance"))
+       (vector 'max-sharpe (G_ "Max Sharpe"))
+       (vector 'risk-parity (G_ "Risk Parity"))
+       (vector 'hrp (G_ "Hierarchical Risk Parity (HRP)"))
+       (vector 'max-div (G_ "Max Diversification"))
+       (vector 'black-litterman (G_ "Black-Litterman"))
+       (vector 'equal-weight (G_ "Equal Weight (1/N)"))))
+
+    (gnc-register-multichoice-option options
+      pagename-allocation optname-alloc-target-source
+      "d0b" (N_ "Target weights displayed in the Macro Class & Component Account Allocations table (configured targets or an optimization strategy).")
       "configured"
       (list
        (vector 'configured (G_ "Configured Targets"))
@@ -1580,23 +1595,159 @@
 (define (make-macro-allocation-tree-table-widget wid report-title end-date report-currency
                                                  width total-end-val total-allocation
                                                  macro-tree-data band-abs-pp band-rel-pct
-                                                 report-id)
+                                                 report-id opt-res alloc-target-source)
   (let* ((width-css
           (case (car width)
             ((percent) (format #f "~a%" (cdr width)))
             ((pixels) (format #f "~apx" (inexact->exact (round (cdr width)))))
             (else "100%")))
+         (cur-iso (gnc-commodity-get-mnemonic report-currency))
+         (cur-sym (gnc-commodity-get-nice-symbol report-currency))
+         (opt-ok? (and opt-res (assoc-ref opt-res 'ok)))
+         (opt-names (if opt-ok? (vector->list (assoc-ref opt-res 'names)) '()))
+         (opt-targets
+          (if opt-ok?
+              (map (lambda (st)
+                     `((key . ,(assoc-ref st 'key))
+                       (label . ,(assoc-ref st 'label))
+                       (weightsByMacro . ,(map (lambda (mname idx)
+                                                 (cons mname
+                                                       (* 100.0 (vector-ref (assoc-ref st 'weights) idx))))
+                                               opt-names
+                                               (iota (length opt-names))))))
+                   (vector->list (assoc-ref opt-res 'strategies)))
+              '()))
+         (target-src-str
+          (cond ((symbol? alloc-target-source) (symbol->string alloc-target-source))
+                ((string? alloc-target-source) alloc-target-source)
+                (else "configured")))
+         (matched-opt
+          (and (not (string=? target-src-str "configured"))
+               (find (lambda (ot) (equal? (assoc-ref ot 'key) target-src-str))
+                     opt-targets)))
+         (effective-target-src (if matched-opt target-src-str "configured"))
          (flat-rows (flatten-alloc-tree-rows macro-tree-data))
+         (resolve-row-eff
+          (lambda (row)
+            (let* ((is-macro? (eq? (assoc-ref row 'rowType) 'macro))
+                   (is-flex? (assoc-ref row 'isFlex))
+                   (cfg-has-tgt? (assoc-ref row 'hasTarget))
+                   (cfg-tgt-pct (assoc-ref row 'targetPct))
+                   (cfg-tgt-pct-m (assoc-ref row 'targetPctOfMacro))
+                   (act-val (assoc-ref row 'actualVal))
+                   (act-pct (assoc-ref row 'actualPct))
+                   (mname (assoc-ref row 'macroName)))
+              (if (not matched-opt)
+                  (let* ((tgt-val (assoc-ref row 'targetVal))
+                         (has-rel-base? (and cfg-has-tgt? (not is-flex?) (> (abs tgt-val) 1e-9))))
+                    `((hasTgt . ,cfg-has-tgt?)
+                      (tgtPct . ,cfg-tgt-pct)
+                      (tgtPctM . ,cfg-tgt-pct-m)
+                      (tgtVal . ,tgt-val)
+                      (diffVal . ,(assoc-ref row 'diffVal))
+                      (diffPp . ,(assoc-ref row 'diffPctPts))
+                      (relDiff . ,(assoc-ref row 'relDiffPct))
+                      (hasRelBase . ,has-rel-base?)))
+                  (let* ((wbm (assoc-ref matched-opt 'weightsByMacro))
+                         (macro-tgt (or (assoc-ref wbm mname) 0.0))
+                         (eff-has-tgt? (or is-macro? cfg-has-tgt?))
+                         (eff-tgt-pct-m (cond (is-macro? 100.0)
+                                              (cfg-has-tgt? cfg-tgt-pct-m)
+                                              (else 0.0)))
+                         (eff-tgt-pct (cond (is-macro? macro-tgt)
+                                            (cfg-has-tgt? (* macro-tgt (/ cfg-tgt-pct-m 100.0)))
+                                            (else 0.0)))
+                         (eff-tgt-val (* total-end-val (/ eff-tgt-pct 100.0)))
+                         (eff-diff-val (- act-val eff-tgt-val))
+                         (eff-diff-pp (- act-pct eff-tgt-pct))
+                         (has-rel-base? (and eff-has-tgt? (not is-flex?) (> (abs eff-tgt-val) 1e-9)))
+                         (eff-rel-diff (if has-rel-base?
+                                           (* 100.0 (/ eff-diff-val eff-tgt-val))
+                                           0.0)))
+                    `((hasTgt . ,eff-has-tgt?)
+                      (tgtPct . ,eff-tgt-pct)
+                      (tgtPctM . ,eff-tgt-pct-m)
+                      (tgtVal . ,eff-tgt-val)
+                      (diffVal . ,eff-diff-val)
+                      (diffPp . ,eff-diff-pp)
+                      (relDiff . ,eff-rel-diff)
+                      (hasRelBase . ,has-rel-base?)))))))
          (oob-macro-count
           (count (lambda (m)
-                   (memq (eval-rebalance-band
-                          (assoc-ref m 'hasTarget)
-                          (assoc-ref m 'isFlex)
-                          (assoc-ref m 'diffPctPts)
-                          (assoc-ref m 'relDiffPct)
-                          band-abs-pp band-rel-pct)
-                         '(over under)))
+                   (let ((eff (resolve-row-eff m)))
+                     (memq (eval-rebalance-band
+                            (assoc-ref eff 'hasTgt)
+                            (assoc-ref m 'isFlex)
+                            (assoc-ref eff 'diffPp)
+                            (assoc-ref eff 'relDiff)
+                            band-abs-pp band-rel-pct)
+                           '(over under))))
                  macro-tree-data))
+         (footer-tgt-pct
+          (if (not matched-opt)
+              total-allocation
+              (fold + 0.0
+                    (map (lambda (m)
+                           (or (assoc-ref (assoc-ref matched-opt 'weightsByMacro)
+                                          (assoc-ref m 'macroName))
+                               0.0))
+                         macro-tree-data))))
+         (footer-tgt-val (* total-end-val (/ footer-tgt-pct 100.0)))
+         (footer-diff-val (- total-end-val footer-tgt-val))
+         (footer-diff-pp (- 100.0 footer-tgt-pct))
+         (footer-rel-diff (if (> (abs footer-tgt-val) 1e-9)
+                              (* 100.0 (/ footer-diff-val footer-tgt-val))
+                              0.0))
+         (rows-payload
+          (list->vector
+           (map (lambda (row)
+                  `((id . ,(assoc-ref row 'id))
+                    (macroName . ,(assoc-ref row 'macroName))
+                    (isMacro . ,(if (eq? (assoc-ref row 'rowType) 'macro) #t #f))
+                    (isFlex . ,(if (assoc-ref row 'isFlex) #t #f))
+                    (cfgHasTgt . ,(if (assoc-ref row 'hasTarget) #t #f))
+                    (cfgTgtPct . ,(assoc-ref row 'targetPct))
+                    (cfgTgtPctM . ,(assoc-ref row 'targetPctOfMacro))
+                    (actualVal . ,(assoc-ref row 'actualVal))
+                    (actualPct . ,(assoc-ref row 'actualPct))))
+                flat-rows)))
+         (table-payload
+          `((reportId . ,(if (integer? report-id) report-id #f))
+            (optionSection . ,pagename-allocation)
+            (targetSourceOptionName . ,optname-alloc-target-source)
+            (currencyIso . ,cur-iso)
+            (currencySymbol . ,cur-sym)
+            (totalEndVal . ,total-end-val)
+            (totalAllocation . ,total-allocation)
+            (initialTargetSource . ,effective-target-src)
+            (optTargets . ,(list->vector opt-targets))
+            (rows . ,rows-payload)
+            (labels . ((macroWord . ,(G_ "macro"))))))
+         (table-json-str (gnc:substring-replace
+                          (scm->json-string table-payload #:pretty #f)
+                          "</" "<\\/"))
+         (target-select-html
+          (if (null? opt-targets)
+              ""
+              (string-append
+               "<label class='aa-band-lbl'>"
+               (gnc:html-string-sanitize (G_ "Target"))
+               " <select id='" wid "-target-src' class='aa-alloc-select'>\n"
+               "<option value='configured'"
+               (if (string=? effective-target-src "configured") " selected='selected'" "")
+               ">"
+               (gnc:html-string-sanitize (G_ "Configured Targets")) "</option>\n"
+               (string-concatenate
+                (map (lambda (ot)
+                       (let ((k (assoc-ref ot 'key))
+                             (lbl (assoc-ref ot 'label)))
+                         (string-append
+                          "<option value='" (gnc:html-string-sanitize k) "'"
+                          (if (equal? k effective-target-src) " selected='selected'" "")
+                          ">"
+                          (gnc:html-string-sanitize lbl) "</option>\n")))
+                     opt-targets))
+               "</select></label>\n")))
          (rows-html
           (string-concatenate
            (map
@@ -1607,16 +1758,18 @@
                      (is-macro? (eq? (assoc-ref row 'rowType) 'macro))
                      (is-flex? (assoc-ref row 'isFlex))
                      (has-children? (pair? (assoc-ref row 'children)))
-                     (has-tgt? (assoc-ref row 'hasTarget))
-                     (tgt-pct (assoc-ref row 'targetPct))
-                     (tgt-pct-m (assoc-ref row 'targetPctOfMacro))
-                     (tgt-val (assoc-ref row 'targetVal))
+                     (eff (resolve-row-eff row))
+                     (has-tgt? (assoc-ref eff 'hasTgt))
+                     (tgt-pct (assoc-ref eff 'tgtPct))
+                     (tgt-pct-m (assoc-ref eff 'tgtPctM))
+                     (tgt-val (assoc-ref eff 'tgtVal))
                      (act-val (assoc-ref row 'actualVal))
                      (act-pct (assoc-ref row 'actualPct))
                      (act-pct-m (assoc-ref row 'actualPctOfMacro))
-                     (diff-val (assoc-ref row 'diffVal))
-                     (diff-pp (assoc-ref row 'diffPctPts))
-                     (rel-diff (assoc-ref row 'relDiffPct))
+                     (diff-val (assoc-ref eff 'diffVal))
+                     (diff-pp (assoc-ref eff 'diffPp))
+                     (rel-diff (assoc-ref eff 'relDiff))
+                     (has-rel-base? (assoc-ref eff 'hasRelBase))
                      (band-st (eval-rebalance-band has-tgt? is-flex? diff-pp rel-diff
                                                    band-abs-pp band-rel-pct))
                      (band-html
@@ -1709,7 +1862,7 @@
                           (gnc:html-string-sanitize (format-signed-pct diff-pp 2))
                           "—"))
                      (rel-diff-str
-                      (if (and has-tgt? (not is-flex?))
+                      (if has-rel-base?
                           (gnc:html-string-sanitize (format-signed-pct rel-diff 2))
                           "—")))
                 (string-append
@@ -1746,11 +1899,33 @@
          (js-script
           (string-append
            "(function() {\n"
+           "var assetAllocTableData = " table-json-str ";\n"
+           "// END_ASSET_ALLOC_TABLE_DATA\n"
+           "var D = assetAllocTableData;\n"
            (js-report-option-sync-snippet)
-           "var reportId = " (if (integer? report-id) (number->string report-id) "null") ";\n"
-           "var OPT_SEC = " (scm->json-string pagename-allocation) ";\n"
+           "var reportId = D.reportId;\n"
+           "var OPT_SEC = D.optionSection;\n"
            "var OPT_BAND_ABS = " (scm->json-string optname-band-abs-pp) ";\n"
            "var OPT_BAND_REL = " (scm->json-string optname-band-rel-pct) ";\n"
+           "var OPT_TARGET_SRC = D.targetSourceOptionName;\n"
+           "var hasIntl = (typeof Intl === 'object' && Intl && typeof Intl.NumberFormat === 'function');\n"
+           "function fmtCur(v) {\n"
+           "  var sign = v < -0.004 ? '-' : '';\n"
+           "  var absV = Math.abs(v);\n"
+           "  if (hasIntl) {\n"
+           "    try { return sign + absV.toLocaleString(undefined, {style:'currency', currency:D.currencyIso}); } catch (e) {}\n"
+           "  }\n"
+           "  return sign + D.currencySymbol + ' ' + absV.toFixed(2);\n"
+           "}\n"
+           "function fmtSignedCur(v) {\n"
+           "  if (Math.abs(v) < 0.004) return fmtCur(0.0);\n"
+           "  return (v > 0.0 ? '+' : '') + fmtCur(v);\n"
+           "}\n"
+           "function fmtSignedPct(v, dec) {\n"
+           "  var eps = 0.5 / Math.pow(10, dec);\n"
+           "  var c = Math.abs(v) < eps ? 0.0 : v;\n"
+           "  return (c > 0.0 ? '+' : '') + c.toFixed(dec) + '%';\n"
+           "}\n"
            "var tbl = document.getElementById('" wid "-tbl');\n"
            "if (!tbl) return;\n"
            "var tbody = tbl.querySelector('tbody');\n"
@@ -1849,6 +2024,91 @@
            "}\n"
            "if (absEl) { absEl.oninput = function() { refreshBands(); syncVisibility(); syncBands(); }; absEl.onchange = syncBands; }\n"
            "if (relEl) { relEl.oninput = function() { refreshBands(); syncVisibility(); syncBands(); }; relEl.onchange = syncBands; }\n"
+           "function findOptTarget(key) {\n"
+           "  if (!key || key === 'configured' || !D.optTargets) return null;\n"
+           "  for (var i = 0; i < D.optTargets.length; i++) if (D.optTargets[i].key === key) return D.optTargets[i];\n"
+           "  return null;\n"
+           "}\n"
+           "function applyTargetSource(srcKey, persist) {\n"
+           "  var opt = findOptTarget(srcKey);\n"
+           "  var wbm = opt ? opt.weightsByMacro : null;\n"
+           "  var totalEndVal = D.totalEndVal || 0.0;\n"
+           "  for (var i = 0; i < rows.length && D.rows && i < D.rows.length; i++) {\n"
+           "    var r = rows[i], rData = D.rows[i];\n"
+           "    var effHasTgt = rData.cfgHasTgt, effTgtPct = rData.cfgTgtPct, effTgtPctM = rData.cfgTgtPctM;\n"
+           "    if (wbm) {\n"
+           "      var mTgt = wbm.hasOwnProperty(rData.macroName) ? wbm[rData.macroName] : 0.0;\n"
+           "      if (rData.isMacro) { effHasTgt = true; effTgtPct = mTgt; effTgtPctM = 100.0; }\n"
+           "      else if (rData.cfgHasTgt) { effHasTgt = true; effTgtPctM = rData.cfgTgtPctM; effTgtPct = mTgt * (effTgtPctM / 100.0); }\n"
+           "      else { effHasTgt = false; effTgtPct = 0.0; effTgtPctM = 0.0; }\n"
+           "    }\n"
+           "    var effTgtVal = totalEndVal * (effTgtPct / 100.0);\n"
+           "    var effDiffVal = rData.actualVal - effTgtVal;\n"
+           "    var effDiffPp = rData.actualPct - effTgtPct;\n"
+           "    var hasRelBase = (effHasTgt && !rData.isFlex && Math.abs(effTgtVal) > 1e-9);\n"
+           "    var effRelDiff = hasRelBase ? (100.0 * effDiffVal / effTgtVal) : 0.0;\n"
+           "    r.setAttribute('data-has-tgt', effHasTgt ? '1' : '0');\n"
+           "    r.setAttribute('data-diff-pp', effDiffPp.toFixed(4));\n"
+           "    r.setAttribute('data-rel-diff', effRelDiff.toFixed(4));\n"
+           "    var tds = r.querySelectorAll('td');\n"
+           "    if (tds.length >= 9) {\n"
+           "      if (!effHasTgt) tds[1].textContent = '—';\n"
+           "      else if (rData.isMacro) tds[1].textContent = effTgtPct.toFixed(2) + '%';\n"
+           "      else {\n"
+           "        tds[1].innerHTML = effTgtPct.toFixed(2) + \"% <span class='aa-sub-pct'></span>\";\n"
+           "        var subSp = tds[1].querySelector('.aa-sub-pct');\n"
+           "        if (subSp) subSp.textContent = '(' + effTgtPctM.toFixed(1) + '% ' + D.labels.macroWord + ')';\n"
+           "      }\n"
+           "      tds[2].textContent = effHasTgt ? fmtCur(effTgtVal) : '—';\n"
+           "      var showDiff = (effHasTgt && !rData.isFlex);\n"
+           "      tds[5].textContent = showDiff ? fmtSignedCur(effDiffVal) : '—';\n"
+           "      tds[6].textContent = showDiff ? fmtSignedPct(effDiffPp, 2) : '—';\n"
+           "      tds[7].textContent = hasRelBase ? fmtSignedPct(effRelDiff, 2) : '—';\n"
+           "      var signCls = (!showDiff) ? '' : (effDiffVal > 0.005 ? 'aa-pos' : (effDiffVal < -0.005 ? 'aa-neg' : ''));\n"
+           "      for (var ci = 5; ci <= 7; ci++) {\n"
+           "        tds[ci].classList.remove('aa-pos', 'aa-neg');\n"
+           "        if (signCls) tds[ci].classList.add(signCls);\n"
+           "      }\n"
+           "    }\n"
+           "  }\n"
+           "  var tfootRow = tbl.querySelector('tfoot tr');\n"
+           "  if (tfootRow) {\n"
+           "    var ftds = tfootRow.querySelectorAll('td');\n"
+           "    var fTgtPct = D.totalAllocation;\n"
+           "    if (wbm && D.rows) {\n"
+           "      fTgtPct = 0.0;\n"
+           "      for (var i = 0; i < D.rows.length; i++) if (D.rows[i].isMacro && wbm.hasOwnProperty(D.rows[i].macroName)) fTgtPct += wbm[D.rows[i].macroName];\n"
+           "    }\n"
+           "    var fTgtVal = totalEndVal * (fTgtPct / 100.0), fDiffVal = totalEndVal - fTgtVal, fDiffPp = 100.0 - fTgtPct;\n"
+           "    if (ftds.length >= 8) {\n"
+           "      ftds[1].textContent = fTgtPct.toFixed(2) + '%';\n"
+           "      ftds[2].textContent = fmtCur(fTgtVal);\n"
+           "      ftds[5].textContent = Math.abs(fDiffVal) < 0.004 ? fmtCur(0.0) : fmtSignedCur(fDiffVal);\n"
+           "      ftds[6].textContent = Math.abs(fDiffPp) < 0.005 ? '0.00%' : fmtSignedPct(fDiffPp, 2);\n"
+           "      ftds[7].textContent = Math.abs(fTgtVal) > 1e-9 ? (Math.abs(fDiffVal) < 0.004 ? '0.00%' : fmtSignedPct(100.0 * fDiffVal / fTgtVal, 2)) : '—';\n"
+           "    }\n"
+           "  }\n"
+           "  refreshBands();\n"
+           "  syncVisibility();\n"
+           "  if (persist) syncReportOptions(reportId, [{ section: OPT_SEC, name: OPT_TARGET_SRC, value: srcKey || 'configured' }]);\n"
+           "}\n"
+           "var targetSel = document.getElementById('" wid "-target-src');\n"
+           "if (targetSel) targetSel.onchange = function() { applyTargetSource(this.value, true); };\n"
+           "if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {\n"
+           "  window.addEventListener('aa-opt-strategies-updated', function(ev) {\n"
+           "    if (!ev || !ev.detail || !ev.detail.strategies || !D.optTargets) return;\n"
+           "    var namesArr = ev.detail.names || [], stratsArr = ev.detail.strategies;\n"
+           "    for (var s = 0; s < stratsArr.length; s++) {\n"
+           "      var st = stratsArr[s], ot = findOptTarget(st.key);\n"
+           "      if (ot && st.weights) {\n"
+           "        var nextMap = {};\n"
+           "        for (var j = 0; j < namesArr.length && j < st.weights.length; j++) nextMap[namesArr[j]] = st.weights[j] * 100.0;\n"
+           "        ot.weightsByMacro = nextMap;\n"
+           "      }\n"
+           "    }\n"
+           "    if (targetSel && targetSel.value && targetSel.value !== 'configured') applyTargetSource(targetSel.value, false);\n"
+           "  });\n"
+           "}\n"
            "refreshBands();\n"
            "syncVisibility();\n"
            "})();\n")))
@@ -1864,6 +2124,7 @@
       ".aa-alloc-actions button:hover { background:#eff6ff; border-color:#93c5fd; }\n"
       ".aa-alloc-actions button.active { background:#b91c1c; border-color:#991b1b; color:#ffffff; font-weight:600; }\n"
       ".aa-band-lbl { font-size:0.82em; color:#334155; display:inline-flex; align-items:center; gap:4px; }\n"
+      ".aa-alloc-select { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#1f2937; padding:2px 6px; font-size:0.95em; }\n"
       ".aa-band-input { width:56px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:3px; text-align:right; }\n"
       ".aa-band { display:inline-block; padding:1px 7px; border-radius:10px; font-size:0.80em; font-weight:600; }\n"
       ".aa-band-ok { background:#dcfce7; color:#166534; border:1px solid #86efac; }\n"
@@ -1890,6 +2151,7 @@
       "      <span class='aa-alloc-hint'> — " (gnc:html-string-sanitize (G_ "Click a macro class to inspect its component accounts")) "</span>\n"
       "    </div>\n"
       "    <div class='aa-alloc-actions'>\n"
+      target-select-html
       "      <label class='aa-band-lbl'>" (gnc:html-string-sanitize (G_ "Band ±pp"))
       " <input type='number' class='aa-band-input' id='" wid "-band-abs' min='0' max='50' step='0.5' value='" (format #f "~,1f" band-abs-pp) "' /></label>\n"
       "      <label class='aa-band-lbl'>" (gnc:html-string-sanitize (G_ "±% target"))
@@ -1915,13 +2177,21 @@
       "      <tbody>\n" rows-html "      </tbody>\n"
       "      <tfoot><tr class='grand-total aa-alloc-total'>"
       "<td>" (gnc:html-string-sanitize (G_ "Total Portfolio")) "</td>"
-      "<td class='aa-num'>" (format #f "~,2f%" total-allocation) "</td>"
-      "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency total-end-val))) "</td>"
+      "<td class='aa-num'>" (format #f "~,2f%" footer-tgt-pct) "</td>"
+      "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency footer-tgt-val))) "</td>"
       "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency total-end-val))) "</td>"
       "<td class='aa-num'>100.00%</td>"
-      "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency 0.0))) "</td>"
-      "<td class='aa-num'>0.00%</td>"
-      "<td class='aa-num'>0.00%</td>"
+      "<td class='aa-num'>" (gnc:html-string-sanitize
+                             (if (< (abs footer-diff-val) 0.004)
+                                 (gnc:monetary->string (float->monetary report-currency 0.0))
+                                 (format-signed-currency report-currency footer-diff-val))) "</td>"
+      "<td class='aa-num'>" (if (< (abs footer-diff-pp) 0.005)
+                                "0.00%"
+                                (gnc:html-string-sanitize (format-signed-pct footer-diff-pp 2))) "</td>"
+      "<td class='aa-num'>" (cond
+                             ((<= (abs footer-tgt-val) 1e-9) "—")
+                             ((< (abs footer-diff-val) 0.004) "0.00%")
+                             (else (gnc:html-string-sanitize (format-signed-pct footer-rel-diff 2)))) "</td>"
       "<td class='aa-num'><span class='aa-band aa-band-ok'>" (gnc:html-string-sanitize (G_ "OK")) "</span></td>"
       "</tr></tfoot>\n"
       "    </table>\n"
@@ -2639,6 +2909,13 @@
            "  currentStrats = strats;\n"
            "  if (optChart) { optChart.data.datasets = buildDatasets(currentFrontier, currentStrats); optChart.update(); }\n"
            "  updateStrategyTable(strats);\n"
+           "  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {\n"
+           "    try {\n"
+           "      window.dispatchEvent(new CustomEvent('aa-opt-strategies-updated', {\n"
+           "        detail: { names: D.names, strategies: strats }\n"
+           "      }));\n"
+           "    } catch (e) {}\n"
+           "  }\n"
            "}\n"
            "function setBoundsInputs(loArr, hiArr) {\n"
            "  var card = document.getElementById(wid + '-card');\n"
@@ -3536,6 +3813,29 @@
            "  }\n"
            "}\n"
            "updateUI();\n"
+           "if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {\n"
+           "  window.addEventListener('aa-opt-strategies-updated', function(ev) {\n"
+           "    if (!ev || !ev.detail || !ev.detail.strategies || !D.optTargets) return;\n"
+           "    var namesArr = ev.detail.names || [], stratsArr = ev.detail.strategies;\n"
+           "    var wByName = function(st) {\n"
+           "      var m = {};\n"
+           "      for (var j = 0; j < namesArr.length && st.weights && j < st.weights.length; j++) m[namesArr[j]] = st.weights[j];\n"
+           "      return m;\n"
+           "    };\n"
+           "    for (var s = 0; s < stratsArr.length; s++) {\n"
+           "      var st = stratsArr[s], mapN = wByName(st);\n"
+           "      for (var t = 0; t < D.optTargets.length; t++) {\n"
+           "        if (D.optTargets[t].key === st.key) {\n"
+           "          var nextW = new Array(n);\n"
+           "          for (var i = 0; i < n; i++) nextW[i] = mapN.hasOwnProperty(D.names[i]) ? mapN[D.names[i]] : 0.0;\n"
+           "          D.optTargets[t].weights = nextW;\n"
+           "        }\n"
+           "      }\n"
+           "    }\n"
+           "    var selEl = document.getElementById(wid + '-target-src');\n"
+           "    if (selEl && selEl.value && selEl.value !== 'configured') updateUI();\n"
+           "  });\n"
+           "}\n"
            "})();\n")))
     (gnc:make-html-text
      (string-append
@@ -3931,6 +4231,7 @@
          (contrib-cash (get-option pagename-allocation optname-contribution-cash))
          (contrib-strategy (get-option pagename-allocation optname-contribution-strategy))
          (contrib-target-source (get-option pagename-allocation optname-contribution-target-source))
+         (alloc-target-source (get-option pagename-allocation optname-alloc-target-source))
          (contrib-min-order (get-option pagename-allocation optname-contribution-min-order))
          (band-abs-pp (get-option pagename-allocation optname-band-abs-pp))
          (band-rel-pct (get-option pagename-allocation optname-band-rel-pct))
@@ -4296,7 +4597,8 @@
                           (let ((series (hash-ref acct->val-series acct)))
                             (if series (last series) 0.0))))
                        (opt-ctx
-                        (and (or show-optimization? show-contribution? show-drift-series?)
+                        (and (or show-optimization? show-contribution? show-drift-series?
+                                 (and show-table? (not (eq? alloc-target-source 'configured))))
                              (pair? active-macro-nodes)
                              (compute-macro-optimization-context
                               root active-macro-nodes dates-list
@@ -4366,7 +4668,7 @@
                       report-title (last dates-list) report-currency
                       width total-end-val total-allocation
                       macro-tree-data band-abs-pp band-rel-pct
-                      report-id)))
+                      report-id opt-res alloc-target-source)))
 
                   ;; 2c. Macro Class Contribution Planner
                   (when contrib-ctx

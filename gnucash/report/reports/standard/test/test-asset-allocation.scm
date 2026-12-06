@@ -140,6 +140,20 @@
                                         (or (char-whitespace? c) (char=? c #\;))))))
                   (json-string->scm trimmed-json)))))))
 
+(define (extract-alloc-table-data-json html-str)
+  (let* ((marker "var assetAllocTableData = ")
+         (idx (string-contains html-str marker)))
+    (and idx
+         (let* ((json-start (+ idx (string-length marker)))
+                (json-end (string-contains html-str "\n// END_ASSET_ALLOC_TABLE_DATA" json-start)))
+           (and json-end
+                (let* ((raw-json (substring html-str json-start json-end))
+                       (trimmed-json (string-trim-right
+                                      raw-json
+                                      (lambda (c)
+                                        (or (char-whitespace? c) (char=? c #\;))))))
+                  (json-string->scm trimmed-json)))))))
+
 (define (find-table-row sxml row-name)
   (let* ((alloc-rows
           (append
@@ -1349,7 +1363,10 @@
               (test-assert "Black-Litterman strategy is present" (and st-bl #t))
               (test-assert "HTML includes optHRP and contribution hrp option"
                 (and (string-contains html "function optHRP")
-                     (string-contains html "<option value='hrp'")))
+                     (string-contains html "<option value='hrp'")
+                     (string-contains html "assetAllocTableData")
+                     (string-contains html "aa-opt-strategies-updated")
+                     (string-contains html "<option value='configured' selected='selected'>Configured Targets</option>")))
               (test-assert "Frontier curve has >= 2 points"
                 (>= (vector-length (assoc-ref opt-data "frontier")) 2))
               (for-each
@@ -1956,12 +1973,21 @@
                (report-obj (gnc-report-find rid))
                (db (gnc:optiondb (gnc:report-options report-obj)))
                (html-init (gnc:report-render-html report-obj #t))
+               (table-init (extract-alloc-table-data-json html-init))
                (contrib-init (extract-contrib-data-json html-init))
                (opt-init (extract-opt-data-json html-init)))
           (test-equal "Initial Contribution Target Source defaults to configured"
             'configured
             (gnc-optiondb-lookup-value (gnc:report-options report-obj)
                                        "Allocation" "Contribution Target Source"))
+          (test-equal "Initial Allocation Table Target Source defaults to configured"
+            'configured
+            (gnc-optiondb-lookup-value (gnc:report-options report-obj)
+                                       "Allocation" "Allocation Table Target Source"))
+          (test-equal "Initial alloc table JSON carries configured target source and all 7 optTargets"
+            (list "configured" 7)
+            (list (assoc-ref table-init "initialTargetSource")
+                  (vector-length (assoc-ref table-init "optTargets"))))
           (test-assert "Rendered HTML includes WebKit gncReportOption sync hook"
             (and (string? html-init)
                  (string-contains html-init "gncReportOption")))
@@ -2014,6 +2040,9 @@
                                  ((section . "Allocation")
                                   (name . "Contribution Target Source")
                                   (value . "min-variance"))
+                                 ((section . "Allocation")
+                                  (name . "Allocation Table Target Source")
+                                  (value . "hrp"))
                                  ((section . "Macro Classes")
                                   (name . "Macro Classes")
                                   (value . "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0"))
@@ -2039,6 +2068,8 @@
                 'waterfill-l2 (gnc-optiondb-lookup-value ropts "Allocation" "Contribution Strategy"))
               (test-equal "Contribution Target Source persisted"
                 'min-variance (gnc-optiondb-lookup-value ropts "Allocation" "Contribution Target Source"))
+              (test-equal "Allocation Table Target Source persisted"
+                'hrp (gnc-optiondb-lookup-value ropts "Allocation" "Allocation Table Target Source"))
               (test-equal "Macro Classes min/max bounds persisted"
                 "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0"
                 (gnc-optiondb-lookup-value ropts "Macro Classes" "Macro Classes"))
@@ -2056,6 +2087,8 @@
                      (string-contains saved-str "300.0")
                      (string-contains saved-str "waterfill-l2")
                      (string-contains saved-str "min-variance")
+                     (string-contains saved-str "Allocation Table Target Source")
+                     (string-contains saved-str "'hrp")
                      (string-contains saved-str "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0")
                      (string-contains saved-str "Hidden Chart Macro Classes")
                      (string-contains saved-str "\"Stocks\"")))))
@@ -2063,15 +2096,27 @@
             ;; Re-render report and verify HTML inputs & JSON reflect persisted values
             (gnc:report-set-dirty?! report-obj #t)
             (let* ((html-after (gnc:report-render-html report-obj #f))
+                   (table-after (extract-alloc-table-data-json html-after))
                    (contrib-after (extract-contrib-data-json html-after))
                    (opt-after (extract-opt-data-json html-after))
                    (sxml-after (gnc:options->sxml asset-allocation-uuid
                                                   (gnc:report-options report-obj)
                                                   "test-asset-allocation"
                                                   "live-hidden-chart-macros"
-                                                  #:strip-tag "script")))
+                                                  #:strip-tag "script"))
+                   (hrp-strat
+                    (find (lambda (s) (equal? (assoc-ref s "key") "hrp"))
+                          (vector->list (assoc-ref opt-after "strategies"))))
+                   (hrp-stocks-pct (* 100.0 (vector-ref (assoc-ref hrp-strat "weights") 0)))
+                   (stocks-row (find-table-row sxml-after "Stocks"))
+                   (stocks-cells (and stocks-row (map sxml->text ((sxpath '(td)) stocks-row)))))
               (test-assert "Strict XHTML parses cleanly with hidden chart macro checkboxes"
                 sxml-after)
+              (test-equal "Re-rendered alloc table JSON reflects hrp target source"
+                "hrp" (assoc-ref table-after "initialTargetSource"))
+              (test-equal "Allocation table Stocks Target % reflects constrained HRP strategy weight"
+                (format #f "~,2f%" hrp-stocks-pct)
+                (string-trim-both (list-ref stocks-cells 1)))
               (test-assert "Re-rendered HTML pre-populates band, cash, min-order inputs and selected options"
                 (and (string-contains html-after "value='3.5'")
                      (string-contains html-after "value='12.5'")
@@ -2079,6 +2124,7 @@
                      (string-contains html-after "value='300.00'")
                      (string-contains html-after "<option value='waterfill-l2' selected='selected'>")
                      (string-contains html-after "<option value='min-variance' selected='selected'>")
+                     (string-contains html-after "<option value='hrp' selected='selected'>Hierarchical Risk Parity (HRP)</option>")
                      (string-contains html-after "data-macro-idx='0' />")
                      (string-contains html-after "data-macro-idx='1' checked='checked' />")
                      (string-contains html-after "buildFrontierPts")
