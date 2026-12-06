@@ -1470,11 +1470,14 @@
               (test-equal "Computes all 7 optimization strategies" 7 (length strategies))
               (test-assert "HRP strategy is present" (and st-hrp #t))
               (test-assert "Black-Litterman strategy is present" (and st-bl #t))
-              (test-assert "HTML includes optHRP and contribution hrp option"
+              (test-assert "HTML includes optHRP, contribution hrp, and frontier click selection UI"
                 (and (string-contains html "function optHRP")
                      (string-contains html "<option value='hrp'")
                      (string-contains html "assetAllocTableData")
                      (string-contains html "aa-opt-strategies-updated")
+                     (string-contains html "frontier-sel-bar")
+                     (string-contains html "findClickedFrontierIndex")
+                     (not (find-strat "frontier-point"))
                      (string-contains html "<option value='configured' selected='selected'>Configured Targets</option>")))
               (test-assert "Frontier curve has >= 2 points"
                 (>= (vector-length (assoc-ref opt-data "frontier")) 2))
@@ -1602,7 +1605,71 @@
                                      (and (>= (list-ref ws i) (- (list-ref min-ws i) 1e-5))
                                           (<= (list-ref ws i) (+ (list-ref max-ws i) 1e-5))))
                                    '(0 1 2)))))))
-               pm-strats))))
+               pm-strats))
+
+            ;; 5. Interactive Frontier Point selection persistence & target dropdown fallback
+            (set-option! options "Macro Classes" "Macro Classes"
+                         "Selicados=40.00;Acoes=40.00;Ouro=20.00")
+            (set-option! options "Optimization" "Selected Frontier Point" "")
+            (set-option! options "Allocation" "Allocation Table Target Source" 'frontier-point)
+            (let* ((html-empty-sf (gnc:options->render asset-allocation-uuid options
+                                                        "test-asset-allocation" "opt-sf-empty"))
+                   (sxml-empty-sf (gnc:options->sxml asset-allocation-uuid options
+                                                     "test-asset-allocation" "opt-sf-empty"
+                                                     #:strip-tag "script")))
+              (test-assert "Empty Selected Frontier Point falls back cleanly with valid XHTML"
+                (and sxml-empty-sf
+                     (string-contains html-empty-sf "<option value='configured' selected='selected'>Configured Targets</option>"))))
+
+            (set-option! options "Optimization" "Selected Frontier Point"
+                         "Selicados=0.300000;Acoes=0.500000;Ouro=0.200000")
+            (set-option! options "Allocation" "Allocation Table Target Source" 'frontier-point)
+            (set-option! options "Allocation" "Contribution Target Source" 'frontier-point)
+            (let* ((rep-sf-id (gnc:make-report asset-allocation-uuid options))
+                   (rep-sf-obj (gnc-report-find rep-sf-id))
+                   (serialized-sf (gnc:report-serialize rep-sf-obj))
+                   (html-sf (gnc:options->render asset-allocation-uuid options
+                                                 "test-asset-allocation" "opt-sf-active"))
+                   (sxml-sf (gnc:options->sxml asset-allocation-uuid options
+                                               "test-asset-allocation" "opt-sf-active"
+                                               #:strip-tag "script"))
+                   (opt-sf (extract-opt-data-json html-sf))
+                   (sf-strats (vector->list (assoc-ref opt-sf "strategies")))
+                   (sf-entry (find (lambda (s) (equal? (assoc-ref s "key") "frontier-point"))
+                                   sf-strats))
+                   (sf-weights (and sf-entry (vector->list (assoc-ref sf-entry "weights"))))
+                   (sf-rc (and sf-entry (vector->list (assoc-ref sf-entry "riskContrib"))))
+                   (tpl-sf (gnc:find-report-template asset-allocation-uuid))
+                   (doc-sf ((gnc:report-template-export-thunk tpl-sf) rep-sf-obj 'csv))
+                   (csv-sf (gnc:html-document-export-string doc-sf))
+                   (sxml-sf-text (sxml->text sxml-sf))
+                   (sel-tag "<option value='frontier-point' selected='selected'>Selected Frontier</option>")
+                   (first-sel (string-contains html-sf sel-tag))
+                   (second-sel (and first-sel
+                                    (string-contains html-sf sel-tag (+ first-sel 1)))))
+              (test-assert "Selected Frontier Point option persists through report serialization"
+                (and (string? serialized-sf)
+                     (string-contains serialized-sf "Selected Frontier Point")
+                     (string-contains serialized-sf "Selicados=0.300000;Acoes=0.500000;Ouro=0.200000")
+                     (string-contains serialized-sf "frontier-point")))
+              (test-assert "Persisted Selected Frontier XHTML parses cleanly" sxml-sf)
+              (test-equal "Persisted Selected Frontier adds 8th strategy" 8 (length sf-strats))
+              (test-assert "Persisted frontier-point strategy has expected weights and riskContrib"
+                (and sf-entry
+                     (equal? (assoc-ref sf-entry "label") "Selected Frontier")
+                     (= (length sf-weights) 3)
+                     (< (abs (- (list-ref sf-weights 0) 0.3)) 1e-5)
+                     (< (abs (- (list-ref sf-weights 1) 0.5)) 1e-5)
+                     (< (abs (- (list-ref sf-weights 2) 0.2)) 1e-5)
+                     (= (length sf-rc) 3)
+                     (< (abs (- (fold + 0.0 sf-rc) 1.0)) 1e-5)))
+              (test-assert "Selected Frontier appears in strategy table, risk table, dropdowns, and CSV"
+                (and (string-contains sxml-sf-text "Selected Frontier")
+                     first-sel
+                     second-sel
+                     (string-contains sxml-sf-text "30.00%")
+                     (string-contains sxml-sf-text "50.00%")
+                     (string-contains csv-sf "Selected Frontier (%)"))))))
         (lambda ()
           (when (file-exists? cdi-path) (delete-file cdi-path))
           (when (file-exists? tmpdir) (rmdir tmpdir))

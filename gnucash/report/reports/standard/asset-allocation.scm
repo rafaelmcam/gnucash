@@ -68,6 +68,7 @@
 (define optname-opt-history-lookback (N_ "History Lookback"))
 (define optname-opt-proxy-brl-cdi (N_ "Proxy BRL cash/fixed accounts with CDI"))
 (define optname-opt-hidden-chart-macros (N_ "Hidden Chart Macro Classes"))
+(define optname-opt-selected-frontier (N_ "Selected Frontier Point"))
 
 (define *cdi-fetch-status* (make-hash-table))
 
@@ -178,7 +179,8 @@
        (vector 'hrp (G_ "Hierarchical Risk Parity (HRP)"))
        (vector 'max-div (G_ "Max Diversification"))
        (vector 'black-litterman (G_ "Black-Litterman"))
-       (vector 'equal-weight (G_ "Equal Weight (1/N)"))))
+       (vector 'equal-weight (G_ "Equal Weight (1/N)"))
+       (vector 'frontier-point (G_ "Selected Frontier"))))
 
     (gnc-register-multichoice-option options
       pagename-allocation optname-alloc-target-source
@@ -192,7 +194,8 @@
        (vector 'hrp (G_ "Hierarchical Risk Parity (HRP)"))
        (vector 'max-div (G_ "Max Diversification"))
        (vector 'black-litterman (G_ "Black-Litterman"))
-       (vector 'equal-weight (G_ "Equal Weight (1/N)"))))
+       (vector 'equal-weight (G_ "Equal Weight (1/N)"))
+       (vector 'frontier-point (G_ "Selected Frontier"))))
 
     (gnc-register-number-range-option options
       pagename-allocation optname-contribution-min-order
@@ -265,6 +268,11 @@
     (gnc-register-string-option options
       pagename-optimization optname-opt-hidden-chart-macros
       "h" (N_ "Semicolon-separated list of macro class names hidden from the Efficient Frontier scatter chart (visual scale only; does not alter optimization calculations).")
+      "")
+
+    (gnc-register-string-option options
+      pagename-optimization optname-opt-selected-frontier
+      "i" (N_ "Semicolon-separated macro class weights (Macro=weight) for a point clicked on the Efficient Frontier curve.")
       "")
 
     ;; General tab
@@ -429,6 +437,72 @@
        (map (lambda (tok)
               (unescape-alloc-token (string-trim-both tok)))
             (string-split raw #\;)))))
+
+(define (parse-selected-frontier-weights raw opt-names)
+  "Parse semicolon-separated Macro=weight string into a normalized weight vector aligned to opt-names."
+  (if (or (not (string? raw))
+          (string-null? (string-trim-both raw))
+          (null? opt-names))
+      #f
+      (let ((name->w (make-hash-table)))
+        (for-each
+         (lambda (tok)
+           (let ((trimmed (string-trim-both tok)))
+             (unless (string-null? trimmed)
+               (let ((eq-idx (string-index trimmed #\=)))
+                 (when (and eq-idx (> eq-idx 0))
+                   (let* ((mname (string-trim-both
+                                  (unescape-alloc-token (substring trimmed 0 eq-idx))))
+                          (val (parse-percent-number (substring trimmed (+ eq-idx 1)))))
+                     (when (and (not (string-null? mname))
+                                val (real? val) (finite? val) (>= val 0.0))
+                       (hash-set! name->w mname val))))))))
+         (string-split raw #\;))
+        (let* ((k (length opt-names))
+               (w (make-vector k 0.0)))
+          (let loop ((i 0) (names opt-names) (tot 0.0))
+            (if (null? names)
+                (if (<= tot 1e-9)
+                    #f
+                    (let norm ((j 0))
+                      (if (< j k)
+                          (begin
+                            (vector-set! w j (/ (vector-ref w j) tot))
+                            (norm (+ j 1)))
+                          w)))
+                (let ((wi (or (hash-ref name->w (car names)) 0.0)))
+                  (vector-set! w i wi)
+                  (loop (+ i 1) (cdr names) (+ tot wi)))))))))
+
+(define (augment-opt-result-with-selected-frontier opt-res selected-frontier-str)
+  "Append the persisted Selected Frontier strategy to opt-res when selected-frontier-str is valid."
+  (if (or (not opt-res) (not (assoc-ref opt-res 'ok)))
+      opt-res
+      (let* ((opt-names (vector->list (assoc-ref opt-res 'names)))
+             (w-vec (parse-selected-frontier-weights selected-frontier-str opt-names)))
+        (if (not w-vec)
+            opt-res
+            (let* ((metrics
+                    (gnc:portfolio-metrics
+                     w-vec
+                     (assoc-ref opt-res 'muPeriod)
+                     (assoc-ref opt-res 'rfPeriod)
+                     (assoc-ref opt-res 'covMatrix)
+                     (assoc-ref opt-res 'periodsPerYear)))
+                   (frontier-strat
+                    `((key . "frontier-point")
+                      (label . ,(G_ "Selected Frontier"))
+                      ,@metrics))
+                   (orig-strats
+                    (filter (lambda (st)
+                              (not (equal? (assoc-ref st 'key) "frontier-point")))
+                            (vector->list (assoc-ref opt-res 'strategies))))
+                   (new-strats (list->vector (append orig-strats (list frontier-strat)))))
+              (map (lambda (p)
+                     (if (eq? (car p) 'strategies)
+                         (cons 'strategies new-strats)
+                         p))
+                   opt-res))))))
 
 (define (parse-allocations-string raw guid->acct)
   (let ((acct->direct (make-hash-table))
@@ -2098,15 +2172,51 @@
            "  window.addEventListener('aa-opt-strategies-updated', function(ev) {\n"
            "    if (!ev || !ev.detail || !ev.detail.strategies || !D.optTargets) return;\n"
            "    var namesArr = ev.detail.names || [], stratsArr = ev.detail.strategies;\n"
+           "    var incomingKeys = {};\n"
            "    for (var s = 0; s < stratsArr.length; s++) {\n"
-           "      var st = stratsArr[s], ot = findOptTarget(st.key);\n"
-           "      if (ot && st.weights) {\n"
-           "        var nextMap = {};\n"
+           "      var st = stratsArr[s];\n"
+           "      if (!st || !st.key) continue;\n"
+           "      incomingKeys[st.key] = true;\n"
+           "      var nextMap = {};\n"
+           "      if (st.weights) {\n"
            "        for (var j = 0; j < namesArr.length && j < st.weights.length; j++) nextMap[namesArr[j]] = st.weights[j] * 100.0;\n"
+           "      }\n"
+           "      var ot = findOptTarget(st.key);\n"
+           "      if (ot) {\n"
            "        ot.weightsByMacro = nextMap;\n"
+           "        if (st.label) ot.label = st.label;\n"
+           "      } else {\n"
+           "        D.optTargets.push({ key: st.key, label: st.label || st.key, weightsByMacro: nextMap });\n"
+           "      }\n"
+           "      if (targetSel) {\n"
+           "        var optEl = null;\n"
+           "        for (var oi = 0; oi < targetSel.options.length; oi++) {\n"
+           "          if (targetSel.options[oi].value === st.key) { optEl = targetSel.options[oi]; break; }\n"
+           "        }\n"
+           "        if (!optEl) {\n"
+           "          optEl = document.createElement('option');\n"
+           "          optEl.value = st.key;\n"
+           "          targetSel.appendChild(optEl);\n"
+           "        }\n"
+           "        optEl.textContent = st.label || st.key;\n"
            "      }\n"
            "    }\n"
-           "    if (targetSel && targetSel.value && targetSel.value !== 'configured') applyTargetSource(targetSel.value, false);\n"
+           "    for (var ti = D.optTargets.length - 1; ti >= 0; ti--) {\n"
+           "      if (!incomingKeys[D.optTargets[ti].key]) D.optTargets.splice(ti, 1);\n"
+           "    }\n"
+           "    if (targetSel) {\n"
+           "      var prevVal = targetSel.value;\n"
+           "      for (var oi = targetSel.options.length - 1; oi >= 0; oi--) {\n"
+           "        var ov = targetSel.options[oi].value;\n"
+           "        if (ov && ov !== 'configured' && !incomingKeys[ov]) targetSel.remove(oi);\n"
+           "      }\n"
+           "      if (prevVal && prevVal !== 'configured' && !incomingKeys[prevVal]) {\n"
+           "        targetSel.value = 'configured';\n"
+           "        applyTargetSource('configured', true);\n"
+           "      } else if (targetSel.value && targetSel.value !== 'configured') {\n"
+           "        applyTargetSource(targetSel.value, false);\n"
+           "      }\n"
+           "    }\n"
            "  });\n"
            "}\n"
            "refreshBands();\n"
@@ -2223,6 +2333,8 @@
             (hiddenChartOptionSection . ,pagename-optimization)
             (hiddenChartOptionName . ,optname-opt-hidden-chart-macros)
             (hiddenChartMacros . ,(list->vector hidden-macros))
+            (selectedFrontierOptionSection . ,pagename-optimization)
+            (selectedFrontierOptionName . ,optname-opt-selected-frontier)
             (macroSpecs . ,(list->vector
                             (map (lambda (m)
                                    `((name . ,(list-ref m 0))
@@ -2266,7 +2378,10 @@
                        (errRange . ,(G_ "Values must be between 0% and 100%."))
                        (errMinGtMax . ,(G_ "Min % cannot exceed Max % for a macro class."))
                        (errSumMin . ,(G_ "Sum of Min % bounds cannot exceed 100%."))
-                       (errSumMax . ,(G_ "Sum of Max % bounds must be at least 100%."))))))
+                       (errSumMax . ,(G_ "Sum of Max % bounds must be at least 100%."))
+                       (selectedFrontier . ,(G_ "Selected Frontier"))
+                       (frontierClickHint . ,(G_ "Click any point on the Efficient Frontier curve to select it as a strategy."))
+                       (clearSelection . ,(G_ "Clear Selection"))))))
          (json-str (gnc:substring-replace
                     (scm->json-string payload #:pretty #f)
                     "</" "<\\/"))
@@ -2317,7 +2432,17 @@
            "var FRONTIER_DATASET_IDX = 0;\n"
            "var MACRO_DATASET_IDX = 2;\n"
            "var currentFrontier = D.frontier;\n"
-           "var currentStrats = D.strategies;\n"
+           "var baseStrategies = [];\n"
+           "var selectedFrontier = null;\n"
+           "for (var s0 = 0; s0 < D.strategies.length; s0++) {\n"
+           "  if (D.strategies[s0] && D.strategies[s0].key === 'frontier-point') selectedFrontier = D.strategies[s0];\n"
+           "  else baseStrategies.push(D.strategies[s0]);\n"
+           "}\n"
+           "var baseStrats = baseStrategies.slice();\n"
+           "function getAllStrats() {\n"
+           "  return selectedFrontier ? baseStrats.concat([selectedFrontier]) : baseStrats.slice();\n"
+           "}\n"
+           "var currentStrats = getAllStrats();\n"
            "var hiddenMacros = {};\n"
            "if (D.hiddenChartMacros && D.hiddenChartMacros.length) {\n"
            "  for (var h = 0; h < D.hiddenChartMacros.length; h++) {\n"
@@ -2730,10 +2855,11 @@
            "}\n"
            "function isDatasetVisible(dsIdx) {\n"
            "  if (!optChart || typeof optChart.getDatasetMeta !== 'function') return true;\n"
+           "  if (!optChart.data || !optChart.data.datasets || dsIdx < 0 || dsIdx >= optChart.data.datasets.length) return true;\n"
            "  var meta = optChart.getDatasetMeta(dsIdx);\n"
            "  if (!meta) return true;\n"
            "  if (meta.hidden === true) return false;\n"
-           "  if (meta.hidden === null && optChart.data && optChart.data.datasets && optChart.data.datasets[dsIdx] && optChart.data.datasets[dsIdx].hidden === true) return false;\n"
+           "  if (meta.hidden === null && optChart.data.datasets[dsIdx] && optChart.data.datasets[dsIdx].hidden === true) return false;\n"
            "  return true;\n"
            "}\n"
            "function interpFrontierPt(f0, f1, t) {\n"
@@ -2825,7 +2951,7 @@
            "  var macroPts = buildMacroPts();\n"
            "  var rfLabel = (D.rfSource === 'cdi') ? D.labels.cdi : D.labels.fallbackRf;\n"
            "  var datasets = [\n"
-           "    { label: D.labels.frontier, data: frontierPts, showLine: true, fill: false, borderColor: '#64748b', backgroundColor: '#64748b', borderWidth: 2, pointRadius: 2, pointHoverRadius: 4, tension: 0 },\n"
+           "    { label: D.labels.frontier, data: frontierPts, showLine: true, fill: false, borderColor: '#64748b', backgroundColor: '#64748b', borderWidth: 2, pointRadius: 4, pointHoverRadius: 7, pointHitRadius: 10, tension: 0 },\n"
            "    { label: rfLabel, data: [pt(0.0, D.rfAnnual, { label: rfLabel })], showLine: false, backgroundColor: '#f59e0b', borderColor: '#b45309', borderWidth: 2, pointStyle: 'star', pointRadius: 8, pointHoverRadius: 10 },\n"
            "    { label: D.labels.macros, data: macroPts, showLine: false, backgroundColor: '#94a3b8', borderColor: '#475569', borderWidth: 1.5, pointStyle: 'circle', pointRadius: 5, pointHoverRadius: 7 },\n"
            "    { label: D.labels.currentTarget, data: [pt(D.currentTarget.annVol, D.currentTarget.annReturn, D.currentTarget)], showLine: false, backgroundColor: '#0ea5e9', borderColor: '#0369a1', borderWidth: 2, pointStyle: 'rectRot', pointRadius: 7, pointHoverRadius: 9 },\n"
@@ -2841,41 +2967,92 @@
            "    { bg: '#6b7280', bd: '#374151', shape: 'dash' }\n"
            "  ];\n"
            "  for (var s = 0; s < stratsArr.length; s++) {\n"
-           "    var st = stratsArr[s], sty = stratStyles[s % stratStyles.length];\n"
-           "    datasets.push({ label: st.label, data: [pt(st.annVol, st.annReturn, st)], showLine: false, backgroundColor: sty.bg, borderColor: sty.bd, borderWidth: 2, pointStyle: sty.shape, pointRadius: 7, pointHoverRadius: 9 });\n"
+           "    var st = stratsArr[s];\n"
+           "    if (st && st.key === 'frontier-point') {\n"
+           "      datasets.push({ label: st.label, data: [pt(st.annVol, st.annReturn, st)], showLine: false, backgroundColor: '#06b6d4', borderColor: '#0e7490', borderWidth: 3, pointStyle: 'rectRot', pointRadius: 9, pointHoverRadius: 11 });\n"
+           "    } else {\n"
+           "      var sty = stratStyles[s % stratStyles.length];\n"
+           "      datasets.push({ label: st.label, data: [pt(st.annVol, st.annReturn, st)], showLine: false, backgroundColor: sty.bg, borderColor: sty.bd, borderWidth: 2, pointStyle: sty.shape, pointRadius: 7, pointHoverRadius: 9 });\n"
+           "    }\n"
            "  }\n"
            "  return datasets;\n"
            "}\n"
-           "function updateStrategyTable(stratsArr) {\n"
-           "  var tbl = document.getElementById(wid + '-strat-tbl');\n"
+           "function syncTableColumns(tbl, cols) {\n"
            "  if (!tbl) return;\n"
-           "  var tbody = tbl.querySelector('tbody');\n"
-           "  if (!tbody) return;\n"
-           "  var rows = tbody.querySelectorAll('tr');\n"
-           "  var cols = [D.currentTarget, D.currentActual].concat(stratsArr);\n"
-           "  for (var i = 0; i < n && i < rows.length; i++) {\n"
-           "    var cells = rows[i].querySelectorAll('td');\n"
-           "    for (var c = 0; c < cols.length && c + 1 < cells.length; c++) {\n"
-           "      cells[c + 1].textContent = (cols[c].weights[i] * 100.0).toFixed(2) + '%';\n"
+           "  var targetLen = 1 + cols.length;\n"
+           "  var trHead = tbl.querySelector('thead tr');\n"
+           "  if (trHead) {\n"
+           "    var ths = trHead.querySelectorAll('th');\n"
+           "    while (ths.length < targetLen) {\n"
+           "      trHead.appendChild(document.createElement('th'));\n"
+           "      ths = trHead.querySelectorAll('th');\n"
+           "    }\n"
+           "    while (ths.length > targetLen) {\n"
+           "      trHead.removeChild(ths[ths.length - 1]);\n"
+           "      ths = trHead.querySelectorAll('th');\n"
+           "    }\n"
+           "    for (var c = 0; c < cols.length; c++) {\n"
+           "      if (c >= 2 && cols[c].label) ths[c + 1].textContent = cols[c].label;\n"
+           "      ths[c + 1].classList.toggle('aa-frontier-col', cols[c].key === 'frontier-point');\n"
            "    }\n"
            "  }\n"
-           "  var metricSpecs = [\n"
-           "    { off: n + 1, key: 'annReturn', fmt: function(v) { return (v * 100.0).toFixed(2) + '%'; } },\n"
-           "    { off: n + 2, key: 'annVol', fmt: function(v) { return (v * 100.0).toFixed(2) + '%'; } },\n"
-           "    { off: n + 3, key: 'sharpe', fmt: function(v) { return v.toFixed(2); } },\n"
-           "    { off: n + 4, key: 'divRatio', fmt: function(v) { return v.toFixed(2); } }\n"
-           "  ];\n"
-           "  for (var m = 0; m < metricSpecs.length; m++) {\n"
-           "    var sp = metricSpecs[m];\n"
-           "    if (sp.off < rows.length) {\n"
-           "      var mcells = rows[sp.off].querySelectorAll('td');\n"
-           "      for (var c = 0; c < cols.length && c + 1 < mcells.length; c++) {\n"
-           "        mcells[c + 1].textContent = sp.fmt(cols[c][sp.key]);\n"
+           "  var tb = tbl.querySelector('tbody');\n"
+           "  if (!tb) return;\n"
+           "  var trs = tb.querySelectorAll('tr');\n"
+           "  for (var r = 0; r < trs.length; r++) {\n"
+           "    var isTotal = (r === n);\n"
+           "    var tds = trs[r].querySelectorAll('td');\n"
+           "    while (tds.length < targetLen) {\n"
+           "      var ntd = document.createElement('td');\n"
+           "      ntd.className = isTotal ? 'total-number-cell' : 'number-cell';\n"
+           "      if (isTotal) ntd.textContent = '100.00%';\n"
+           "      trs[r].appendChild(ntd);\n"
+           "      tds = trs[r].querySelectorAll('td');\n"
+           "    }\n"
+           "    while (tds.length > targetLen) {\n"
+           "      trs[r].removeChild(tds[tds.length - 1]);\n"
+           "      tds = trs[r].querySelectorAll('td');\n"
+           "    }\n"
+           "    for (var c = 0; c < cols.length; c++) {\n"
+           "      if (isTotal) tds[c + 1].textContent = '100.00%';\n"
+           "      tds[c + 1].classList.toggle('aa-frontier-col', cols[c].key === 'frontier-point');\n"
+           "    }\n"
+           "  }\n"
+           "}\n"
+           "function updateStrategyTable(stratsArr) {\n"
+           "  var cols = [D.currentTarget, D.currentActual].concat(stratsArr);\n"
+           "  var tbl = document.getElementById(wid + '-strat-tbl');\n"
+           "  if (tbl) {\n"
+           "    syncTableColumns(tbl, cols);\n"
+           "    var tbody = tbl.querySelector('tbody');\n"
+           "    if (tbody) {\n"
+           "      var rows = tbody.querySelectorAll('tr');\n"
+           "      for (var i = 0; i < n && i < rows.length; i++) {\n"
+           "        var cells = rows[i].querySelectorAll('td');\n"
+           "        for (var c = 0; c < cols.length && c + 1 < cells.length; c++) {\n"
+           "          cells[c + 1].textContent = (cols[c].weights[i] * 100.0).toFixed(2) + '%';\n"
+           "        }\n"
+           "      }\n"
+           "      var metricSpecs = [\n"
+           "        { off: n + 1, key: 'annReturn', fmt: function(v) { return (v * 100.0).toFixed(2) + '%'; } },\n"
+           "        { off: n + 2, key: 'annVol', fmt: function(v) { return (v * 100.0).toFixed(2) + '%'; } },\n"
+           "        { off: n + 3, key: 'sharpe', fmt: function(v) { return v.toFixed(2); } },\n"
+           "        { off: n + 4, key: 'divRatio', fmt: function(v) { return v.toFixed(2); } }\n"
+           "      ];\n"
+           "      for (var m = 0; m < metricSpecs.length; m++) {\n"
+           "        var sp = metricSpecs[m];\n"
+           "        if (sp.off < rows.length) {\n"
+           "          var mcells = rows[sp.off].querySelectorAll('td');\n"
+           "          for (var c = 0; c < cols.length && c + 1 < mcells.length; c++) {\n"
+           "            mcells[c + 1].textContent = sp.fmt(cols[c][sp.key]);\n"
+           "          }\n"
+           "        }\n"
            "      }\n"
            "    }\n"
            "  }\n"
            "  var rtbl = document.getElementById(wid + '-risk-tbl');\n"
            "  if (rtbl) {\n"
+           "    syncTableColumns(rtbl, cols);\n"
            "    var rtbody = rtbl.querySelector('tbody');\n"
            "    if (rtbody) {\n"
            "      var rrows = rtbody.querySelectorAll('tr');\n"
@@ -2970,6 +3147,90 @@
            "  }\n"
            "  if (persist) syncHiddenChartMacros();\n"
            "}\n"
+           "function serializeSelectedFrontier() {\n"
+           "  if (!selectedFrontier || !selectedFrontier.weights) return '';\n"
+           "  var parts = [];\n"
+           "  for (var i = 0; i < D.names.length && i < selectedFrontier.weights.length; i++) {\n"
+           "    parts.push(escapeMacroToken(D.names[i]) + '=' + selectedFrontier.weights[i].toFixed(6));\n"
+           "  }\n"
+           "  return parts.join(';');\n"
+           "}\n"
+           "function syncSelectedFrontier() {\n"
+           "  if (!D.selectedFrontierOptionName) return;\n"
+           "  syncReportOptions(D.reportId, [{\n"
+           "    section: D.selectedFrontierOptionSection,\n"
+           "    name: D.selectedFrontierOptionName,\n"
+           "    value: serializeSelectedFrontier()\n"
+           "  }]);\n"
+           "}\n"
+           "function broadcastStrategies(stratsArr) {\n"
+           "  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {\n"
+           "    try {\n"
+           "      window.dispatchEvent(new CustomEvent('aa-opt-strategies-updated', {\n"
+           "        detail: { names: D.names, strategies: stratsArr }\n"
+           "      }));\n"
+           "    } catch (e) {}\n"
+           "  }\n"
+           "}\n"
+           "function updateFrontierSelectionBar() {\n"
+           "  var barEl = document.getElementById(wid + '-frontier-sel-bar');\n"
+           "  var txtEl = document.getElementById(wid + '-frontier-sel-text');\n"
+           "  var clrEl = document.getElementById(wid + '-frontier-sel-clear');\n"
+           "  if (barEl) barEl.classList.toggle('active', !!selectedFrontier);\n"
+           "  if (clrEl) clrEl.style.display = selectedFrontier ? '' : 'none';\n"
+           "  if (txtEl) {\n"
+           "    if (!selectedFrontier) {\n"
+           "      txtEl.textContent = D.labels.frontierClickHint;\n"
+           "    } else {\n"
+           "      var wp = [];\n"
+           "      for (var k = 0; k < D.names.length && selectedFrontier.weights && k < selectedFrontier.weights.length; k++) {\n"
+           "        wp.push(D.names[k] + ' ' + (selectedFrontier.weights[k] * 100.0).toFixed(1) + '%');\n"
+           "      }\n"
+           "      txtEl.textContent = D.labels.selectedFrontier + ': ' +\n"
+           "        D.labels.retLbl + ' ' + (selectedFrontier.annReturn * 100.0).toFixed(2) + '% | ' +\n"
+           "        D.labels.volLbl + ' ' + (selectedFrontier.annVol * 100.0).toFixed(2) + '% | ' +\n"
+           "        D.labels.sharpeLbl + ' ' + selectedFrontier.sharpe.toFixed(2) + ' — ' + wp.join(', ');\n"
+           "    }\n"
+           "  }\n"
+           "}\n"
+           "function refreshChartDatasets() {\n"
+           "  if (!optChart) return;\n"
+           "  optChart.active = [];\n"
+           "  optChart.lastActive = [];\n"
+           "  optChart.data.datasets = buildDatasets(currentFrontier, currentStrats);\n"
+           "  optChart.update();\n"
+           "}\n"
+           "function selectFrontierWeights(rawW, persist) {\n"
+           "  if (!rawW || rawW.length !== n) return;\n"
+           "  var w = new Array(n), tot = 0.0;\n"
+           "  for (var i = 0; i < n; i++) {\n"
+           "    var vi = Number(rawW[i]);\n"
+           "    w[i] = (isFinite(vi) && vi > 0.0) ? vi : 0.0;\n"
+           "    tot += w[i];\n"
+           "  }\n"
+           "  if (tot <= 1e-12) return;\n"
+           "  for (var i = 0; i < n; i++) w[i] /= tot;\n"
+           "  var m = metricsFor(w, D.muPeriod, D.rfPeriod, D.covMatrix, D.periodsPerYear);\n"
+           "  m.key = 'frontier-point';\n"
+           "  m.label = D.labels.selectedFrontier;\n"
+           "  selectedFrontier = m;\n"
+           "  currentStrats = getAllStrats();\n"
+           "  refreshChartDatasets();\n"
+           "  updateStrategyTable(currentStrats);\n"
+           "  updateFrontierSelectionBar();\n"
+           "  broadcastStrategies(currentStrats);\n"
+           "  if (persist) syncSelectedFrontier();\n"
+           "}\n"
+           "function clearSelectedFrontier(persist) {\n"
+           "  if (!selectedFrontier) return;\n"
+           "  selectedFrontier = null;\n"
+           "  currentStrats = getAllStrats();\n"
+           "  refreshChartDatasets();\n"
+           "  updateStrategyTable(currentStrats);\n"
+           "  updateFrontierSelectionBar();\n"
+           "  broadcastStrategies(currentStrats);\n"
+           "  if (persist) syncSelectedFrontier();\n"
+           "}\n"
            "function recalculate() {\n"
            "  var b = showStatus(); if (!b) return;\n"
            "  var lo = new Array(n), hi = new Array(n);\n"
@@ -2977,8 +3238,8 @@
            "  var mu = D.muPeriod, rf = D.rfPeriod, cov = D.covMatrix, P = D.periodsPerYear;\n"
            "  var wrap = function(orig, w) { var m = metricsFor(w, mu, rf, cov, P); m.key = orig.key; m.label = orig.label; return m; };\n"
            "  var strats = [], wSh = null;\n"
-           "  for (var s = 0; s < D.strategies.length; s++) {\n"
-           "    var orig = D.strategies[s];\n"
+           "  for (var s = 0; s < baseStrategies.length; s++) {\n"
+           "    var orig = baseStrategies[s];\n"
            "    if (orig.key === 'min-variance') strats.push(wrap(orig, optMinVariance(cov, lo, hi)));\n"
            "    else if (orig.key === 'max-sharpe') { wSh = optMaxSharpe(mu, rf, cov, lo, hi); strats.push(wrap(orig, wSh)); }\n"
            "    else if (orig.key === 'risk-parity') strats.push(wrap(orig, optRiskParity(cov, lo, hi)));\n"
@@ -2987,18 +3248,27 @@
            "    else if (orig.key === 'black-litterman') strats.push(wrap(orig, optMaxSharpe(D.muBLPeriod || mu, rf, cov, lo, hi)));\n"
            "    else strats.push(orig);\n"
            "  }\n"
+           "  baseStrats = strats;\n"
            "  var frontier = computeFrontierJS(mu, cov, lo, hi, P, rf, wSh);\n"
-           "  currentFrontier = frontier;\n"
-           "  currentStrats = strats;\n"
-           "  if (optChart) { optChart.data.datasets = buildDatasets(currentFrontier, currentStrats); optChart.update(); }\n"
-           "  updateStrategyTable(strats);\n"
-           "  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {\n"
-           "    try {\n"
-           "      window.dispatchEvent(new CustomEvent('aa-opt-strategies-updated', {\n"
-           "        detail: { names: D.names, strategies: strats }\n"
-           "      }));\n"
-           "    } catch (e) {}\n"
+           "  if (selectedFrontier && frontier && frontier.length > 0) {\n"
+           "    var targetVol = selectedFrontier.annVol, bestPt = frontier[0], bestDist = Math.abs(frontier[0].annVol - targetVol);\n"
+           "    for (var fi = 1; fi < frontier.length; fi++) {\n"
+           "      var dist = Math.abs(frontier[fi].annVol - targetVol);\n"
+           "      if (dist < bestDist) { bestDist = dist; bestPt = frontier[fi]; }\n"
+           "    }\n"
+           "    if (bestPt && bestPt.weights) {\n"
+           "      var sm = metricsFor(bestPt.weights, mu, rf, cov, P);\n"
+           "      sm.key = 'frontier-point'; sm.label = D.labels.selectedFrontier;\n"
+           "      selectedFrontier = sm;\n"
+           "      syncSelectedFrontier();\n"
+           "    }\n"
            "  }\n"
+           "  currentFrontier = frontier;\n"
+           "  currentStrats = getAllStrats();\n"
+           "  refreshChartDatasets();\n"
+           "  updateStrategyTable(currentStrats);\n"
+           "  updateFrontierSelectionBar();\n"
+           "  broadcastStrategies(currentStrats);\n"
            "}\n"
            "function setBoundsInputs(loArr, hiArr) {\n"
            "  var card = document.getElementById(wid + '-card');\n"
@@ -3044,18 +3314,52 @@
            "    for (var c = 0; c < chks.length; c++) chks[c].checked = true;\n"
            "    refreshChartMacroVisibility(true);\n"
            "  };\n"
+           "  var clrBtn = document.getElementById(wid + '-frontier-sel-clear');\n"
+           "  if (clrBtn) clrBtn.onclick = function() { clearSelectedFrontier(true); };\n"
            "}\n"
            "showStatus();\n"
+           "if (selectedFrontier) updateStrategyTable(currentStrats);\n"
+           "updateFrontierSelectionBar();\n"
            "var canvas = document.getElementById(wid + '-canvas');\n"
            "if (!canvas || typeof Chart !== 'function') return;\n"
+           "function findClickedFrontierIndex(evt, elements) {\n"
+           "  if (elements && elements.length) {\n"
+           "    for (var i = 0; i < elements.length; i++) {\n"
+           "      if (elements[i]._datasetIndex === FRONTIER_DATASET_IDX) return elements[i]._index;\n"
+           "    }\n"
+           "  }\n"
+           "  if (!optChart || !Chart.helpers || typeof Chart.helpers.getRelativePosition !== 'function') return -1;\n"
+           "  var pos = Chart.helpers.getRelativePosition(evt, optChart);\n"
+           "  var meta = optChart.getDatasetMeta(FRONTIER_DATASET_IDX);\n"
+           "  if (!meta || meta.hidden || !meta.data) return -1;\n"
+           "  var bestIdx = -1, bestD2 = 225.0;\n"
+           "  for (var i = 0; i < meta.data.length; i++) {\n"
+           "    var vm = meta.data[i]._view;\n"
+           "    if (!vm) continue;\n"
+           "    var dx = pos.x - vm.x, dy = pos.y - vm.y, d2 = dx * dx + dy * dy;\n"
+           "    if (d2 <= bestD2) { bestD2 = d2; bestIdx = i; }\n"
+           "  }\n"
+           "  return bestIdx;\n"
+           "}\n"
            "optChart = new Chart(canvas.getContext('2d'), {\n"
            "  type: 'scatter',\n"
-           "  data: { datasets: buildDatasets(D.frontier, D.strategies) },\n"
+           "  data: { datasets: buildDatasets(currentFrontier, currentStrats) },\n"
            "  options: {\n"
            "    responsive: true,\n"
            "    maintainAspectRatio: false,\n"
            "    animation: { duration: 150 },\n"
            "    chartArea: { backgroundColor: '#fffdf6' },\n"
+           "    onHover: function(evt, elements) {\n"
+           "      if (!evt || !evt.target) return;\n"
+           "      evt.target.style.cursor = (findClickedFrontierIndex(evt, elements) >= 0) ? 'pointer' : 'default';\n"
+           "    },\n"
+           "    onClick: function(evt, elements) {\n"
+           "      var idx = findClickedFrontierIndex(evt, elements);\n"
+           "      if (idx < 0 || !optChart || !optChart.data || !optChart.data.datasets) return;\n"
+           "      var ds0 = optChart.data.datasets[FRONTIER_DATASET_IDX];\n"
+           "      var p = (ds0 && ds0.data && idx < ds0.data.length) ? ds0.data[idx] : null;\n"
+           "      if (p && p.meta && p.meta.weights) selectFrontierWeights(p.meta.weights, true);\n"
+           "    },\n"
            "    legend: {\n"
            "      position: 'right',\n"
            "      labels: { boxWidth: 12 },\n"
@@ -3123,6 +3427,10 @@
       ".aa-chart-vis-item { display:inline-flex; align-items:center; gap:4px; cursor:pointer; user-select:none; padding:1px 6px; border-radius:3px; background:#f8fafc; border:1px solid #e2e8f0; }\n"
       ".aa-chart-vis-item:hover { background:#f1f5f9; }\n"
       ".aa-chart-vis-bar button { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#1f2937; padding:2px 8px; font-size:0.92em; cursor:pointer; margin-left:auto; }\n"
+      ".aa-frontier-sel-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:4px; padding:6px 10px; margin-top:8px; font-size:0.84em; color:#334155; }\n"
+      ".aa-frontier-sel-bar.active { background:#ecfeff; border-color:#67e8f9; color:#155e75; font-weight:500; }\n"
+      ".aa-frontier-sel-bar button { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#1f2937; padding:2px 8px; font-size:0.92em; cursor:pointer; }\n"
+      ".aa-frontier-col { background:#ecfeff; }\n"
       "</style>\n"
       "<div class='aa-opt-card' id='" wid "-card' style='width:" width-css ";'>\n"
       "  <div class='aa-opt-title'>" (gnc:html-string-sanitize title-text) "</div>\n"
@@ -3150,6 +3458,10 @@
       "  </div>\n"
       "  <div style='position:relative;height:" (number->string canvas-px) "px;'>\n"
       "    <canvas id='" wid "-canvas'></canvas>\n"
+      "  </div>\n"
+      "  <div class='aa-frontier-sel-bar' id='" wid "-frontier-sel-bar'>\n"
+      "    <span id='" wid "-frontier-sel-text'></span>\n"
+      "    <button type='button' id='" wid "-frontier-sel-clear' style='display:none;'>" (gnc:html-string-sanitize (G_ "Clear Selection")) "</button>\n"
       "  </div>\n"
       "</div>\n"
       "<script type='text/javascript'>\n"
@@ -3900,23 +4212,60 @@
            "  window.addEventListener('aa-opt-strategies-updated', function(ev) {\n"
            "    if (!ev || !ev.detail || !ev.detail.strategies || !D.optTargets) return;\n"
            "    var namesArr = ev.detail.names || [], stratsArr = ev.detail.strategies;\n"
+           "    var selEl = document.getElementById(wid + '-target-src');\n"
+           "    var incomingKeys = {};\n"
            "    var wByName = function(st) {\n"
            "      var m = {};\n"
            "      for (var j = 0; j < namesArr.length && st.weights && j < st.weights.length; j++) m[namesArr[j]] = st.weights[j];\n"
            "      return m;\n"
            "    };\n"
            "    for (var s = 0; s < stratsArr.length; s++) {\n"
-           "      var st = stratsArr[s], mapN = wByName(st);\n"
+           "      var st = stratsArr[s];\n"
+           "      if (!st || !st.key) continue;\n"
+           "      incomingKeys[st.key] = true;\n"
+           "      var mapN = wByName(st);\n"
+           "      var nextW = new Array(n);\n"
+           "      for (var i = 0; i < n; i++) nextW[i] = mapN.hasOwnProperty(D.names[i]) ? mapN[D.names[i]] : 0.0;\n"
+           "      var matchedT = null;\n"
            "      for (var t = 0; t < D.optTargets.length; t++) {\n"
-           "        if (D.optTargets[t].key === st.key) {\n"
-           "          var nextW = new Array(n);\n"
-           "          for (var i = 0; i < n; i++) nextW[i] = mapN.hasOwnProperty(D.names[i]) ? mapN[D.names[i]] : 0.0;\n"
-           "          D.optTargets[t].weights = nextW;\n"
+           "        if (D.optTargets[t].key === st.key) { matchedT = D.optTargets[t]; break; }\n"
+           "      }\n"
+           "      if (matchedT) {\n"
+           "        matchedT.weights = nextW;\n"
+           "        if (st.label) matchedT.label = st.label;\n"
+           "      } else {\n"
+           "        D.optTargets.push({ key: st.key, label: st.label || st.key, weights: nextW });\n"
+           "      }\n"
+           "      if (selEl) {\n"
+           "        var optEl = null;\n"
+           "        for (var oi = 0; oi < selEl.options.length; oi++) {\n"
+           "          if (selEl.options[oi].value === st.key) { optEl = selEl.options[oi]; break; }\n"
            "        }\n"
+           "        if (!optEl) {\n"
+           "          optEl = document.createElement('option');\n"
+           "          optEl.value = st.key;\n"
+           "          selEl.appendChild(optEl);\n"
+           "        }\n"
+           "        optEl.textContent = st.label || st.key;\n"
            "      }\n"
            "    }\n"
-           "    var selEl = document.getElementById(wid + '-target-src');\n"
-           "    if (selEl && selEl.value && selEl.value !== 'configured') updateUI();\n"
+           "    for (var ti = D.optTargets.length - 1; ti >= 0; ti--) {\n"
+           "      if (!incomingKeys[D.optTargets[ti].key]) D.optTargets.splice(ti, 1);\n"
+           "    }\n"
+           "    if (selEl) {\n"
+           "      var prevVal = selEl.value;\n"
+           "      for (var oi = selEl.options.length - 1; oi >= 0; oi--) {\n"
+           "        var ov = selEl.options[oi].value;\n"
+           "        if (ov && ov !== 'configured' && !incomingKeys[ov]) selEl.remove(oi);\n"
+           "      }\n"
+           "      if (prevVal && prevVal !== 'configured' && !incomingKeys[prevVal]) {\n"
+           "        selEl.value = 'configured';\n"
+           "        updateUI();\n"
+           "        syncContribOptions();\n"
+           "      } else if (selEl.value && selEl.value !== 'configured') {\n"
+           "        updateUI();\n"
+           "      }\n"
+           "    }\n"
            "  });\n"
            "}\n"
            "})();\n")))
@@ -4336,6 +4685,7 @@
          (opt-history-lookback (get-option pagename-optimization optname-opt-history-lookback))
          (opt-proxy-brl-cdi? (get-option pagename-optimization optname-opt-proxy-brl-cdi))
          (opt-hidden-chart-macros (get-option pagename-optimization optname-opt-hidden-chart-macros))
+         (opt-selected-frontier (get-option pagename-optimization optname-opt-selected-frontier))
          (chart-filter-mode (get-option gnc:pagename-display optname-chart-filter-mode))
          (chart-top-n (get-option gnc:pagename-display optname-chart-top-n))
          (chart-min-pct (get-option gnc:pagename-display optname-chart-min-pct))
@@ -4690,7 +5040,10 @@
                               opt-cov-estimator opt-bl-view-pct
                               opt-history-lookback opt-proxy-brl-cdi?
                               interval acct-end-val acct->direct)))
-                       (opt-res (and opt-ctx (assoc-ref opt-ctx 'result)))
+                       (opt-res (and opt-ctx
+                                     (augment-opt-result-with-selected-frontier
+                                      (assoc-ref opt-ctx 'result)
+                                      opt-selected-frontier)))
                        (macro-tree-data
                         (build-macro-alloc-tree-data
                          active-macro-nodes acct->direct acct->eff-macro
