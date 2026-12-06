@@ -1909,6 +1909,11 @@
             rid (assoc-ref opt-init "reportId"))
           (test-equal "Initial optimization JSON carries both macroSpecs"
             2 (vector-length (assoc-ref opt-init "macroSpecs")))
+          (test-equal "Initial hiddenChartMacros defaults to empty vector"
+            #() (assoc-ref opt-init "hiddenChartMacros"))
+          (test-assert "Initial HTML renders checked chart visibility checkboxes for all macro classes"
+            (and (string-contains html-init "data-macro-idx='0' checked='checked' />")
+                 (string-contains html-init "data-macro-idx='1' checked='checked' />")))
 
           ;; Clear needs-save before testing invalid and valid live-option updates
           (gnc:report-set-needs-save?! report-obj #f)
@@ -1947,7 +1952,10 @@
                                   (value . "min-variance"))
                                  ((section . "Macro Classes")
                                   (name . "Macro Classes")
-                                  (value . "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0"))))))))
+                                  (value . "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0"))
+                                 ((section . "Optimization")
+                                  (name . "Hidden Chart Macro Classes")
+                                  (value . "Stocks"))))))))
             (test-assert "gnc:report-apply-live-options-json succeeds"
               (gnc:report-apply-live-options-json payload))
             (test-assert "Report marked needs-save after live JS option sync"
@@ -1969,7 +1977,10 @@
                 'min-variance (gnc-optiondb-lookup-value ropts "Allocation" "Contribution Target Source"))
               (test-equal "Macro Classes min/max bounds persisted"
                 "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0"
-                (gnc-optiondb-lookup-value ropts "Macro Classes" "Macro Classes")))
+                (gnc-optiondb-lookup-value ropts "Macro Classes" "Macro Classes"))
+              (test-equal "Hidden Chart Macro Classes persisted"
+                "Stocks"
+                (gnc-optiondb-lookup-value ropts "Optimization" "Hidden Chart Macro Classes")))
 
             ;; Verify Save Config serialization outputs all persisted options
             (let ((saved-str (gnc:report-serialize report-obj)))
@@ -1981,32 +1992,49 @@
                      (string-contains saved-str "300.0")
                      (string-contains saved-str "waterfill-l2")
                      (string-contains saved-str "min-variance")
-                     (string-contains saved-str "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0"))))
+                     (string-contains saved-str "Stocks=40.00|15.0|75.0;Fixed=60.00|25.0|85.0")
+                     (string-contains saved-str "Hidden Chart Macro Classes")
+                     (string-contains saved-str "\"Stocks\"")))))
 
             ;; Re-render report and verify HTML inputs & JSON reflect persisted values
             (gnc:report-set-dirty?! report-obj #t)
             (let* ((html-after (gnc:report-render-html report-obj #f))
                    (contrib-after (extract-contrib-data-json html-after))
-                   (opt-after (extract-opt-data-json html-after)))
+                   (opt-after (extract-opt-data-json html-after))
+                   (sxml-after (gnc:options->sxml asset-allocation-uuid
+                                                  (gnc:report-options report-obj)
+                                                  "test-asset-allocation"
+                                                  "live-hidden-chart-macros"
+                                                  #:strip-tag "script")))
+              (test-assert "Strict XHTML parses cleanly with hidden chart macro checkboxes"
+                sxml-after)
               (test-assert "Re-rendered HTML pre-populates band, cash, min-order inputs and selected options"
                 (and (string-contains html-after "value='3.5'")
                      (string-contains html-after "value='12.5'")
                      (string-contains html-after "value='2500.00'")
                      (string-contains html-after "value='300.00'")
                      (string-contains html-after "<option value='waterfill-l2' selected='selected'>")
-                     (string-contains html-after "<option value='min-variance' selected='selected'>")))
+                     (string-contains html-after "<option value='min-variance' selected='selected'>")
+                     (string-contains html-after "data-macro-idx='0' />")
+                     (string-contains html-after "data-macro-idx='1' checked='checked' />")
+                     (string-contains html-after "buildFrontierPts")
+                     (string-contains html-after "clipSegmentToBox")
+                     (string-contains html-after "FRONTIER_DATASET_IDX")))
               (test-assert "Re-rendered contrib JSON reflects 2500 cash, 300 minOrder, waterfill-l2, min-variance"
                 (and (< (abs (- (assoc-ref contrib-after "initialCash") 2500.0)) 1e-6)
                      (< (abs (- (assoc-ref contrib-after "initialMinOrder") 300.0)) 1e-6)
                      (equal? "waterfill-l2" (assoc-ref contrib-after "initialStrategy"))
                      (equal? "min-variance" (assoc-ref contrib-after "initialTargetSource"))))
-              (test-assert "Re-rendered opt JSON reflects persisted minWeights/maxWeights"
+              (test-assert "Re-rendered opt JSON reflects persisted minWeights/maxWeights and hiddenChartMacros without dropping optimization classes"
                 (let ((lo (assoc-ref opt-after "minWeights"))
                       (hi (assoc-ref opt-after "maxWeights")))
                   (and (< (abs (- (vector-ref lo 0) 0.15)) 1e-6)
                        (< (abs (- (vector-ref lo 1) 0.25)) 1e-6)
                        (< (abs (- (vector-ref hi 0) 0.75)) 1e-6)
-                       (< (abs (- (vector-ref hi 1) 0.85)) 1e-6)))))))))
+                       (< (abs (- (vector-ref hi 1) 0.85)) 1e-6)
+                       (equal? #("Stocks") (assoc-ref opt-after "hiddenChartMacros"))
+                       (= 2 (vector-length (assoc-ref opt-after "names")))
+                       (= 2 (vector-length (assoc-ref opt-after "macroStats"))))))))))
     (teardown)))
 
 (define (write-test-csv path headers rows)

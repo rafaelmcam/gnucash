@@ -66,6 +66,7 @@
 (define optname-opt-bl-view-weight (N_ "Black-Litterman Historical Weight (%)"))
 (define optname-opt-history-lookback (N_ "History Lookback"))
 (define optname-opt-proxy-brl-cdi (N_ "Proxy BRL cash/fixed accounts with CDI"))
+(define optname-opt-hidden-chart-macros (N_ "Hidden Chart Macro Classes"))
 
 (define *cdi-fetch-status* (make-hash-table))
 
@@ -245,6 +246,11 @@
       "g" (N_ "When extending BRL cash/bank accounts without a market ticker beyond their GnuCash history, proxy their historical return using cached CDI.")
       #t)
 
+    (gnc-register-string-option options
+      pagename-optimization optname-opt-hidden-chart-macros
+      "h" (N_ "Semicolon-separated list of macro class names hidden from the Efficient Frontier scatter chart (visual scale only; does not alter optimization calculations).")
+      "")
+
     ;; General tab
     (gnc:options-add-date-interval!
      options gnc:pagename-general
@@ -398,6 +404,15 @@
            (else (loop (+ i 1) (cons (string-ref str i) acc))))))
        (else
         (loop (+ i 1) (cons (string-ref str i) acc)))))))
+
+(define (parse-hidden-chart-macros raw)
+  (if (not (string? raw))
+      '()
+      (filter
+       (lambda (s) (not (string-null? s)))
+       (map (lambda (tok)
+              (unescape-alloc-token (string-trim-both tok)))
+            (string-split raw #\;)))))
 
 (define (parse-allocations-string raw guid->acct)
   (let ((acct->direct (make-hash-table))
@@ -1915,7 +1930,7 @@
       js-script
       "</script>\n"))))
 
-(define (make-optimization-frontier-widget wid report-title width height opt-result report-id macro-specs)
+(define (make-optimization-frontier-widget wid report-title width height opt-result report-id macro-specs hidden-chart-macros-str)
   (let* ((width-css
           (case (car width)
             ((percent) (format #f "~a%" (cdr width)))
@@ -1929,10 +1944,14 @@
          (names-vec (assoc-ref opt-result 'names))
          (min-w-vec (assoc-ref opt-result 'minWeights))
          (max-w-vec (assoc-ref opt-result 'maxWeights))
+         (hidden-macros (parse-hidden-chart-macros hidden-chart-macros-str))
          (payload
           `((reportId . ,(if (integer? report-id) report-id #f))
             (macroOptionSection . ,pagename-macro-classes)
             (macroOptionName . ,optname-macro-classes)
+            (hiddenChartOptionSection . ,pagename-optimization)
+            (hiddenChartOptionName . ,optname-opt-hidden-chart-macros)
+            (hiddenChartMacros . ,(list->vector hidden-macros))
             (macroSpecs . ,(list->vector
                             (map (lambda (m)
                                    `((name . ,(list-ref m 0))
@@ -2000,6 +2019,21 @@
                  (format #f "~,1f" hi-pct) "' /></td>"
                  "</tr>\n")))
             (iota (vector-length names-vec)))))
+         (chart-vis-items-html
+          (string-concatenate
+           (map
+            (lambda (idx)
+              (let* ((mname (vector-ref names-vec idx))
+                     (checked? (not (member mname hidden-macros))))
+                (string-append
+                 "<label class='aa-chart-vis-item'>"
+                 "<input type='checkbox' class='aa-macro-vis-chk' data-macro-idx='"
+                 (number->string idx) "'"
+                 (if checked? " checked='checked'" "")
+                 " /> "
+                 (gnc:html-string-sanitize mname)
+                 "</label>\n")))
+            (iota (vector-length names-vec)))))
          (js-script
           (string-append
            "(function() {\n"
@@ -2009,6 +2043,16 @@
            "var wid = '" wid "';\n"
            "var n = D.names.length;\n"
            "var optChart = null;\n"
+           "var FRONTIER_DATASET_IDX = 0;\n"
+           "var MACRO_DATASET_IDX = 2;\n"
+           "var currentFrontier = D.frontier;\n"
+           "var currentStrats = D.strategies;\n"
+           "var hiddenMacros = {};\n"
+           "if (D.hiddenChartMacros && D.hiddenChartMacros.length) {\n"
+           "  for (var h = 0; h < D.hiddenChartMacros.length; h++) {\n"
+           "    hiddenMacros[D.hiddenChartMacros[h]] = true;\n"
+           "  }\n"
+           "}\n"
            "function vecDot(a, b) {\n"
            "  var s = 0.0; for (var i = 0; i < a.length; i++) s += a[i] * b[i]; return s;\n"
            "}\n"
@@ -2238,13 +2282,117 @@
            "function pt(annVol, annRet, extra) {\n"
            "  return { x: +(annVol * 100.0).toFixed(3), y: +(annRet * 100.0).toFixed(3), meta: extra || null };\n"
            "}\n"
-           "function buildDatasets(frontierArr, stratsArr) {\n"
-           "  var frontierPts = [];\n"
-           "  for (var i = 0; i < frontierArr.length; i++) frontierPts.push(pt(frontierArr[i].annVol, frontierArr[i].annReturn, frontierArr[i]));\n"
+           "function buildMacroPts() {\n"
            "  var macroPts = [];\n"
            "  for (var m = 0; m < D.macroStats.length; m++) {\n"
-           "    var ms = D.macroStats[m]; macroPts.push(pt(ms.annVol, ms.annReturn, { label: ms.name, sharpe: ms.sharpe }));\n"
+           "    var ms = D.macroStats[m];\n"
+           "    if (!hiddenMacros[ms.name]) {\n"
+           "      macroPts.push(pt(ms.annVol, ms.annReturn, { label: ms.name, sharpe: ms.sharpe }));\n"
+           "    }\n"
            "  }\n"
+           "  return macroPts;\n"
+           "}\n"
+           "function hasHiddenMacros() {\n"
+           "  for (var i = 0; i < D.names.length; i++) {\n"
+           "    if (hiddenMacros[D.names[i]]) return true;\n"
+           "  }\n"
+           "  return false;\n"
+           "}\n"
+           "function isDatasetVisible(dsIdx) {\n"
+           "  if (!optChart || typeof optChart.getDatasetMeta !== 'function') return true;\n"
+           "  var meta = optChart.getDatasetMeta(dsIdx);\n"
+           "  if (!meta) return true;\n"
+           "  if (meta.hidden === true) return false;\n"
+           "  if (meta.hidden === null && optChart.data && optChart.data.datasets && optChart.data.datasets[dsIdx] && optChart.data.datasets[dsIdx].hidden === true) return false;\n"
+           "  return true;\n"
+           "}\n"
+           "function interpFrontierPt(f0, f1, t) {\n"
+           "  var vol = f0.annVol + t * (f1.annVol - f0.annVol);\n"
+           "  var ret = f0.annReturn + t * (f1.annReturn - f0.annReturn);\n"
+           "  var sh = (typeof f0.sharpe === 'number' && typeof f1.sharpe === 'number') ? (f0.sharpe + t * (f1.sharpe - f0.sharpe)) : f0.sharpe;\n"
+           "  var w = null;\n"
+           "  if (f0.weights && f1.weights && f0.weights.length === f1.weights.length) {\n"
+           "    w = new Array(f0.weights.length);\n"
+           "    for (var k = 0; k < w.length; k++) w[k] = f0.weights[k] + t * (f1.weights[k] - f0.weights[k]);\n"
+           "  }\n"
+           "  return pt(vol, ret, { annVol: vol, annReturn: ret, sharpe: sh, weights: w });\n"
+           "}\n"
+           "function clipSegmentToBox(x0, y0, x1, y1, maxX, minY, maxY) {\n"
+           "  var dx = x1 - x0, dy = y1 - y0;\n"
+           "  var t0 = 0.0, t1 = 1.0;\n"
+           "  var checks = [\n"
+           "    [dx, maxX - x0],\n"
+           "    [-dy, y0 - minY],\n"
+           "    [dy, maxY - y0]\n"
+           "  ];\n"
+           "  for (var i = 0; i < checks.length; i++) {\n"
+           "    var p = checks[i][0], q = checks[i][1];\n"
+           "    if (Math.abs(p) < 1e-12) {\n"
+           "      if (q < 0.0) return null;\n"
+           "    } else {\n"
+           "      var r = q / p;\n"
+           "      if (p < 0.0) { if (r > t1) return null; if (r > t0) t0 = r; }\n"
+           "      else { if (r < t0) return null; if (r < t1) t1 = r; }\n"
+           "    }\n"
+           "  }\n"
+           "  return t0 <= t1 ? { t0: t0, t1: t1 } : null;\n"
+           "}\n"
+           "function buildFrontierPts(frontierArr, stratsArr) {\n"
+           "  if (!frontierArr || !frontierArr.length) return [];\n"
+           "  if (!hasHiddenMacros()) {\n"
+           "    var fullPts = [];\n"
+           "    for (var i = 0; i < frontierArr.length; i++) fullPts.push(pt(frontierArr[i].annVol, frontierArr[i].annReturn, frontierArr[i]));\n"
+           "    return fullPts;\n"
+           "  }\n"
+           "  var hasVis = false, maxX = 0.0, minY = 1e18, maxY = -1e18;\n"
+           "  function addVis(vx, vy) {\n"
+           "    hasVis = true;\n"
+           "    if (vx > maxX) maxX = vx;\n"
+           "    if (vy < minY) minY = vy;\n"
+           "    if (vy > maxY) maxY = vy;\n"
+           "  }\n"
+           "  if (isDatasetVisible(1)) addVis(0.0, D.rfAnnual * 100.0);\n"
+           "  if (isDatasetVisible(MACRO_DATASET_IDX)) {\n"
+           "    var visM = buildMacroPts();\n"
+           "    for (var m = 0; m < visM.length; m++) addVis(visM[m].x, visM[m].y);\n"
+           "  }\n"
+           "  if (isDatasetVisible(3) && D.currentTarget) addVis(D.currentTarget.annVol * 100.0, D.currentTarget.annReturn * 100.0);\n"
+           "  if (isDatasetVisible(4) && D.currentActual) addVis(D.currentActual.annVol * 100.0, D.currentActual.annReturn * 100.0);\n"
+           "  if (stratsArr) {\n"
+           "    for (var s = 0; s < stratsArr.length; s++) {\n"
+           "      if (isDatasetVisible(5 + s)) addVis(stratsArr[s].annVol * 100.0, stratsArr[s].annReturn * 100.0);\n"
+           "    }\n"
+           "  }\n"
+           "  if (!hasVis) {\n"
+           "    var fallbackPts = [];\n"
+           "    for (var i = 0; i < frontierArr.length; i++) fallbackPts.push(pt(frontierArr[i].annVol, frontierArr[i].annReturn, frontierArr[i]));\n"
+           "    return fallbackPts;\n"
+           "  }\n"
+           "  var spanX = Math.max(2.0, maxX), spanY = Math.max(2.0, maxY - minY);\n"
+           "  var limMaxX = maxX + spanX * 0.08, limMinY = minY - spanY * 0.08, limMaxY = maxY + spanY * 0.08;\n"
+           "  var out = [];\n"
+           "  function pushUnique(p) {\n"
+           "    var prev = out.length ? out[out.length - 1] : null;\n"
+           "    if (!prev || Math.abs(p.x - prev.x) > 1e-4 || Math.abs(p.y - prev.y) > 1e-4) out.push(p);\n"
+           "  }\n"
+           "  if (frontierArr.length === 1) {\n"
+           "    var p0 = pt(frontierArr[0].annVol, frontierArr[0].annReturn, frontierArr[0]);\n"
+           "    if (p0.x <= limMaxX && p0.y >= limMinY && p0.y <= limMaxY) out.push(p0);\n"
+           "    return out;\n"
+           "  }\n"
+           "  for (var i = 0; i + 1 < frontierArr.length; i++) {\n"
+           "    var f0 = frontierArr[i], f1 = frontierArr[i + 1];\n"
+           "    var c = clipSegmentToBox(f0.annVol * 100.0, f0.annReturn * 100.0, f1.annVol * 100.0, f1.annReturn * 100.0, limMaxX, limMinY, limMaxY);\n"
+           "    if (c) {\n"
+           "      pushUnique(interpFrontierPt(f0, f1, c.t0));\n"
+           "      pushUnique(interpFrontierPt(f0, f1, c.t1));\n"
+           "    }\n"
+           "  }\n"
+           "  return out;\n"
+           "}\n"
+           "function buildDatasets(frontierArr, stratsArr) {\n"
+           "  var frontierPts = buildFrontierPts(frontierArr, stratsArr);\n"
+           "  var macroPts = buildMacroPts();\n"
            "  var rfLabel = (D.rfSource === 'cdi') ? D.labels.cdi : D.labels.fallbackRf;\n"
            "  var datasets = [\n"
            "    { label: D.labels.frontier, data: frontierPts, showLine: true, fill: false, borderColor: '#64748b', backgroundColor: '#64748b', borderWidth: 2, pointRadius: 2, pointHoverRadius: 4, tension: 0 },\n"
@@ -2368,6 +2516,29 @@
            "    syncReportOptions(D.reportId, [{ section: D.macroOptionSection, name: D.macroOptionName, value: serialized }]);\n"
            "  }\n"
            "}\n"
+           "function syncHiddenChartMacros() {\n"
+           "  var hiddenTokens = [];\n"
+           "  for (var i = 0; i < D.names.length; i++) {\n"
+           "    if (hiddenMacros[D.names[i]]) hiddenTokens.push(escapeMacroToken(D.names[i]));\n"
+           "  }\n"
+           "  syncReportOptions(D.reportId, [{\n"
+           "    section: D.hiddenChartOptionSection,\n"
+           "    name: D.hiddenChartOptionName,\n"
+           "    value: hiddenTokens.join(';')\n"
+           "  }]);\n"
+           "}\n"
+           "function refreshChartMacroVisibility(persist) {\n"
+           "  if (optChart && optChart.data && optChart.data.datasets) {\n"
+           "    if (optChart.data.datasets[MACRO_DATASET_IDX]) {\n"
+           "      optChart.data.datasets[MACRO_DATASET_IDX].data = buildMacroPts();\n"
+           "    }\n"
+           "    if (optChart.data.datasets[FRONTIER_DATASET_IDX]) {\n"
+           "      optChart.data.datasets[FRONTIER_DATASET_IDX].data = buildFrontierPts(currentFrontier, currentStrats);\n"
+           "    }\n"
+           "    optChart.update();\n"
+           "  }\n"
+           "  if (persist) syncHiddenChartMacros();\n"
+           "}\n"
            "function recalculate() {\n"
            "  var b = showStatus(); if (!b) return;\n"
            "  var lo = new Array(n), hi = new Array(n);\n"
@@ -2383,7 +2554,9 @@
            "    D.strategies[5]\n"
            "  ];\n"
            "  var frontier = computeFrontierJS(mu, cov, lo, hi, P, rf);\n"
-           "  if (optChart) { optChart.data.datasets = buildDatasets(frontier, strats); optChart.update(); }\n"
+           "  currentFrontier = frontier;\n"
+           "  currentStrats = strats;\n"
+           "  if (optChart) { optChart.data.datasets = buildDatasets(currentFrontier, currentStrats); optChart.update(); }\n"
            "  updateStrategyTable(strats);\n"
            "}\n"
            "function setBoundsInputs(loArr, hiArr) {\n"
@@ -2412,6 +2585,24 @@
            "    var z = new Array(n), o = new Array(n); for (var i = 0; i < n; i++) { z[i] = 0.0; o[i] = 1.0; }\n"
            "    setBoundsInputs(z, o); recalculate(); syncMacroBounds();\n"
            "  };\n"
+           "  var visChks = card.querySelectorAll('.aa-macro-vis-chk');\n"
+           "  for (var v = 0; v < visChks.length; v++) {\n"
+           "    visChks[v].onchange = function() {\n"
+           "      var idx = parseInt(this.getAttribute('data-macro-idx'), 10);\n"
+           "      if (!isNaN(idx) && idx >= 0 && idx < D.names.length) {\n"
+           "        if (this.checked) delete hiddenMacros[D.names[idx]];\n"
+           "        else hiddenMacros[D.names[idx]] = true;\n"
+           "        refreshChartMacroVisibility(true);\n"
+           "      }\n"
+           "    };\n"
+           "  }\n"
+           "  var visAllBtn = document.getElementById(wid + '-vis-all');\n"
+           "  if (visAllBtn) visAllBtn.onclick = function() {\n"
+           "    hiddenMacros = {};\n"
+           "    var chks = card.querySelectorAll('.aa-macro-vis-chk');\n"
+           "    for (var c = 0; c < chks.length; c++) chks[c].checked = true;\n"
+           "    refreshChartMacroVisibility(true);\n"
+           "  };\n"
            "}\n"
            "showStatus();\n"
            "var canvas = document.getElementById(wid + '-canvas');\n"
@@ -2424,7 +2615,16 @@
            "    maintainAspectRatio: false,\n"
            "    animation: { duration: 150 },\n"
            "    chartArea: { backgroundColor: '#fffdf6' },\n"
-           "    legend: { position: 'right', labels: { boxWidth: 12 } },\n"
+           "    legend: {\n"
+           "      position: 'right',\n"
+           "      labels: { boxWidth: 12 },\n"
+           "      onClick: function(e, legendItem) {\n"
+           "        if (Chart.defaults && Chart.defaults.global && Chart.defaults.global.legend && typeof Chart.defaults.global.legend.onClick === 'function') {\n"
+           "          Chart.defaults.global.legend.onClick.call(this, e, legendItem);\n"
+           "        }\n"
+           "        if (hasHiddenMacros()) refreshChartMacroVisibility(false);\n"
+           "      }\n"
+           "    },\n"
            "    tooltips: {\n"
            "      mode: 'nearest',\n"
            "      intersect: true,\n"
@@ -2477,6 +2677,11 @@
       ".aa-bound-input { width:72px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:3px; text-align:right; }\n"
       ".aa-b-ok { color:#15803d; font-size:0.92em; }\n"
       ".aa-b-err { color:#b91c1c; font-weight:600; font-size:0.92em; }\n"
+      ".aa-chart-vis-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; background:#ffffff; border:1px solid #e2e8f0; border-radius:4px; padding:6px 10px; margin-bottom:8px; font-size:0.84em; color:#334155; }\n"
+      ".aa-chart-vis-lbl { font-weight:600; color:#475569; margin-right:2px; }\n"
+      ".aa-chart-vis-item { display:inline-flex; align-items:center; gap:4px; cursor:pointer; user-select:none; padding:1px 6px; border-radius:3px; background:#f8fafc; border:1px solid #e2e8f0; }\n"
+      ".aa-chart-vis-item:hover { background:#f1f5f9; }\n"
+      ".aa-chart-vis-bar button { border:1px solid #cbd5e1; border-radius:3px; background:#ffffff; color:#1f2937; padding:2px 8px; font-size:0.92em; cursor:pointer; margin-left:auto; }\n"
       "</style>\n"
       "<div class='aa-opt-card' id='" wid "-card' style='width:" width-css ";'>\n"
       "  <div class='aa-opt-title'>" (gnc:html-string-sanitize title-text) "</div>\n"
@@ -2496,6 +2701,11 @@
       bounds-rows-html
       "      </tbody>\n"
       "    </table>\n"
+      "  </div>\n"
+      "  <div class='aa-chart-vis-bar'>\n"
+      "    <span class='aa-chart-vis-lbl'>" (gnc:html-string-sanitize (G_ "Chart Macro Points (scale only):")) "</span>\n"
+      chart-vis-items-html
+      "    <button type='button' id='" wid "-vis-all'>" (gnc:html-string-sanitize (G_ "Show All")) "</button>\n"
       "  </div>\n"
       "  <div style='position:relative;height:" (number->string canvas-px) "px;'>\n"
       "    <canvas id='" wid "-canvas'></canvas>\n"
@@ -3660,6 +3870,7 @@
          (opt-bl-view-pct (get-option pagename-optimization optname-opt-bl-view-weight))
          (opt-history-lookback (get-option pagename-optimization optname-opt-history-lookback))
          (opt-proxy-brl-cdi? (get-option pagename-optimization optname-opt-proxy-brl-cdi))
+         (opt-hidden-chart-macros (get-option pagename-optimization optname-opt-hidden-chart-macros))
          (chart-filter-mode (get-option gnc:pagename-display optname-chart-filter-mode))
          (chart-top-n (get-option gnc:pagename-display optname-chart-top-n))
          (chart-min-pct (get-option gnc:pagename-display optname-chart-min-pct))
@@ -4261,7 +4472,7 @@
                                document
                                (make-optimization-frontier-widget
                                 opt-wid report-title width height opt-res
-                                report-id macro-specs))
+                                report-id macro-specs opt-hidden-chart-macros))
 
                               (let ((otable (gnc:make-html-table))
                                     (all-cols (append (list cur-target cur-actual) strategies)))
