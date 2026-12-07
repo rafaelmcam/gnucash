@@ -56,6 +56,7 @@
   (live-options-persistence-test)
   (ticker-backfill-and-fx-optimization-test)
   (csv-export-test)
+  (zero-vs-null-targets-test)
   (test-end "test-asset-allocation"))
 
 (define (set-option! options section name value)
@@ -709,11 +710,11 @@
       ;;    Equities=67% (SubStock1=40%, SubStock2=27%) -> 25 + 8 + 67 = 100%.
       (let ((options (gnc:make-report-options asset-allocation-uuid))
             (alloc-val
-             (alloc-spec (format #f "~a=0.00|Selicados" (gncAccountGetGUID selic))
-                         (format #f "~a=0.00|Selicados" (gncAccountGetGUID cdb))
+             (alloc-spec (format #f "~a=|Selicados" (gncAccountGetGUID selic))
+                         (format #f "~a=|Selicados" (gncAccountGetGUID cdb))
                          (alloc-macro-pair sub1 40.0 "Equities")
                          (alloc-macro-pair sub2 27.0 "Equities")
-                         (format #f "~a=0.00|SmallMacro" (gncAccountGetGUID small)))))
+                         (format #f "~a=|SmallMacro" (gncAccountGetGUID small)))))
         (set-option! options "General" "Start Date"
                      (cons 'absolute (gnc-dmy2time64 01 01 2025)))
         (set-option! options "General" "End Date"
@@ -881,10 +882,10 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (format #f "~a=0.00|Selicados" (gncAccountGetGUID selic))
-                                 (format #f "~a=0.00|Selicados" (gncAccountGetGUID cdb))
-                                 (format #f "~a=0.00|Equities" (gncAccountGetGUID stocks))
-                                 (format #f "~a=0.00|Equities" (gncAccountGetGUID small))))
+                     (alloc-spec (format #f "~a=|Selicados" (gncAccountGetGUID selic))
+                                 (format #f "~a=|Selicados" (gncAccountGetGUID cdb))
+                                 (format #f "~a=|Equities" (gncAccountGetGUID stocks))
+                                 (format #f "~a=|Equities" (gncAccountGetGUID small))))
         (set-option! options "Macro Classes" "Macro Classes"
                      "Selicados=25.00;Equities=75.00")
         (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
@@ -904,14 +905,14 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
         (set-option! options "Allocation" "Target Allocations"
-                     (alloc-spec (format #f "~a=0.00|~a" (gncAccountGetGUID stocks) escaped-macro)
+                     (alloc-spec (format #f "~a=|~a" (gncAccountGetGUID stocks) escaped-macro)
                                  (format #f "~a=40.00|~a" (gncAccountGetGUID sub1) escaped-macro)
                                  (alloc-pair sub2 27.0)
                                  (alloc-macro-pair selic 15.0 "BondsMacro")
                                  (alloc-macro-pair cdb 10.0 "BondsMacro")
                                  (alloc-macro-pair small 8.0 "OtherMacro")))
         (set-option! options "Macro Classes" "Macro Classes"
-                     (format #f "~a=0.00;BondsMacro=25.00;OtherMacro=8.00" escaped-macro))
+                     (format #f "~a=;BondsMacro=25.00;OtherMacro=8.00" escaped-macro))
         (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
                                         "test-asset-allocation" "macro-dedup"
                                         #:strip-tag "script"))
@@ -1426,9 +1427,9 @@
 
           (let ((options (gnc:make-report-options asset-allocation-uuid))
                 (alloc-val
-                 (alloc-spec (format #f "~a=0.00|Selicados" (gncAccountGetGUID selic))
-                             (format #f "~a=0.00|Acoes" (gncAccountGetGUID acoes))
-                             (format #f "~a=0.00|Ouro" (gncAccountGetGUID ouro)))))
+                 (alloc-spec (format #f "~a=|Selicados" (gncAccountGetGUID selic))
+                             (format #f "~a=|Acoes" (gncAccountGetGUID acoes))
+                             (format #f "~a=|Ouro" (gncAccountGetGUID ouro)))))
             (set-option! options "General" "Start Date"
                          (cons 'absolute (gnc-dmy2time64 02 01 2025)))
             (set-option! options "General" "End Date"
@@ -2581,4 +2582,167 @@
         (if prev-cache-dir
             (setenv "GNC_BENCHMARK_CACHE_DIR" prev-cache-dir)
             (unsetenv "GNC_BENCHMARK_CACHE_DIR"))))
+    (teardown)))
+
+(define (zero-vs-null-targets-test)
+  (test-group-with-cleanup "zero-vs-null-targets"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "StkMain")
+                            (list "StkZero")
+                            (list "StkNull")
+                            (list "FixedAcct")
+                            (list "CryptoAcct")
+                            (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (stk-main (cdr (assoc "StkMain" accounts)))
+           (stk-zero (cdr (assoc "StkZero" accounts)))
+           (stk-null (cdr (assoc "StkNull" accounts)))
+           (fixed-acct (cdr (assoc "FixedAcct" accounts)))
+           (crypto-acct (cdr (assoc "CryptoAcct" accounts)))
+           (equity (cdr (assoc "Equity" accounts))))
+      ;; Total actual portfolio = 500 + 300 + 200 = 1000
+      ;; StkMain = 390, StkZero = 60 (6.00% > 5pp band -> Over), StkNull = 50, FixedAcct = 300, CryptoAcct = 200
+      (env-transfer env 10 01 2025 equity stk-main 390)
+      (env-transfer env 10 01 2025 equity stk-zero 60)
+      (env-transfer env 10 01 2025 equity stk-null 50)
+      (env-transfer env 10 01 2025 equity fixed-acct 300)
+      (env-transfer env 10 01 2025 equity crypto-acct 200)
+
+      ;; 1. Explicit 0.00% Macro Class (Crypto=0.00) alongside Stocks=60% (null=inherited? no, explicit 60%)
+      ;;    and Fixed=40%, plus StkZero=0.00|Stocks (explicit 0%) vs StkNull=|Stocks (null/unset).
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! options "Allocation" "Contribution Cash Amount" 500.0)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec
+                      (alloc-macro-pair stk-main 60.0 "Stocks")
+                      (alloc-macro-pair stk-zero 0.0 "Stocks")
+                      (format #f "~a=|Stocks" (gncAccountGetGUID stk-null))
+                      (alloc-macro-pair fixed-acct 40.0 "Fixed")
+                      (format #f "~a=|Crypto" (gncAccountGetGUID crypto-acct))))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Stocks=;Fixed=40.00;Crypto=0.00")
+        (let* ((html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "zero-vs-null-main"))
+               (sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "zero-vs-null-main"
+                                        #:strip-tag "script"))
+               (crypto-row (find-table-row sxml "Crypto"))
+               (crypto-cells (and crypto-row (map sxml->text ((sxpath '(td)) crypto-row))))
+               (stk-zero-row (find-table-row sxml "StkZero"))
+               (stk-zero-cells (and stk-zero-row (map sxml->text ((sxpath '(td)) stk-zero-row))))
+               (stk-null-row (find-table-row sxml "StkNull"))
+               (stk-null-cells (and stk-null-row (map sxml->text ((sxpath '(td)) stk-null-row))))
+               (stocks-row (find-table-row sxml "Stocks"))
+               (stocks-cells (and stocks-row (map sxml->text ((sxpath '(td)) stocks-row))))
+               (pie-data (extract-pie-data-json html))
+               (crypto-pie (find-pie-child (assoc-ref pie-data "macroTree") "Crypto"))
+               (contrib-data (extract-contrib-data-json html))
+               (contrib-names (vector->list (assoc-ref contrib-data "names")))
+               (contrib-tgts (vector->list (assoc-ref contrib-data "configuredTargets")))
+               (contrib-c-rows ((sxpath '(// (tr (@ (equal? (class "aa-contrib-macro")))))) sxml))
+               (crypto-c-row
+                (find (lambda (r)
+                        (string-contains (sxml->text (car ((sxpath '(td)) r))) "Crypto"))
+                      contrib-c-rows))
+               (crypto-c-cells (and crypto-c-row (map sxml->text ((sxpath '(td)) crypto-c-row))))
+               (crypto-c-idx (list-index (lambda (x) (equal? x "Crypto")) contrib-names)))
+          (test-assert "zero-vs-null XHTML parses cleanly" sxml)
+          (test-assert "Stocks with null target inherits sub-accounts (60.00% + 0.00% = 60.00%)"
+            (and stocks-row
+                 (equal? "60.00%" (string-trim-both (list-ref stocks-cells 1)))))
+          (test-assert "Explicit 0% Crypto is included in Total Portfolio (actual 20%) and shows 0.00% target + Over band"
+            (and crypto-row
+                 (equal? "0.00%" (string-trim-both (list-ref crypto-cells 1)))
+                 (equal? "20.00%" (string-trim-both (list-ref crypto-cells 4)))
+                 (equal? "+20.00%" (string-trim-both (list-ref crypto-cells 6)))
+                 (equal? "Over" (string-trim-both (list-ref crypto-cells 8)))))
+          (test-assert "Explicit 0% StkZero displays 0.00% target and Over band"
+            (and stk-zero-row
+                 (string-contains (list-ref stk-zero-cells 1) "0.00%")
+                 (equal? "Over" (string-trim-both (list-ref stk-zero-cells 8)))))
+          (test-assert "Null StkNull displays em-dash (—) for target, target value, diff, and band"
+            (and stk-null-row
+                 (equal? "—" (string-trim-both (list-ref stk-null-cells 1)))
+                 (equal? "—" (string-trim-both (list-ref stk-null-cells 2)))
+                 (equal? "—" (string-trim-both (list-ref stk-null-cells 6)))
+                 (equal? "—" (string-trim-both (list-ref stk-null-cells 8)))))
+          (test-assert "Pie node for Crypto preserves hasTarget=#t and targetPct=0.0"
+            (and crypto-pie
+                 (eq? #t (assoc-ref crypto-pie "hasTarget"))
+                 (< (abs (assoc-ref crypto-pie "targetPct")) 1e-6)
+                 (< (abs (- (assoc-ref crypto-pie "actualVal") 200.0)) 1e-6)))
+          (test-assert "Contribution Planner allocates 0.00 to explicit 0% Crypto"
+            (and crypto-c-idx
+                 (< (abs (list-ref contrib-tgts crypto-c-idx)) 1e-6)
+                 crypto-c-cells
+                 (string-contains (list-ref crypto-c-cells 4) "0.00")))))
+
+      ;; 2. Explicit 0.00% Macro Class does NOT inherit sub-account targets -> triggers exceeded error
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec
+                      (alloc-macro-pair stk-main 60.0 "Stocks")
+                      (alloc-macro-pair fixed-acct 40.0 "Fixed")
+                      (alloc-macro-pair crypto-acct 10.0 "Crypto")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Stocks=60.00;Fixed=40.00;Crypto=0.00")
+        (let ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                       "test-asset-allocation" "zero-macro-exceeded"
+                                       #:strip-tag "script")))
+          (test-assert "Explicit 0% macro with non-zero child target triggers exceeded error"
+            (string-contains (sxml->text sxml) "Macro class target exceeded"))))
+
+      ;; 3. Standalone 0.00% account outside Macro Classes -> triggers error
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec
+                      (alloc-macro-pair stk-main 60.0 "Stocks")
+                      (alloc-macro-pair fixed-acct 40.0 "Fixed")
+                      (alloc-pair crypto-acct 0.0)))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Stocks=60.00;Fixed=40.00")
+        (let ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                       "test-asset-allocation" "zero-outside-macro"
+                                       #:strip-tag "script")))
+          (test-assert "Standalone 0% account outside macro triggers warning"
+            (string-contains (sxml->text sxml) "Target accounts must belong to a Macro Class"))))
+
+      ;; 4. Contribution Planner sub-accounts: macro with only a 0%-target leaf must NOT allocate cash to it
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! options "Allocation" "Contribution Cash Amount" 500.0)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec
+                      (alloc-macro-pair stk-main 0.0 "Stocks")
+                      (alloc-macro-pair fixed-acct 50.0 "Fixed")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Stocks=50.00;Fixed=50.00")
+        (let* ((html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "zero-sub-no-contrib"))
+               (contrib-data (extract-contrib-data-json html))
+               (contrib-names (vector->list (assoc-ref contrib-data "names")))
+               (contrib-subs (vector->list (assoc-ref contrib-data "subAccounts")))
+               (stk-idx (list-index (lambda (x) (equal? x "Stocks")) contrib-names)))
+          (test-assert "Contribution Planner does not assign sub-orders to explicit 0% leaf"
+            (and stk-idx
+                 (= 0 (vector-length (list-ref contrib-subs stk-idx))))))))
     (teardown)))

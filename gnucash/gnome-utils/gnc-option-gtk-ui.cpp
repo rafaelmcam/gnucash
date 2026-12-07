@@ -1976,7 +1976,7 @@ enum MacroClassColumns
 struct MacroClassEntry
 {
     std::string name;
-    double explicit_target = 0.0;
+    double explicit_target = -1.0; // < 0 means null/unset (inherit accounts sum)
     double opt_min = -1.0; // < 0 means inherit default from Optimization tab
     double opt_max = -1.0; // < 0 means inherit default from Optimization tab
 };
@@ -2071,7 +2071,7 @@ parse_allocation_entries(const std::string& raw)
         {
             char* endptr = nullptr;
             double val = g_ascii_strtod(val_str.c_str(), &endptr);
-            if (endptr && *endptr == '\0' && std::isfinite(val) && val > 1e-6)
+            if (endptr && *endptr == '\0' && std::isfinite(val) && val >= 0.0)
                 parsed.direct[guid] = val;
         }
         if (!macro_name.empty())
@@ -2105,31 +2105,38 @@ std::string
 serialize_allocation_entries(const std::map<std::string, double>& allocs,
                              const std::map<std::string, std::string>& macros)
 {
+    struct MergedAlloc
+    {
+        double direct = -1.0;
+        std::string macro;
+    };
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
-    std::map<std::string, std::pair<double, std::string>> merged;
+    std::map<std::string, MergedAlloc> merged;
     for (const auto& [guid, val] : allocs)
     {
-        if (val > 1e-6)
-            merged[guid].first = val;
+        if (val >= 0.0)
+            merged[guid].direct = val;
     }
     for (const auto& [guid, macro] : macros)
     {
         if (!macro.empty())
-            merged[guid].second = macro;
+            merged[guid].macro = macro;
     }
 
     bool first = true;
     for (const auto& [guid, entry] : merged)
     {
-        if (entry.first <= 1e-6 && entry.second.empty())
+        if (entry.direct < 0.0 && entry.macro.empty())
             continue;
         if (!first)
             oss << ';';
         first = false;
-        oss << guid << '=' << format_allocation_number(entry.first);
-        if (!entry.second.empty())
-            oss << '|' << escape_alloc_token(entry.second);
+        oss << guid << '=';
+        if (entry.direct >= 0.0)
+            oss << format_allocation_number(entry.direct);
+        if (!entry.macro.empty())
+            oss << '|' << escape_alloc_token(entry.macro);
     }
     return oss.str();
 }
@@ -2193,9 +2200,8 @@ parse_macro_classes_string(const std::string& raw)
             }
             if (!parts.empty())
             {
-                double val = 0.0;
-                std::string val_str = trim_ws(parts[0]);
-                if (!val_str.empty() && parse_user_percentage(val_str.c_str(), val) && val > 1e-6)
+                double val = -1.0;
+                if (parse_optional_percentage(parts[0].c_str(), val))
                     entry.explicit_target = val;
             }
             if (parts.size() >= 2)
@@ -2232,8 +2238,9 @@ serialize_macro_classes(const std::vector<MacroClassEntry>& list)
         if (!first)
             oss << ';';
         first = false;
-        oss << escape_alloc_token(entry.name) << '='
-            << format_allocation_number(entry.explicit_target);
+        oss << escape_alloc_token(entry.name) << '=';
+        if (entry.explicit_target >= 0.0)
+            oss << format_allocation_number(entry.explicit_target);
         if (entry.opt_min >= 0.0 || entry.opt_max >= 0.0)
         {
             oss << '|';
@@ -2264,10 +2271,7 @@ parse_user_percentage(const char* text, double& out_val)
     }
     auto last = s.find_last_not_of(" \t\r\n%");
     if (last == std::string::npos || last < first)
-    {
-        out_val = 0.0;
-        return true;
-    }
+        return false;
     s = s.substr(first, last - first + 1);
     std::replace(s.begin(), s.end(), ',', '.');
     char* endptr = nullptr;
@@ -2283,7 +2287,7 @@ parse_user_percentage(const char* text, double& out_val)
 std::string
 format_pct_edit(double val)
 {
-    if (val <= 1e-6)
+    if (val < 0.0)
         return {};
     return format_allocation_number(val);
 }
@@ -2291,7 +2295,7 @@ format_pct_edit(double val)
 std::string
 format_pct_display(double val)
 {
-    if (val <= 1e-6)
+    if (val < 0.0)
         return {};
     return format_allocation_number(val) + "%";
 }
@@ -2322,7 +2326,7 @@ account_should_show(Account* acc, bool show_hidden,
     const bool is_hidden = xaccAccountGetHidden(acc);
     const std::string guid = account_guid_str(acc);
     auto it = allocs.find(guid);
-    const bool has_direct_alloc = (it != allocs.end() && it->second > 1e-6);
+    const bool has_direct_alloc = (it != allocs.end() && it->second >= 0.0);
     auto mit = macros.find(guid);
     const bool has_macro = (mit != macros.end() && !mit->second.empty());
 
@@ -2349,12 +2353,14 @@ account_should_show(Account* acc, bool show_hidden,
 struct MacroAccountSummary
 {
     double accounts_sum = 0.0;
+    bool has_targeted_accounts = false;
     std::vector<std::string> account_names;
 };
 
 struct AllocationTotalsSnapshot
 {
     double outside_macros_direct = 0.0;
+    bool outside_macros_has_target = false;
     std::map<std::string, MacroAccountSummary> summaries;
 };
 
@@ -2396,7 +2402,8 @@ public:
 
     void update_account_summaries(
         const std::map<std::string, MacroAccountSummary>& summaries,
-        double outside_macros_direct);
+        double outside_macros_direct,
+        bool outside_macros_has_target);
     void on_name_cell_edited(const gchar* path_str, const gchar* new_text,
                              GncOption* option);
     void on_explicit_cell_edited(const gchar* path_str, const gchar* new_text,
@@ -2424,6 +2431,7 @@ private:
     std::vector<MacroClassEntry> m_macros;
     std::map<std::string, MacroAccountSummary> m_summaries;
     double m_outside_macros_direct{0.0};
+    bool m_outside_macros_has_target{false};
     bool m_syncing{false};
 };
 
@@ -2476,10 +2484,10 @@ public:
         if (!gtk_tree_model_get_iter_from_string(model, &iter, path_str))
             return;
 
-        double val = 0.0;
-        if (!parse_user_percentage(new_text, val))
+        double val = -1.0;
+        if (!parse_optional_percentage(new_text, val))
             return;
-        if (val > 1e-6 && !iter_has_effective_macro(&iter))
+        if (val >= 0.0 && !iter_has_effective_macro(&iter))
             return;
 
         gchar* guid = nullptr;
@@ -2487,7 +2495,7 @@ public:
         if (!guid)
             return;
 
-        if (val > 1e-6)
+        if (val >= 0.0)
             m_allocations[guid] = val;
         else
             m_allocations.erase(guid);
@@ -2639,17 +2647,24 @@ public:
         {
             m_macro_explicit_cache[entry.name] = entry.explicit_target;
             double acct_sum = 0.0;
+            bool has_targeted = false;
             if (auto sit = snapshot.summaries.find(entry.name); sit != snapshot.summaries.end())
+            {
                 acct_sum = sit->second.accounts_sum;
+                has_targeted = sit->second.has_targeted_accounts;
+            }
             m_macro_effective_cache[entry.name] =
-                (entry.explicit_target > 1e-6) ? entry.explicit_target : acct_sum;
+                (entry.explicit_target >= 0.0)
+                    ? entry.explicit_target
+                    : (has_targeted ? acct_sum : -1.0);
         }
         recompute_totals();
         refresh_macro_effective_cells();
 
         if (auto peer = find_macro_peer())
             peer->update_account_summaries(snapshot.summaries,
-                                           snapshot.outside_macros_direct);
+                                           snapshot.outside_macros_direct,
+                                           snapshot.outside_macros_has_target);
 
         if (changed && m_option)
             gnc_option_changed_widget_cb(get_widget(), m_option);
@@ -2707,15 +2722,22 @@ private:
         {
             m_macro_explicit_cache[entry.name] = entry.explicit_target;
             double acct_sum = 0.0;
+            bool has_targeted = false;
             if (auto sit = snapshot.summaries.find(entry.name); sit != snapshot.summaries.end())
+            {
                 acct_sum = sit->second.accounts_sum;
+                has_targeted = sit->second.has_targeted_accounts;
+            }
             m_macro_effective_cache[entry.name] =
-                (entry.explicit_target > 1e-6) ? entry.explicit_target : acct_sum;
+                (entry.explicit_target >= 0.0)
+                    ? entry.explicit_target
+                    : (has_targeted ? acct_sum : -1.0);
         }
         recompute_totals();
         refresh_macro_effective_cells();
         peer->update_account_summaries(snapshot.summaries,
-                                       snapshot.outside_macros_direct);
+                                       snapshot.outside_macros_direct,
+                                       snapshot.outside_macros_has_target);
         m_syncing = false;
     }
 
@@ -2742,16 +2764,27 @@ private:
         if (auto it = m_account_macros.find(guid); it != m_account_macros.end())
             own_macro = it->second;
 
+        const bool has_direct = (direct >= 0.0);
+        const double direct_val = has_direct ? direct : 0.0;
         std::string eff_macro = !own_macro.empty() ? own_macro : inherited_macro;
         if (eff_macro.empty())
         {
-            snapshot.outside_macros_direct += direct;
+            if (has_direct)
+            {
+                snapshot.outside_macros_direct += direct_val;
+                snapshot.outside_macros_has_target = true;
+            }
         }
         else
         {
-            snapshot.summaries[eff_macro].accounts_sum += direct;
+            auto& summary = snapshot.summaries[eff_macro];
+            if (has_direct)
+            {
+                summary.accounts_sum += direct_val;
+                summary.has_targeted_accounts = true;
+            }
             if (!own_macro.empty() && own_macro != inherited_macro && !acct_name.empty())
-                snapshot.summaries[eff_macro].account_names.push_back(acct_name);
+                summary.account_names.push_back(acct_name);
         }
 
         GtkTreeIter child;
@@ -2822,7 +2855,7 @@ private:
                 it != m_macro_effective_cache.end())
                 eff_text = format_pct_display(it->second);
         }
-        gboolean allow_edit = (!eff_macro.empty() || direct > 1e-6) ? TRUE : FALSE;
+        gboolean allow_edit = (!eff_macro.empty() || direct >= 0.0) ? TRUE : FALSE;
         gtk_tree_store_set(m_store, iter,
                            ALLOC_COL_MACRO_EFF_TEXT, eff_text.c_str(),
                            ALLOC_COL_DIRECT_EDITABLE, allow_edit,
@@ -2852,26 +2885,31 @@ private:
         }
     }
 
-    double recompute_subtree(GtkTreeIter* iter)
+    std::pair<double, bool> recompute_subtree(GtkTreeIter* iter)
     {
         auto model = GTK_TREE_MODEL(m_store);
-        double direct = 0.0;
+        double direct = -1.0;
         gtk_tree_model_get(model, iter, ALLOC_COL_DIRECT_VAL, &direct, -1);
 
         double children_sum = 0.0;
+        bool children_has_any = false;
         GtkTreeIter child;
         bool has_children = gtk_tree_model_iter_children(model, &child, iter);
         if (has_children)
         {
             do
             {
-                children_sum += recompute_subtree(&child);
+                auto [csum, chas] = recompute_subtree(&child);
+                children_sum += csum;
+                children_has_any = children_has_any || chas;
             } while (gtk_tree_model_iter_next(model, &child));
         }
 
-        double subtree = direct + children_sum;
-        auto subtree_text = format_pct_display(subtree);
-        int weight = (has_children && subtree > 1e-6)
+        const bool has_direct = (direct >= 0.0);
+        const bool has_any = has_direct || children_has_any;
+        double subtree = (has_direct ? direct : 0.0) + children_sum;
+        auto subtree_text = has_any ? format_pct_display(subtree) : std::string{};
+        int weight = (has_children && has_any)
                          ? PANGO_WEIGHT_BOLD
                          : PANGO_WEIGHT_NORMAL;
 
@@ -2880,7 +2918,7 @@ private:
                            ALLOC_COL_SUBTREE_TEXT, subtree_text.c_str(),
                            ALLOC_COL_WEIGHT, weight,
                            -1);
-        return subtree;
+        return {subtree, has_any};
     }
 
     void recompute_totals()
@@ -2904,19 +2942,27 @@ private:
         for (const auto& [name, explicit_val] : m_macro_explicit_cache)
         {
             double acct_sum = 0.0;
+            bool has_targeted = false;
             if (auto sit = snapshot.summaries.find(name); sit != snapshot.summaries.end())
+            {
                 acct_sum = sit->second.accounts_sum;
-            if (explicit_val > 1e-6 && acct_sum > explicit_val + 0.01 && violated_name.empty())
+                has_targeted = sit->second.has_targeted_accounts;
+            }
+            if (explicit_val >= 0.0 && acct_sum > explicit_val + 0.01 && violated_name.empty())
             {
                 violated_name = name;
                 violated_sum = acct_sum;
                 violated_cap = explicit_val;
             }
-            macro_effective_sum += (explicit_val > 1e-6) ? explicit_val : acct_sum;
+            if (explicit_val >= 0.0)
+                macro_effective_sum += explicit_val;
+            else if (has_targeted)
+                macro_effective_sum += acct_sum;
         }
         for (const auto& [name, summary] : snapshot.summaries)
         {
-            if (m_macro_explicit_cache.find(name) == m_macro_explicit_cache.end())
+            if (m_macro_explicit_cache.find(name) == m_macro_explicit_cache.end() &&
+                summary.has_targeted_accounts)
                 macro_effective_sum += summary.accounts_sum;
         }
 
@@ -2934,7 +2980,7 @@ private:
                 sum_str.c_str(), cap_str.c_str());
             g_free(esc);
         }
-        else if (snapshot.outside_macros_direct > 1e-6)
+        else if (snapshot.outside_macros_has_target || snapshot.outside_macros_direct > 1e-6)
         {
             std::string out_str = format_allocation_number(snapshot.outside_macros_direct);
             markup = g_strdup_printf(
@@ -2976,7 +3022,7 @@ private:
             return;
 
         std::string guid = account_guid_str(acc);
-        double direct = 0.0;
+        double direct = -1.0;
         if (auto it = m_allocations.find(guid); it != m_allocations.end())
             direct = it->second;
 
@@ -3079,10 +3125,12 @@ GncGtkMacroClassesUIItem::set_option_from_ui_item(GncOption& option) noexcept
 void
 GncGtkMacroClassesUIItem::update_account_summaries(
     const std::map<std::string, MacroAccountSummary>& summaries,
-    double outside_macros_direct)
+    double outside_macros_direct,
+    bool outside_macros_has_target)
 {
     m_summaries = summaries;
     m_outside_macros_direct = outside_macros_direct;
+    m_outside_macros_has_target = outside_macros_has_target;
     populate_list();
 }
 
@@ -3139,8 +3187,8 @@ GncGtkMacroClassesUIItem::on_explicit_cell_edited(const gchar* path_str,
     if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
         return;
 
-    double val = 0.0;
-    if (!parse_user_percentage(new_text, val))
+    double val = -1.0;
+    if (!parse_optional_percentage(new_text, val))
         return;
 
     m_macros[idx].explicit_target = val;
@@ -3258,7 +3306,7 @@ GncGtkMacroClassesUIItem::on_clear_targets_clicked(GncOption* option)
 {
     for (auto& entry : m_macros)
     {
-        entry.explicit_target = 0.0;
+        entry.explicit_target = -1.0;
         entry.opt_min = -1.0;
         entry.opt_max = -1.0;
     }
@@ -3308,9 +3356,13 @@ GncGtkMacroClassesUIItem::update_status_label()
         const auto& name = entry.name;
         double explicit_val = entry.explicit_target;
         double acct_sum = 0.0;
+        bool has_targeted = false;
         if (auto it = m_summaries.find(name); it != m_summaries.end())
+        {
             acct_sum = it->second.accounts_sum;
-        if (explicit_val > 1e-6 && acct_sum > explicit_val + 0.01 && violated_name.empty())
+            has_targeted = it->second.has_targeted_accounts;
+        }
+        if (explicit_val >= 0.0 && acct_sum > explicit_val + 0.01 && violated_name.empty())
         {
             violated_name = name;
             violated_sum = acct_sum;
@@ -3325,7 +3377,10 @@ GncGtkMacroClassesUIItem::update_status_label()
             bounds_min = entry.opt_min;
             bounds_max = entry.opt_max;
         }
-        eff_sum += (explicit_val > 1e-6) ? explicit_val : acct_sum;
+        if (explicit_val >= 0.0)
+            eff_sum += explicit_val;
+        else if (has_targeted)
+            eff_sum += acct_sum;
     }
 
     double grand_total = m_outside_macros_direct + eff_sum;
@@ -3364,7 +3419,7 @@ GncGtkMacroClassesUIItem::update_status_label()
             _("Macro Classes"), m_macros.size(),
             _("Sum of Opt Min bounds"), msum_str.c_str());
     }
-    else if (m_outside_macros_direct > 1e-6)
+    else if (m_outside_macros_has_target || m_outside_macros_direct > 1e-6)
     {
         std::string out_str = format_allocation_number(m_outside_macros_direct);
         markup = g_strdup_printf(
@@ -3400,10 +3455,12 @@ GncGtkMacroClassesUIItem::populate_list()
         const auto& name = entry.name;
         double explicit_val = entry.explicit_target;
         double acct_sum = 0.0;
+        bool has_targeted = false;
         std::string accts_desc = "—";
         if (auto it = m_summaries.find(name); it != m_summaries.end())
         {
             acct_sum = it->second.accounts_sum;
+            has_targeted = it->second.has_targeted_accounts;
             const auto& names = it->second.account_names;
             if (!names.empty())
             {
@@ -3422,11 +3479,13 @@ GncGtkMacroClassesUIItem::populate_list()
                 accts_desc = oss.str();
             }
         }
-        if (explicit_val > 1e-6 && acct_sum > explicit_val + 0.01)
+        if (explicit_val >= 0.0 && acct_sum > explicit_val + 0.01)
             accts_desc += std::string{" ["} + _("EXCEEDS TARGET!") + "]";
-        double effective = (explicit_val > 1e-6) ? explicit_val : acct_sum;
+        double effective = (explicit_val >= 0.0)
+                               ? explicit_val
+                               : (has_targeted ? acct_sum : -1.0);
         auto explicit_text = format_pct_edit(explicit_val);
-        auto sum_text = format_pct_display(acct_sum);
+        auto sum_text = has_targeted ? format_pct_display(acct_sum) : std::string{};
         auto eff_text = format_pct_display(effective);
         auto opt_min_text = (entry.opt_min >= 0.0)
                                 ? format_allocation_number(entry.opt_min)
@@ -3838,7 +3897,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
     gtk_tree_view_column_set_min_width(name_col, 200);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), name_col);
 
-    /* Column 1: Explicit Target (%) (editable; 0 or empty inherits Accounts Sum) */
+    /* Column 1: Explicit Target (%) (editable; empty inherits Accounts Sum, 0 = explicit 0%) */
     auto explicit_renderer = gtk_cell_renderer_text_new();
     g_object_set(G_OBJECT(explicit_renderer),
                  "editable", TRUE,
@@ -3865,7 +3924,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
     gtk_tree_view_column_set_min_width(sum_col, 120);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), sum_col);
 
-    /* Column 3: Effective Target (%) = Target > 0 ? Target : Accounts Sum */
+    /* Column 3: Effective Target (%) = Target >= 0 ? Target : Accounts Sum */
     auto eff_renderer = gtk_cell_renderer_text_new();
     g_object_set(G_OBJECT(eff_renderer),
                  "xalign", 1.0,
@@ -3931,7 +3990,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
     gtk_container_add(GTK_CONTAINER(frame), vbox);
 
     auto help_label = gtk_label_new(
-        _("Define macro classes (virtual parents composing the 100% total) here, then assign accounts to them in the Allocation tab. The sum of account targets inside each macro class must be <= its Target (%), or leave Target empty/0 to inherit the sum. Optionally set Opt Min (%) / Opt Max (%) bounds per macro class for portfolio optimization (leave blank to use the Optimization tab defaults)."));
+        _("Define macro classes (virtual parents composing the 100% total) here, then assign accounts to them in the Allocation tab. The sum of account targets inside each macro class must be <= its Target (%), or leave Target empty to inherit the sum (enter 0 for an explicit 0% target). Optionally set Opt Min (%) / Opt Max (%) bounds per macro class for portfolio optimization (leave blank to use the Optimization tab defaults)."));
     gtk_label_set_line_wrap(GTK_LABEL(help_label), TRUE);
     gtk_widget_set_halign(help_label, GTK_ALIGN_START);
     gtk_label_set_xalign(GTK_LABEL(help_label), 0.0);

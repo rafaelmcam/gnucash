@@ -93,7 +93,7 @@
 (define optname-y-grid (N_ "Grid"))
 
 (define-record-type <alloc-node>
-  (make-alloc-node acct depth direct effective universe-accts
+  (make-alloc-node acct depth direct has-direct? effective has-target? universe-accts
                    val-series actual-pct-series
                    target-val actual-val diff-val
                    actual-pct diff-pct-pts rel-diff-pct)
@@ -101,7 +101,9 @@
   (acct node-acct)
   (depth node-depth)
   (direct node-direct)
+  (has-direct? node-has-direct?)
   (effective node-effective)
+  (has-target? node-has-target?)
   (universe-accts node-universe-accts)
   (val-series node-val-series set-node-val-series!)
   (actual-pct-series node-actual-pct-series set-node-actual-pct-series!)
@@ -114,7 +116,7 @@
 
 (define-record-type <macro-node>
   (make-macro-node name explicit-target opt-min opt-max
-                   accounts-sum effective
+                   accounts-sum accounts-has-target? effective has-target?
                    assigned-accts universe-accts
                    val-series actual-pct-series
                    target-val actual-val diff-val
@@ -125,7 +127,9 @@
   (opt-min macro-opt-min)
   (opt-max macro-opt-max)
   (accounts-sum macro-accounts-sum)
+  (accounts-has-target? macro-accounts-has-target?)
   (effective macro-effective)
+  (has-target? macro-has-target?)
   (assigned-accts macro-assigned-accts)
   (universe-accts macro-universe-accts)
   (val-series macro-val-series set-macro-val-series!)
@@ -216,7 +220,7 @@
     (gnc-register-macro-classes-option options
       pagename-macro-classes optname-macro-classes
       "a"
-      (N_ "Define required top-level macro classes and optional target percentages (leave 0 to inherit sum of assigned accounts). Macro classes must sum to 100%.")
+      (N_ "Define required top-level macro classes and optional target percentages (leave empty to inherit sum of assigned accounts; enter 0 for an explicit 0% target). Macro classes must sum to 100%.")
       "")
 
     ;; Optimization tab
@@ -519,28 +523,31 @@
                  (let* ((guid (string-trim-both (substring trimmed 0 eq-idx)))
                         (rhs (substring trimmed (+ eq-idx 1)))
                         (pipe-idx (string-index rhs #\|))
-                        (val-str (if pipe-idx
-                                     (substring rhs 0 pipe-idx)
-                                     rhs))
+                        (val-str (string-trim-both
+                                  (if pipe-idx
+                                      (substring rhs 0 pipe-idx)
+                                      rhs)))
                         (macro-name (if pipe-idx
                                         (string-trim-both
                                          (unescape-alloc-token
                                           (substring rhs (+ pipe-idx 1))))
                                         ""))
-                        (val (parse-percent-number val-str))
+                        (val (and (not (string-null? val-str))
+                                  (parse-percent-number val-str)))
+                        (has-val? (and val (real? val) (finite? val) (>= val 0.0)))
                         (acct (hash-ref guid->acct guid)))
-                   (when (or (and val (> val 1e-6))
+                   (when (or has-val?
                              (not (string-null? macro-name)))
                      (if acct
                          (begin
-                           (when (and val (> val 1e-6))
+                           (when has-val?
                              (set! total (+ total val))
                              (hash-set! acct->direct acct
                                         (+ (or (hash-ref acct->direct acct) 0.0) val)))
                            (unless (string-null? macro-name)
                              (hash-set! acct->macro acct macro-name)))
                          (begin
-                           (when (and val (> val 1e-6))
+                           (when has-val?
                              (set! total (+ total val)))
                            (set! missing-count (+ missing-count 1)))))))))))
        (string-split raw #\;)))
@@ -563,9 +570,11 @@
                     (name (string-trim-both (unescape-alloc-token raw-name)))
                     (rhs (if eq-idx (substring trimmed (+ eq-idx 1)) ""))
                     (parts (string-split rhs #\|))
-                    (val (if (pair? parts)
-                             (or (parse-percent-number (car parts)) 0.0)
-                             0.0))
+                    (val (and eq-idx
+                              (pair? parts)
+                              (not (string-null? (string-trim-both (car parts))))
+                              (parse-percent-number (car parts))))
+                    (explicit (and val (real? val) (finite? val) (>= val 0.0) val))
                     (opt-min (and (>= (length parts) 2)
                                   (parse-opt-bound-pct (list-ref parts 1))))
                     (opt-max (and (>= (length parts) 3)
@@ -573,7 +582,7 @@
                (unless (or (string-null? name) (hash-ref seen name))
                  (hash-set! seen name #t)
                  (set! entries
-                   (cons (list name (if (> val 1e-6) val 0.0) opt-min opt-max)
+                   (cons (list name explicit opt-min opt-max)
                          entries)))))))
        (string-split raw #\;)))
     (reverse entries)))
@@ -582,7 +591,8 @@
   (let ((macro-table (make-hash-table))
         (acct->eff-macro (make-hash-table))
         (ordered-names '())
-        (outside-macros-direct 0.0))
+        (outside-macros-direct 0.0)
+        (outside-macros-has-target? #f))
     (for-each
      (lambda (spec)
        (let ((name (car spec))
@@ -590,8 +600,8 @@
              (opt-min (list-ref spec 2))
              (opt-max (list-ref spec 3)))
          (unless (hash-ref macro-table name)
-           ;; entry: (list explicit accounts-sum assigned-accts-rev covered-accts-rev opt-min opt-max)
-           (hash-set! macro-table name (list explicit 0.0 '() '() opt-min opt-max))
+           ;; entry: (list explicit accounts-sum accounts-has-target? assigned-accts-rev covered-accts-rev opt-min opt-max)
+           (hash-set! macro-table name (list explicit 0.0 #f '() '() opt-min opt-max))
            (set! ordered-names (cons name ordered-names)))))
      macro-specs)
 
@@ -602,21 +612,26 @@
                              (not (string-null? own-macro-raw))
                              own-macro-raw))
              (eff-macro (or own-macro inherited-macro))
-             (direct (or (hash-ref acct->direct acct) 0.0)))
+             (direct-raw (hash-ref acct->direct acct))
+             (has-direct? (number? direct-raw))
+             (direct (or direct-raw 0.0)))
         (if (not eff-macro)
-            (set! outside-macros-direct (+ outside-macros-direct direct))
+            (when has-direct?
+              (set! outside-macros-direct (+ outside-macros-direct direct))
+              (set! outside-macros-has-target? #t))
             (begin
               (hash-set! acct->eff-macro (gncAccountGetGUID acct) eff-macro)
               (unless (hash-ref macro-table eff-macro)
-                (hash-set! macro-table eff-macro (list 0.0 0.0 '() '() #f #f))
+                (hash-set! macro-table eff-macro (list #f 0.0 #f '() '() #f #f))
                 (set! ordered-names (cons eff-macro ordered-names)))
               (let* ((entry (hash-ref macro-table eff-macro))
                      (explicit (list-ref entry 0))
                      (cur-sum (list-ref entry 1))
-                     (assigned-rev (list-ref entry 2))
-                     (covered-rev (list-ref entry 3))
-                     (opt-min (list-ref entry 4))
-                     (opt-max (list-ref entry 5))
+                     (cur-has-tgt? (list-ref entry 2))
+                     (assigned-rev (list-ref entry 3))
+                     (covered-rev (list-ref entry 4))
+                     (opt-min (list-ref entry 5))
+                     (opt-max (list-ref entry 6))
                      (new-assigned
                       (if (and own-macro (not (equal? own-macro inherited-macro)))
                           (cons acct assigned-rev)
@@ -624,6 +639,7 @@
                 (hash-set! macro-table eff-macro
                            (list explicit
                                  (+ cur-sum direct)
+                                 (or cur-has-tgt? has-direct?)
                                  new-assigned
                                  (cons acct covered-rev)
                                  opt-min
@@ -641,21 +657,26 @@
         (let* ((entry (hash-ref macro-table name))
                (explicit (list-ref entry 0))
                (accounts-sum (list-ref entry 1))
-               (assigned-accts (reverse (list-ref entry 2)))
-               (covered-accts (reverse (list-ref entry 3)))
-               (opt-min (list-ref entry 4))
-               (opt-max (list-ref entry 5))
-               (effective (if (> explicit 1e-6) explicit accounts-sum)))
+               (accounts-has-target? (list-ref entry 2))
+               (assigned-accts (reverse (list-ref entry 3)))
+               (covered-accts (reverse (list-ref entry 4)))
+               (opt-min (list-ref entry 5))
+               (opt-max (list-ref entry 6))
+               (has-target? (or (number? explicit) accounts-has-target?))
+               (effective (cond ((number? explicit) explicit)
+                                (accounts-has-target? accounts-sum)
+                                (else 0.0))))
           (make-macro-node name explicit opt-min opt-max
-                           accounts-sum effective
+                           accounts-sum accounts-has-target? effective has-target?
                            assigned-accts covered-accts
                            '() '() 0.0 0.0 0.0 0.0 0.0 0.0)))
       (reverse ordered-names))
      outside-macros-direct
+     outside-macros-has-target?
      acct->eff-macro)))
 
 (define (make-pie-node id name full-name is-macro? is-flexible? macro-tag
-                       actual-val target-pct target-val has-target-breakdown?
+                       actual-val has-target? target-pct target-val has-target-breakdown?
                        children)
   (let ((diff-val (- actual-val target-val)))
     `((id . ,id)
@@ -665,6 +686,7 @@
       (isFlexible . ,is-flexible?)
       (macroTag . ,(or macro-tag ""))
       (actualVal . ,actual-val)
+      (hasTarget . ,(if has-target? #t #f))
       (targetPct . ,target-pct)
       (targetVal . ,target-val)
       (diffVal . ,diff-val)
@@ -705,7 +727,9 @@
   (if (not (allowed-fn acct))
       #f
       (let* ((own-val (acct-end-val acct))
-             (direct-pct (or (hash-ref acct->direct acct) 0.0))
+             (direct-raw (hash-ref acct->direct acct))
+             (has-direct? (number? direct-raw))
+             (direct-pct (or direct-raw 0.0))
              (raw-children
               (filter-map
                (lambda (child)
@@ -715,13 +739,15 @@
                (gnc-account-get-children-sorted acct)))
              (children-actual (fold + 0.0 (map (cut assoc-ref <> 'actualVal) raw-children)))
              (children-target-pct (fold + 0.0 (map (cut assoc-ref <> 'targetPct) raw-children)))
+             (children-has-target? (any (cut assoc-ref <> 'hasTarget) raw-children))
              (total-actual (+ own-val children-actual))
              (total-target-pct (+ direct-pct children-target-pct))
+             (has-target? (or has-direct? children-has-target?))
              (total-target-val (* total-end-val (/ total-target-pct 100.0)))
              (need-direct-leaf?
               (and (pair? raw-children)
                    (or (> (abs own-val) 1e-6)
-                       (and (> direct-pct 1e-6) (> children-target-pct 1e-6)))))
+                       (and has-direct? children-has-target?))))
              (guid (gncAccountGetGUID acct))
              (acct-short (acct->name acct))
              (acct-full (gnc-account-get-full-name acct))
@@ -733,7 +759,7 @@
                     (format #f (G_ "~a (Direct)") acct-short)
                     (format #f (G_ "~a (Direct)") acct-full)
                     #f #f eff-macro
-                    own-val direct-pct (* total-end-val (/ direct-pct 100.0))
+                    own-val has-direct? direct-pct (* total-end-val (/ direct-pct 100.0))
                     #f '())))
              (final-children
               (sort-pie-nodes
@@ -741,13 +767,15 @@
              (children-eff-target
               (fold + 0.0 (map (cut assoc-ref <> 'targetPct) final-children)))
              (has-target-breakdown?
-              (and (pair? final-children) (> children-eff-target 1e-6))))
+              (and (pair? final-children)
+                   (or (> children-eff-target 1e-6)
+                       (any (cut assoc-ref <> 'hasTarget) final-children)))))
         (if (and (<= (abs total-actual) 1e-6)
-                 (<= total-target-pct 1e-6)
+                 (not has-target?)
                  (null? final-children))
             #f
             (make-pie-node guid acct-short acct-full #f #f eff-macro
-                           total-actual total-target-pct total-target-val
+                           total-actual has-target? total-target-pct total-target-val
                            has-target-breakdown? final-children)))))
 
 (define (build-account-pie-tree root acct->direct acct->eff-macro acct-end-val
@@ -766,7 +794,7 @@
           (and (pair? top-children)
                (> (fold + 0.0 (map (cut assoc-ref <> 'targetPct) top-children)) 1e-6))))
     (make-pie-node "acct-root" (G_ "Account Tree") (G_ "Account Tree")
-                   #f #f "" total-end-val total-allocation total-end-val
+                   #f #f "" total-end-val #t total-allocation total-end-val
                    root-has-target-breakdown? top-children)))
 
 (define (unwrap-macro-outside-nodes raw-nodes guid->acct acct->eff-macro)
@@ -807,17 +835,19 @@
                       (macro-assigned-accts m)))
                     (members-target-sum
                      (fold + 0.0 (map (cut assoc-ref <> 'targetPct) member-nodes)))
+                    (any-member-has-target?
+                     (any (cut assoc-ref <> 'hasTarget) member-nodes))
                     (eff-target (macro-effective m))
                     (slack-pct (max 0.0 (- eff-target members-target-sum)))
                     (flex-leaf
-                     (and (> members-target-sum 1e-6)
+                     (and any-member-has-target?
                           (> slack-pct 0.01)
                           (make-pie-node
                            (string-append "macro-flex:" mname)
                            (G_ "Unassigned Target (Flexible)")
                            (G_ "Unassigned Target (Flexible)")
                            #f #t mname
-                           0.0 slack-pct (* total-end-val (/ slack-pct 100.0))
+                           0.0 #t slack-pct (* total-end-val (/ slack-pct 100.0))
                            #f '())))
                     (final-members
                      (sort-pie-nodes
@@ -828,7 +858,7 @@
                 mname
                 (string-append (G_ "[Macro] ") mname)
                 #t #f mname
-                (macro-actual-val m) eff-target (macro-target-val m)
+                (macro-actual-val m) (macro-has-target? m) eff-target (macro-target-val m)
                 has-target-breakdown? final-members)))
            active-macro-nodes))
          (outside-raw
@@ -848,26 +878,30 @@
     (make-pie-node "macro-root"
                    (G_ "Portfolio & Macro Classes")
                    (G_ "Portfolio & Macro Classes")
-                   #f #f "" total-end-val total-allocation total-end-val
+                   #f #f "" total-end-val #t total-allocation total-end-val
                    #t top-nodes)))
 
 (define (build-allocation-tree root acct->direct)
   (define nodes '())
 
   (define (walk acct depth ancestor-targeted?)
-    (let* ((direct (or (hash-ref acct->direct acct) 0.0))
-           (in-universe? (or (> direct 1e-6) ancestor-targeted?))
+    (let* ((direct-raw (hash-ref acct->direct acct))
+           (has-direct? (number? direct-raw))
+           (direct (or direct-raw 0.0))
+           (in-universe? (or has-direct? ancestor-targeted?))
            (child-results
             (map (cut walk <> (+ depth 1) in-universe?)
                  (gnc-account-get-children-sorted acct)))
            (effective
             (+ direct (fold + 0.0 (map node-effective child-results))))
+           (has-target?
+            (or has-direct? (any node-has-target? child-results)))
            (universe-accts
             (append (if in-universe? (list acct) '())
                     (append-map node-universe-accts child-results)))
-           (node (make-alloc-node acct depth direct effective universe-accts
+           (node (make-alloc-node acct depth direct has-direct? effective has-target? universe-accts
                                   '() '() 0.0 0.0 0.0 0.0 0.0 0.0)))
-      (when (> effective 1e-6)
+      (when has-target?
         (set! nodes (cons node nodes)))
       node))
 
@@ -1138,7 +1172,7 @@
            "      tr.appendChild(tdPct);\n"
            "      var tdTgt = document.createElement('td');\n"
            "      tdTgt.className = 'aa-num';\n"
-           "      if (c.targetPct > 1e-6) {\n"
+           "      if (c.hasTarget) {\n"
            "        if (state.stack.length > 1 && targetPctSum > 1e-6) {\n"
            "          tdTgt.textContent = fmtPct(100 * c.targetPct / targetPctSum) + ' / ' + fmtPct(c.targetPct);\n"
            "        } else {\n"
@@ -1150,7 +1184,7 @@
            "      tr.appendChild(tdTgt);\n"
            "      var tdDiff = document.createElement('td');\n"
            "      tdDiff.className = 'aa-num';\n"
-           "      if (c.targetPct > 1e-6 && !c.isFlexible) {\n"
+           "      if (c.hasTarget && !c.isFlexible) {\n"
            "        tdDiff.textContent = fmtSignedCur(c.diffVal);\n"
            "        if (c.diffVal > 0.005) tdDiff.className += ' aa-pos';\n"
            "        else if (c.diffVal < -0.005) tdDiff.className += ' aa-neg';\n"
@@ -1302,7 +1336,7 @@
            "              var pv = posActualSum > 1e-9 ? (100 * Math.max(0, c.actualVal) / posActualSum) : 0;\n"
            "              var pt = D.totalPortfolio > 1e-9 ? (100 * c.actualVal / D.totalPortfolio) : 0;\n"
            "              lines.push(D.labels.actual + ': ' + fmtCur(c.actualVal) + ' (' + fmtPct(pv) + ' view / ' + fmtPct(pt) + ' total)');\n"
-           "              if (c.targetPct > 1e-6) {\n"
+           "              if (c.hasTarget) {\n"
            "                lines.push(D.labels.target + ': ' + fmtCur(c.targetVal) + ' (' + fmtPct2(c.targetPct) + ')');\n"
            "                if (!c.isFlexible) lines.push(D.labels.diff + ': ' + fmtSignedCur(c.diffVal));\n"
            "              }\n"
@@ -1468,7 +1502,9 @@
                       (set-car! id-box (+ n 1))
                       (string-append "r-" (number->string n))))
              (own-val (acct-end-val acct))
-             (direct-pct (or (hash-ref acct->direct acct) 0.0))
+             (direct-raw (hash-ref acct->direct acct))
+             (has-direct? (number? direct-raw))
+             (direct-pct (or direct-raw 0.0))
              (raw-children
               (filter-map
                (lambda (child)
@@ -1479,12 +1515,14 @@
                (gnc-account-get-children-sorted acct)))
              (children-actual (fold + 0.0 (map (cut assoc-ref <> 'actualVal) raw-children)))
              (children-target-pct (fold + 0.0 (map (cut assoc-ref <> 'targetPct) raw-children)))
+             (children-has-target? (any (cut assoc-ref <> 'hasTarget) raw-children))
              (total-actual (+ own-val children-actual))
              (total-target-pct (+ direct-pct children-target-pct))
+             (has-target? (or has-direct? children-has-target?))
              (need-direct-leaf?
               (and (pair? raw-children)
                    (or (> (abs own-val) 1e-6)
-                       (and (> direct-pct 1e-6) (> children-target-pct 1e-6)))))
+                       (and has-direct? children-has-target?))))
              (short-name (acct->name acct))
              (full-name (gnc-account-get-full-name acct))
              (direct-leaf
@@ -1496,7 +1534,7 @@
                           (d-act-pct (if (> (abs total-end-val) 1e-9)
                                          (* 100.0 (/ own-val total-end-val))
                                          0.0))
-                          (d-has-tgt (> direct-pct 1e-6))
+                          (d-has-tgt has-direct?)
                           (d-diff (- own-val d-tgt-val)))
                      `((id . ,did)
                        (parentId . ,my-id)
@@ -1531,11 +1569,10 @@
              (actual-pct (if (> (abs total-end-val) 1e-9)
                              (* 100.0 (/ total-actual total-end-val))
                              0.0))
-             (has-target? (> total-target-pct 1e-6))
              (diff-val (- total-actual target-val)))
         (if (and (> depth 1)
                  (<= (abs total-actual) 1e-6)
-                 (<= total-target-pct 1e-6)
+                 (not has-target?)
                  (null? final-children))
             #f
             `((id . ,my-id)
@@ -1585,9 +1622,10 @@
                    acct->direct acct-end-val total-end-val acct->name))
                 (macro-assigned-accts m)))
               (members-tgt-sum (fold + 0.0 (map (cut assoc-ref <> 'targetPct) member-rows)))
+              (any-member-has-target? (any (cut assoc-ref <> 'hasTarget) member-rows))
               (slack-pct (max 0.0 (- macro-eff members-tgt-sum)))
               (flex-row
-               (and (> members-tgt-sum 1e-6)
+               (and any-member-has-target?
                     (> slack-pct 0.01)
                     (let ((fid (let ((n (car id-box)))
                                  (set-car! id-box (+ n 1))
@@ -1627,8 +1665,9 @@
            (assignedCount . ,(length (macro-assigned-accts m)))
            (explicitTarget . ,(macro-explicit-target m))
            (accountsSum . ,(macro-accounts-sum m))
+           (accountsHasTarget . ,(macro-accounts-has-target? m))
            (isFlex . #f)
-           (hasTarget . ,(> macro-eff 1e-6))
+           (hasTarget . ,(macro-has-target? m))
            (targetPct . ,macro-eff)
            (targetPctOfMacro . 100.0)
            (targetVal . ,(macro-target-val m))
@@ -1877,9 +1916,11 @@
                      (badge-html
                       (cond
                        ((and is-macro? (> (assoc-ref row 'assignedCount) 0))
-                        (let ((cnt (assoc-ref row 'assignedCount))
-                              (flex-only? (and (> (assoc-ref row 'explicitTarget) 1e-6)
-                                               (<= (assoc-ref row 'accountsSum) 1e-6))))
+                        (let* ((cnt (assoc-ref row 'assignedCount))
+                               (exp (assoc-ref row 'explicitTarget))
+                               (flex-only? (and (number? exp)
+                                                (> exp 1e-6)
+                                                (not (assoc-ref row 'accountsHasTarget)))))
                           (string-append
                            " <span class='aa-badge aa-badge-macro'>"
                            (format #f (G_ "~a accts") cnt)
@@ -2338,7 +2379,7 @@
             (macroSpecs . ,(list->vector
                             (map (lambda (m)
                                    `((name . ,(list-ref m 0))
-                                     (targetPct . ,(list-ref m 1))
+                                     (targetPct . ,(or (list-ref m 1) #f))
                                      (optMin . ,(or (list-ref m 2) #f))
                                      (optMax . ,(or (list-ref m 3) #f))))
                                  (or macro-specs '()))))
@@ -3111,7 +3152,7 @@
            "    var maxV = idx >= 0 ? hiPct[idx] : ms.optMax;\n"
            "    var minOk = typeof minV === 'number' && !isNaN(minV) && minV >= 0 && minV <= 100;\n"
            "    var maxOk = typeof maxV === 'number' && !isNaN(maxV) && maxV >= 0 && maxV <= 100;\n"
-           "    var tgtStr = Number(ms.targetPct || 0).toFixed(2);\n"
+           "    var tgtStr = (typeof ms.targetPct === 'number' && !isNaN(ms.targetPct) && ms.targetPct >= 0) ? Number(ms.targetPct).toFixed(2) : '';\n"
            "    var rhs = (minOk || maxOk) ? (tgtStr + '|' + (minOk ? minV.toFixed(1) : '') + '|' + (maxOk ? maxV.toFixed(1) : '')) : tgtStr;\n"
            "    tokens.push(escapeMacroToken(ms.name) + '=' + rhs);\n"
            "  }\n"
@@ -3557,13 +3598,13 @@
             (lambda (idx _name)
               (let* ((mrow (and (< idx (length macro-tree-data))
                                 (list-ref macro-tree-data idx)))
-                     (leaves (extract-targeted-leaf-accounts mrow)))
-                (if (null? leaves)
+                     (leaves (extract-targeted-leaf-accounts mrow))
+                     (sub-tgts (map (lambda (r) (/ (assoc-ref r 'targetPct) 100.0))
+                                    leaves))
+                     (t-sum (fold + 0.0 sub-tgts)))
+                (if (or (null? leaves) (<= t-sum 1e-9))
                     #()
                     (let* ((sub-acts (map (cut assoc-ref <> 'actualVal) leaves))
-                           (sub-tgts (map (lambda (r) (/ (assoc-ref r 'targetPct) 100.0))
-                                          leaves))
-                           (t-sum (fold + 0.0 sub-tgts))
                            (macro-cash (vector-ref macro-amts idx))
                            (sub-amts (gnc:allocate-sub-accounts
                                       contrib-strategy sub-acts sub-tgts
@@ -4713,15 +4754,16 @@
               (macro-specs (parse-macro-classes-string macro-classes-str)))
           (call-with-values
               (lambda () (build-macro-nodes root macro-specs acct->direct acct->macro))
-            (lambda (all-macro-nodes outside-macros-direct acct->eff-macro)
+            (lambda (all-macro-nodes outside-macros-direct outside-macros-has-target? acct->eff-macro)
               (let* ((total-allocation
                       (+ outside-macros-direct
                          (fold + 0.0 (map macro-effective all-macro-nodes))))
                      (exceeded-macros
                       (filter (lambda (m)
-                                (and (> (macro-explicit-target m) 1e-6)
-                                     (> (macro-accounts-sum m)
-                                        (+ (macro-explicit-target m) 0.01))))
+                                (let ((exp (macro-explicit-target m)))
+                                  (and (number? exp)
+                                       (> (macro-accounts-sum m)
+                                          (+ exp 0.01)))))
                               all-macro-nodes)))
                 (cond
                  ((> missing-count 0)
@@ -4732,10 +4774,10 @@
                     (G_ "Missing target accounts")
                     (G_ "One or more configured target accounts no longer exist in this book. Please update Report Options."))))
 
-                 ((> outside-macros-direct 1e-6)
+                 ((or (> outside-macros-direct 1e-6) outside-macros-has-target?)
                   (let* ((outside-nodes
                           (filter (lambda (n)
-                                    (and (> (node-direct n) 1e-6)
+                                    (and (node-has-direct? n)
                                          (not (hash-ref acct->eff-macro
                                                         (gncAccountGetGUID (node-acct n))))))
                                   all-nodes))
@@ -4809,7 +4851,7 @@
                   (let* ((table-nodes all-nodes)
                          (active-macro-nodes
                           (filter (lambda (m)
-                                    (or (> (macro-effective m) 1e-6)
+                                    (or (macro-has-target? m)
                                         (pair? (macro-assigned-accts m))))
                                   all-macro-nodes))
                          (any-macro-assigned?
@@ -4820,7 +4862,7 @@
                            (append
                             (append-map node-universe-accts all-nodes)
                             (append-map macro-universe-accts
-                                        (filter (lambda (m) (> (macro-effective m) 1e-6))
+                                        (filter macro-has-target?
                                                 active-macro-nodes)))
                            (lambda (a b)
                              (string=? (gncAccountGetGUID a) (gncAccountGetGUID b)))))
@@ -4941,7 +4983,7 @@
                                 all-nodes))
                        (chart-candidates-raw
                         (filter (lambda (n)
-                                  (not (and (<= (node-direct n) 1e-6)
+                                  (not (and (not (node-has-direct? n))
                                             (>= (node-effective n) 99.99))))
                                 depth-nodes))
                        (chart-candidates
@@ -5552,19 +5594,24 @@
                                                 (mname (assoc-ref row 'macroName))
                                                 (aname (if (eq? rtype 'macro)
                                                            ""
-                                                           (assoc-ref row 'fullName))))
+                                                           (assoc-ref row 'fullName)))
+                                                (has-tgt? (assoc-ref row 'hasTarget))
+                                                (is-flex? (assoc-ref row 'isFlex))
+                                                (tgt-val (assoc-ref row 'targetVal)))
                                            (list lvl
                                                  mname
                                                  aname
-                                                 (assoc-ref row 'targetPct)
-                                                 (assoc-ref row 'targetPctOfMacro)
-                                                 (assoc-ref row 'targetVal)
+                                                 (if has-tgt? (assoc-ref row 'targetPct) "")
+                                                 (if has-tgt? (assoc-ref row 'targetPctOfMacro) "")
+                                                 (if has-tgt? tgt-val "")
                                                  (assoc-ref row 'actualVal)
                                                  (assoc-ref row 'actualPct)
                                                  (assoc-ref row 'actualPctOfMacro)
-                                                 (assoc-ref row 'diffVal)
-                                                 (assoc-ref row 'diffPctPts)
-                                                 (assoc-ref row 'relDiffPct))))
+                                                 (if (and has-tgt? (not is-flex?)) (assoc-ref row 'diffVal) "")
+                                                 (if (and has-tgt? (not is-flex?)) (assoc-ref row 'diffPctPts) "")
+                                                 (if (and has-tgt? (not is-flex?) (> (abs tgt-val) 1e-9))
+                                                     (assoc-ref row 'relDiffPct)
+                                                     ""))))
                                        flat-alloc-rows)
                                   (list
                                    (list (G_ "Total")
