@@ -43,6 +43,7 @@ set (reports_standard_SCHEME
     standard/investment-return-chart.scm
     standard/lot-viewer.scm
     standard/net-charts.scm
+    standard/net-worth-fire.scm
     standard/portfolio.scm
     standard/price-scatter.scm
     standard/reconcile-report.scm
