@@ -469,6 +469,7 @@ gnucash/report/reports/standard/balance-forecast.scm
 gnucash/report/reports/standard/balance-sheet.scm
 gnucash/report/reports/standard/balsheet-eg.scm
 gnucash/report/reports/standard/balsheet-pnl.scm
+gnucash/report/reports/standard/br-tax-portfolio.scm
 gnucash/report/reports/standard/budget-balance-sheet.scm
 gnucash/report/reports/standard/budget-barchart.scm
 gnucash/report/reports/standard/budget-flow.scm

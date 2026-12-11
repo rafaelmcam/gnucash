@@ -12,6 +12,7 @@ set(scm_test_with_srfi64_SOURCES
   test-account-summary.scm
   test-asset-allocation.scm
   test-balsheet-pnl.scm
+  test-br-tax-portfolio.scm
   test-income-gst.scm
   test-budget.scm
   test-register.scm

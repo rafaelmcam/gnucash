@@ -24,6 +24,7 @@ set (reports_standard_SCHEME
     standard/balance-sheet.scm
     standard/balance-forecast.scm
     standard/balsheet-pnl.scm
+    standard/br-tax-portfolio.scm
     standard/budget-balance-sheet.scm
     standard/budget-barchart.scm
     standard/budget-flow.scm
