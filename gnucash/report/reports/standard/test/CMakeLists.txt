@@ -13,6 +13,7 @@ set(scm_test_with_srfi64_SOURCES
   test-asset-allocation.scm
   test-balsheet-pnl.scm
   test-br-tax-portfolio.scm
+  test-fx-risk-scenarios.scm
   test-income-gst.scm
   test-budget.scm
   test-register.scm

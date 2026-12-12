@@ -35,6 +35,7 @@ set (reports_standard_SCHEME
     standard/category-barchart.scm
     standard/dashboard.scm
     standard/equity-statement.scm
+    standard/fx-risk-scenarios.scm
     standard/general-journal.scm
     standard/general-ledger.scm
     standard/ifrs-cost-basis.scm
