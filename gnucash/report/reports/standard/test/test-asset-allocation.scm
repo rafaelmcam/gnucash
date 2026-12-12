@@ -2751,5 +2751,57 @@
                     (member "Parent" pg-names)
                     (member "Grandchild" cnames))))))
        '("depth2-clean" "depth2-arrow-healed")
-       '("Grandchild" "↳ Grandchild")))
+       '("Grandchild" "↳ Grandchild"))
+
+      ;; 7. Deleted/stale account GUIDs in Target Allocations are ignored gracefully (never hard-block)
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 05 2025)))
+        (set-option! options "General" "Step Size" 'MonthDelta)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec
+                      "deadbeef000000000000000000000001=10.00|Ext B3 RV"
+                      (alloc-macro-pair b3-acct 15.0 "Ext B3 RV")
+                      (alloc-macro-pair off-acct 25.0 "Ext Offsh RF")
+                      (alloc-macro-pair ipca-s 25.0 "IPCA Curto")
+                      (alloc-macro-pair ipca-l 15.0 "IPCA Longo")
+                      (alloc-macro-pair cdi-acct 20.0 "CDI")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Exterior=;Ext B3 RV=15.00|||Exterior;Ext Offsh RF=25.00|||Exterior;Inflacao=;IPCA Curto=25.00|||Inflacao;IPCA Longo=15.00|||Inflacao;CDI=20.00")
+        (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "stale-guid-ok"
+                                        #:strip-tag "script"))
+               (html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "stale-guid-ok"))
+               (tbl-data (extract-alloc-table-data-json html)))
+          (test-assert "Stale deleted-account GUID does not block report when active Macro Classes still sum to 100%"
+            (and sxml tbl-data
+                 (not (string-contains (sxml->text sxml) "Missing target accounts"))
+                 (string-contains (sxml->text sxml) "deleted account reference(s) in Target Allocations were ignored")))))
+
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 05 2025)))
+        (set-option! options "General" "Step Size" 'MonthDelta)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec
+                      "deadbeef000000000000000000000002=15.00|Ext B3 RV"
+                      (alloc-macro-pair off-acct 25.0 "Ext Offsh RF")
+                      (alloc-macro-pair ipca-s 25.0 "IPCA Curto")
+                      (alloc-macro-pair ipca-l 15.0 "IPCA Longo")
+                      (alloc-macro-pair cdi-acct 20.0 "CDI")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Exterior=;Ext B3 RV=;Ext Offsh RF=25.00|||Exterior;Inflacao=;IPCA Curto=25.00|||Inflacao;IPCA Longo=15.00|||Inflacao;CDI=20.00")
+        (let ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                       "test-asset-allocation" "stale-guid-sum"
+                                       #:strip-tag "script")))
+          (test-assert "Stale deleted-account GUID that reduces total below 100% triggers sum warning with note instead of Missing target accounts"
+            (and sxml
+                 (not (string-contains (sxml->text sxml) "Missing target accounts"))
+                 (string-contains (sxml->text sxml) "Target allocations must sum to 100%")
+                 (string-contains (sxml->text sxml) "deleted account reference(s) in Target Allocations were automatically ignored"))))))
     (teardown)))

@@ -2711,12 +2711,14 @@ public:
         auto parsed = parse_allocation_entries(option.get_value<std::string>());
         m_allocations = std::move(parsed.direct);
         m_account_macros = std::move(parsed.macros);
+        m_pruned_stale = prune_deleted_accounts();
         populate_tree();
         notify_macro_peer();
     }
 
     void set_option_from_ui_item(GncOption& option) noexcept override
     {
+        prune_deleted_accounts();
         option.set_value(serialize_allocation_entries(m_allocations, m_account_macros));
     }
 
@@ -2835,6 +2837,11 @@ public:
         auto peer = find_macro_peer();
         if (peer)
             sync_from_macro_peer(peer->get_macro_list());
+        if (m_pruned_stale && m_option && widget_toplevel_window(get_widget()))
+        {
+            m_pruned_stale = false;
+            gnc_option_changed_widget_cb(get_widget(), m_option);
+        }
     }
 
     AllocationTotalsSnapshot compute_allocation_snapshot() const
@@ -3344,6 +3351,48 @@ private:
         gtk_tree_view_expand_all(GTK_TREE_VIEW(get_widget()));
     }
 
+    static void collect_live_guids(Account* acc, std::set<std::string>& live)
+    {
+        if (!acc)
+            return;
+        live.insert(account_guid_str(acc));
+        GList* children = gnc_account_get_children(acc);
+        for (GList* n = children; n; n = n->next)
+            collect_live_guids(static_cast<Account*>(n->data), live);
+        g_list_free(children);
+    }
+
+    bool prune_deleted_accounts()
+    {
+        auto root = gnc_get_current_root_account();
+        if (!root)
+            return false;
+        std::set<std::string> live;
+        collect_live_guids(root, live);
+        bool pruned = false;
+        for (auto it = m_allocations.begin(); it != m_allocations.end();)
+        {
+            if (live.find(it->first) == live.end())
+            {
+                it = m_allocations.erase(it);
+                pruned = true;
+            }
+            else
+                ++it;
+        }
+        for (auto it = m_account_macros.begin(); it != m_account_macros.end();)
+        {
+            if (live.find(it->first) == live.end())
+            {
+                it = m_account_macros.erase(it);
+                pruned = true;
+            }
+            else
+                ++it;
+        }
+        return pruned;
+    }
+
     GtkTreeStore* m_store;
     GtkListStore* m_combo_store;
     GtkLabel* m_status_label;
@@ -3355,6 +3404,7 @@ private:
     std::map<std::string, std::string> m_combo_display_to_name;
     std::map<std::string, double> m_macro_effective_cache;
     bool m_syncing{false};
+    bool m_pruned_stale{false};
 };
 
 GncGtkMacroClassesUIItem::GncGtkMacroClassesUIItem(GtkWidget* tree_view,

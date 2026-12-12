@@ -537,7 +537,8 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
   (let ((acct->direct (make-hash-table))
         (acct->macro (make-hash-table))
         (total 0.0)
-        (missing-count 0))
+        (missing-count 0)
+        (valid-tokens-rev '()))
     (when (string? raw)
       (for-each
        (lambda (token)
@@ -565,18 +566,17 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                              (not (string-null? macro-name)))
                      (if acct
                          (begin
+                           (set! valid-tokens-rev (cons trimmed valid-tokens-rev))
                            (when has-val?
                              (set! total (+ total val))
                              (hash-set! acct->direct acct
                                         (+ (or (hash-ref acct->direct acct) 0.0) val)))
                            (unless (string-null? macro-name)
                              (hash-set! acct->macro acct macro-name)))
-                         (begin
-                           (when has-val?
-                             (set! total (+ total val)))
-                           (set! missing-count (+ missing-count 1)))))))))))
+                         (set! missing-count (+ missing-count 1))))))))))
        (string-split raw #\;)))
-    (values acct->direct acct->macro total missing-count)))
+    (values acct->direct acct->macro total missing-count
+            (string-join (reverse valid-tokens-rev) ";"))))
 
 (define (parse-opt-bound-pct str)
   (let ((num (parse-percent-number str)))
@@ -4536,7 +4536,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
 
     (call-with-values
         (lambda () (parse-allocations-string alloc-str guid->acct))
-      (lambda (acct->direct acct->macro total-direct missing-count)
+      (lambda (acct->direct acct->macro total-direct missing-count clean-alloc-str)
         (let ((all-nodes (build-allocation-tree root acct->direct))
               (macro-specs (parse-macro-classes-string macro-classes-str)))
           (call-with-values
@@ -4561,14 +4561,6 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                     report-title (gnc:report-id report-obj)
                     (G_ "Invalid Macro Class hierarchy")
                     (string-join hierarchy-errors "; "))))
-
-                 ((> missing-count 0)
-                  (gnc:html-document-add-object!
-                   document
-                   (gnc:html-make-generic-warning
-                    report-title (gnc:report-id report-obj)
-                    (G_ "Missing target accounts")
-                    (G_ "One or more configured target accounts no longer exist in this book. Please update Report Options."))))
 
                  ((or (> outside-macros-direct 1e-6) outside-macros-has-target?)
                   (let* ((outside-nodes
@@ -4624,16 +4616,26 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                               details)))))
 
                  ((> (abs (- total-allocation 100.0)) 0.01)
-                  (let ((diff (- total-allocation 100.0)))
+                  (let* ((diff (- total-allocation 100.0))
+                         (base-msg
+                          (format #f
+                                  (G_ "The total target allocation across Macro Classes is ~,2f% (difference: ~a). Please adjust the percentages in Report Options so they equal 100.00%.")
+                                  total-allocation
+                                  (format-signed-pct diff 2)))
+                         (full-msg
+                          (if (> missing-count 0)
+                              (string-append
+                               base-msg " "
+                               (format #f
+                                       (G_ "(Note: ~a deleted account reference(s) in Target Allocations were automatically ignored; open Report Options and click OK/Apply to clean them up.)")
+                                       missing-count))
+                              base-msg)))
                     (gnc:html-document-add-object!
                      document
                      (gnc:html-make-generic-warning
                       report-title (gnc:report-id report-obj)
                       (G_ "Target allocations must sum to 100%")
-                      (format #f
-                              (G_ "The total target allocation across Macro Classes is ~,2f% (difference: ~a). Please adjust the percentages in Report Options so they equal 100.00%.")
-                              total-allocation
-                              (format-signed-pct diff 2))))))
+                      full-msg))))
 
                  ((<= to-date-t64 from-date-t64)
                   (gnc:html-document-add-object!
@@ -4812,7 +4814,19 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                   (when (and (not (eq? export-type 'csv))
                              (pair? active-macro-nodes)
                              (not (string-null? (string-trim-both (or macro-classes-str "")))))
-                    (gnc:save-book-macro-classes! root macro-classes-str alloc-str))
+                    (gnc:save-book-macro-classes! root macro-classes-str clean-alloc-str))
+
+                  (when (and (> missing-count 0) (not (eq? export-type 'csv)))
+                    (gnc:html-document-add-object!
+                     document
+                     (gnc:make-html-text
+                      (gnc:html-markup/attr
+                       "p"
+                       "style='margin:4px 0 8px 0;padding:6px 10px;background:#fff8e1;border:1px solid #ffe082;border-radius:4px;font-size:0.88em;'"
+                       (gnc:html-string-sanitize
+                        (format #f
+                                (G_ "Note: ~a deleted account reference(s) in Target Allocations were ignored. Open Report Options and click OK/Apply to permanently remove stale references.")
+                                missing-count))))))
 
                   ;; 2. Hierarchical Macro Class -> Component Account Allocations tree-table
                   (when (and show-table? (pair? macro-tree-data))
