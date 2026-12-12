@@ -58,11 +58,19 @@
 (define optname-shock-fx-usd (N_ "Custom Shock: FX USD/BRL (%)"))
 (define optname-shock-br-rf (N_ "Custom Shock: BR RF IPCA/Pre (%)"))
 (define optname-shock-crypto-gold (N_ "Custom Shock: Crypto & Gold (%)"))
+(define optname-hedge-max-loss (N_ "Hedge Target: Max BR Crisis Loss (%)"))
+(define optname-hedge-min-offshore (N_ "Hedge Target: Min Offshore / Self-Custody (%)"))
+(define optname-hedge-max-defensive (N_ "Hedge Target: Max Defensive / FX Cap (%)"))
+(define optname-hedge-monthly-contrib (N_ "Hedge Transition: Monthly Contribution"))
+(define optname-hedge-profile (N_ "Hedge Target: Active Shield Profile"))
+(define optname-hedge-lens (N_ "Hedge Target: Evaluation Lens"))
+(define optname-hedge-include-extreme (N_ "Hedge Target: Include Sovereign Extreme Tail"))
 
 (define optname-show-fx (N_ "Show FX Attribution"))
 (define optname-show-lookthrough (N_ "Show Effective Look-Through Exposure"))
 (define optname-show-stress (N_ "Show Stress Tests & Tail Risk"))
 (define optname-show-br-tail (N_ "Show Brazil Tail Risk & Sovereign Stress"))
+(define optname-show-hedge-planner (N_ "Show Brazil Tail-Risk Hedge Planner"))
 (define optname-show-zero (N_ "Show Zero-Balance Accounts"))
 (define optname-plot-width (N_ "Plot Width"))
 (define optname-plot-height (N_ "Plot Height"))
@@ -179,6 +187,49 @@
       (N_ "Custom stress shock applied to Crypto & Gold assets (%).")
       -35.0 -90.0 100.0 5.0)
 
+    (gnc-register-number-range-option options
+      pagename-risk optname-hedge-max-loss "i"
+      (N_ "Target floor for worst-case Brazil crisis portfolio loss (%).")
+      -10.0 -40.0 0.0 2.5)
+
+    (gnc-register-number-range-option options
+      pagename-risk optname-hedge-min-offshore "j"
+      (N_ "Minimum share held in Offshore or Self-Custody assets (%).")
+      20.0 0.0 75.0 5.0)
+
+    (gnc-register-number-range-option options
+      pagename-risk optname-hedge-max-defensive "k"
+      (N_ "Maximum total allocation across B3 FX, Offshore, and Crypto/Gold (%).")
+      50.0 10.0 85.0 5.0)
+
+    (gnc-register-number-range-option options
+      pagename-risk optname-hedge-monthly-contrib "l"
+      (N_ "Monthly contribution used to estimate zero-tax transition months into underweight defensive sleeves.")
+      5000.0 0.0 1000000.0 500.0)
+
+    (gnc-register-multichoice-option options
+      pagename-risk optname-hedge-profile "m"
+      (N_ "Active shield profile synced to Asset Allocation's Brazil Tail-Risk Hedge strategy.")
+      "custom"
+      (list
+       (vector 'custom (G_ "Custom Protection Target"))
+       (vector 'moderate (G_ "Moderate Shield (Fiscal & FX)"))
+       (vector 'strong (G_ "Strong Shield (Fiscal + Global)"))
+       (vector 'extreme (G_ "Extreme Shield (Sovereign & Offshore)"))))
+
+    (gnc-register-multichoice-option options
+      pagename-risk optname-hedge-lens "n"
+      (N_ "Evaluation lens used for Custom Protection Target and Asset Allocation Hedge target.")
+      "real"
+      (list
+       (vector 'real (G_ "BRL Real (post-IPCA)"))
+       (vector 'usd (G_ "USD Purchasing Power"))))
+
+    (gnc-register-simple-boolean-option options
+      pagename-risk optname-hedge-include-extreme "o"
+      (N_ "Include Sovereign Haircut & Capital Controls scenario in Custom Protection Target?")
+      #f)
+
     ;; Display tab
     (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-fx "a"
@@ -201,12 +252,17 @@
       #t)
 
     (gnc-register-simple-boolean-option options
-      gnc:pagename-display optname-show-zero "e"
+      gnc:pagename-display optname-show-hedge-planner "e"
+      (N_ "Display the Brazil Tail-Risk Hedge Planner & Zero-Tax Transition panel?")
+      #t)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-zero "f"
       (N_ "Include zero-balance accounts with no period activity?")
       #f)
 
     (gnc:options-add-plot-size!
-     options gnc:pagename-display optname-plot-width optname-plot-height "f"
+     options gnc:pagename-display optname-plot-width optname-plot-height "g"
      (cons 'percent 100.0) (cons 'pixels 340.0))
 
     (gnc:options-set-default-section options gnc:pagename-general)
@@ -251,128 +307,7 @@
        (string-suffix? suffix sym)))
 
 (define (classify-account-risk-profile acct report-currency override-tbl)
-  (let* ((guid (gncAccountGetGUID acct))
-         (ovr (hash-ref override-tbl guid))
-         (comm (xaccAccountGetCommodity acct))
-         (ns (string-downcase (string-trim-both (or (and comm (gnc-commodity-get-namespace comm)) ""))))
-         (sym (string-upcase (string-trim-both (or (and comm (gnc-commodity-get-mnemonic comm)) ""))))
-         (sym-base (let ((dot-idx (string-index sym #\.)))
-                     (if dot-idx (substring sym 0 dot-idx) sym)))
-         (cfname (string-downcase (or (and comm (gnc-commodity-get-fullname comm)) "")))
-         (nm (string-downcase (or (xaccAccountGetName acct) "")))
-         (fnm (string-downcase (or (gnc-account-get-full-name acct) "")))
-         (blob (string-append nm " " fnm " " cfname " " ns))
-         (rep-iso (string-upcase (or (gnc-commodity-get-mnemonic report-currency) "BRL")))
-         (is-curr? (and comm (gnc-commodity-is-currency comm)))
-         (auto-pair
-          (cond
-           ;; 1. Crypto & Gold (exclude "tesouro" which contains substring "ouro")
-           ((or (member sym-base *crypto-gold-syms*)
-                (any (cut string-contains blob <>)
-                     '("crypto" "cripto" "bitcoin" "ethereum" "gold" "oz1d"))
-                (and (string-contains blob "ouro")
-                     (not (string-contains blob "tesouro"))))
-            (cons 'crypto-gold "USD"))
-           ;; 2. USD Fixed Income / Cash / T-Bills
-           ((or (any (cut string-prefix? <> sym-base) *usd-rf-syms*)
-                (any (cut string-contains blob <>)
-                     '("t-bill" "tbill" "treasury" "renda fixa usd" "usd rf" "usd cash"
-                       "dolar caixa" "dólar caixa"))
-                (and is-curr? (string=? sym "USD")))
-            (cons 'usd-rf "USD"))
-           ;; 3. B3-listed European or USD/Global dollarized ETFs & BDRs (Look-Through)
-           ((any (cut string-prefix? <> sym-base) *eur-etf-prefixes*)
-            (cons 'eur-other-fx "EUR"))
-           ((or (any (cut string-prefix? <> sym-base) *usd-etf-prefixes*)
-                (string=? ns "bdr")
-                (string-contains blob "bdr")
-                (any (cut symbol-digits-suffix? sym-base <>) '("32" "33" "34" "35")))
-            (cons 'usd-global "USD"))
-           ;; 4. BRL Inflation (IPCA+ / IMA-B)
-           ((any (cut string-contains blob <>)
-                 '("ipca" "ntn-b" "ntnb" "imab" "ima-b" "b5p2" "ib5m" "b5mb"
-                   "ntns" "idka" "inflac" "inflaç"))
-            (cons 'brl-ipca "BRL"))
-           ;; 5. BRL Prefixado
-           ((any (cut string-contains blob <>)
-                 '("prefix" "pre-fix" "pré-fix" "ltn" "ntn-f" "ntnf" "irfm" "irf-m" "fixa"))
-            (cons 'brl-pre "BRL"))
-           ;; 6. BRL Pos-fixado (CDI / Selic / Reserva / LCI / LCA / Caixa)
-           ((or (string=? ns "tesouro direto")
-                (any (cut string-contains blob <>)
-                     '("selic" "cdi" "lft" "cdb" "rdb" "lci" "lca" "reserva"
-                       "poupanca" "poupança" "caixa" "pos-fix" "pós-fix")))
-            (cons 'brl-cdi "BRL"))
-           ;; 7. Foreign currency or foreign exchange listing
-           ((and is-curr? (not (string=? sym rep-iso)) (not (string-null? sym)))
-            (cons 'eur-other-fx sym))
-           ((or (member ns '("nasdaq" "nyse" "amex" "arca" "nyse arca" "us" "usa" "lse" "irish" "ucits"))
-                (any (cut string-contains blob <>) '("exterior" "offshore" "global" "sp500"))
-                (and (not is-curr?) (not (member ns '("b3" "bvmf" "bovespa" "bmf" "fii" "tesouro direto")))
-                     (not (string-suffix? ".SA" sym))
-                     (not (string=? rep-iso "BRL"))))
-            (cons 'usd-global "USD"))
-           ;; 8. Cash / Bank in report currency
-           (is-curr?
-            (cons 'brl-cdi rep-iso))
-           ;; 9. Default BR Equities / FIIs / BR ETFs
-           (else
-            (cons 'brl-rv "BRL"))))
-         (eff-fac (if ovr (list-ref ovr 0) (car auto-pair)))
-         (eff-curr (if (and ovr (list-ref ovr 1)) (list-ref ovr 1) (cdr auto-pair)))
-         (b3-domiciled?
-          (or (member ns '("b3" "bvmf" "bovespa" "bmf" "fii" "tesouro direto" "bdr"))
-              (string-suffix? ".SA" sym)
-              (any (cut string-prefix? <> sym-base) *usd-etf-prefixes*)
-              (any (cut string-prefix? <> sym-base) *eur-etf-prefixes*)
-              (any (cut symbol-digits-suffix? sym-base <>) '("32" "33" "34" "35"))
-              (and (not is-curr?) (string-suffix? "11" sym-base))))
-         (auto-custody
-          (cond
-           ((or (any (cut string-contains blob <>)
-                     '("cold wallet" "hardware wallet" "ledger" "trezor" "autocust"
-                       "self-cust" "self cust" "fisico" "físico" "vault"))
-                (and (member sym-base '("BTC" "ETH" "SOL" "LTC" "ADA" "XRP"))
-                     (not b3-domiciled?)
-                     (not (string-contains blob "etf"))))
-            'self-custody)
-           ((or (member ns '("nasdaq" "nyse" "amex" "arca" "nyse arca" "us" "usa" "lse"
-                             "irish" "ucits" "offshore" "ibkr" "avenue" "nomad" "wise" "schwab"))
-                (any (cut string-contains blob <>)
-                     '("offshore" "exterior" "ibkr" "interactive brokers" "avenue"
-                       "nomad" "wise" "schwab" "ireland" "irlanda" "ucits"
-                       "bank usd" "conta usd" "conta exterior"))
-                (and is-curr?
-                     (not (string=? sym rep-iso))
-                     (not (string-null? sym))
-                     (not (any (cut string-contains blob <>) '("b3" "brasil" "corretora br"))))
-                (and (not is-curr?)
-                     (not b3-domiciled?)
-                     (memq eff-fac '(usd-rf usd-global eur-other-fx crypto-gold))))
-            'offshore)
-           ((not (string=? eff-curr rep-iso))
-            'br-b3-fx)
-           (else
-            'br-local)))
-         (eff-cust (if (and ovr (list-ref ovr 2)) (list-ref ovr 2) auto-custody))
-         (auto-duration
-          (if (memq eff-fac '(brl-ipca brl-pre))
-              (cond
-               ((any (cut string-contains blob <>)
-                     '("curto" "short" "b5p2" "ima-b 5 " "imab5 " "2026" "2027" "2028" "2029"))
-                'short)
-               ((any (cut string-contains blob <>)
-                     '("longo" "long" "ib5m" "b5mb" "ima-b 5+" "imab5+" "renda+" "educa+"
-                       "2035" "2038" "2040" "2045" "2050" "2055" "2060" "2065"))
-                'long)
-               (else 'medium))
-              'na))
-         (eff-dur
-          (cond
-           ((not (memq eff-fac '(brl-ipca brl-pre))) 'na)
-           ((and ovr (list-ref ovr 3) (not (eq? (list-ref ovr 3) 'na))) (list-ref ovr 3))
-           (else auto-duration))))
-    (list eff-fac eff-curr eff-cust eff-dur)))
+  (gnc:classify-account-brazil-risk acct report-currency override-tbl))
 
 (define (subtract-years-midday t years)
   (let ((tm (gnc-localtime t)))
@@ -740,9 +675,11 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "// END_FX_RISK_SCENARIOS_DATA\n"
            "var D = fxRiskScenariosData;\n"
            "var wid = '" wid "';\n"
-           "var fChart = null, cChart = null, fxChart = null, sChart = null, brChart = null;\n"
+           "var fChart = null, cChart = null, fxChart = null, sChart = null, brChart = null, hChart = null;\n"
            "var latestRows = [], latestTotEnd = 0;\n"
            "var brLens = 'real';\n"
+           "var selectedHedgeId = (D.hedgeConfig && D.hedgeConfig.selectedProfile) ? D.hedgeConfig.selectedProfile : 'custom';\n"
+           "var hedgeCfg = D.hedgeConfig ? { selectedProfile: selectedHedgeId, lens: D.hedgeConfig.lens || 'real', maxLossPct: D.hedgeConfig.maxLossPct, minOffshorePct: D.hedgeConfig.minOffshorePct, maxDefensivePct: D.hedgeConfig.maxDefensivePct, includeExtreme: !!D.hedgeConfig.includeExtreme, monthlyContrib: D.hedgeConfig.monthlyContrib || 5000 } : { selectedProfile: 'custom', lens: 'real', maxLossPct: -10, minOffshorePct: 20, maxDefensivePct: 50, includeExtreme: false, monthlyContrib: 5000 };\n"
            "var overrides = {};\n"
            "if (Array.isArray(D.initialOverrides)) {\n"
            "  for (var i = 0; i < D.initialOverrides.length; i++) {\n"
@@ -1144,6 +1081,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  latestTotEnd = totEnd;\n"
            "  renderStress();\n"
            "  renderBrazilTail();\n"
+           "  renderHedgePlanner();\n"
            "}\n"
            "function renderStress() {\n"
            "  var scList = computeParametricShocks(latestRows).concat(D.stress.historical || []);\n"
@@ -1358,6 +1296,356 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    }\n"
            "  }\n"
            "}\n"
+           "function computeResilienceScore(wCR, wCU, extU, offP) {\n"
+           "  function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }\n"
+           "  var sCR = 35 * clamp((wCR + 35) / 35, 0, 1);\n"
+           "  var sCU = 25 * clamp((wCU + 40) / 40, 0, 1);\n"
+           "  var sEx = 20 * clamp((extU + 60) / 50, 0, 1);\n"
+           "  var sOf = 20 * clamp(offP / 45, 0, 1);\n"
+           "  var sc = clamp(sCR + sCU + sEx + sOf, 0, 100);\n"
+           "  var gr = sc >= 85 ? 'A+' : (sc >= 75 ? 'A' : (sc >= 62 ? 'B' : (sc >= 48 ? 'C' : (sc >= 32 ? 'D' : 'F'))));\n"
+           "  return { score: sc, grade: gr, coreRealPts: sCR, coreUsdPts: sCU, extremePts: sEx, offshorePts: sOf };\n"
+           "}\n"
+           "function computeBrazilHedgePlan(rows, cfg) {\n"
+           "  function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }\n"
+           "  var slIds = ['br-local-cdi','br-local-ipca-short','br-local-ipca-long','br-local-pre','br-local-rv','br-b3-fx','offshore-usd-rf','offshore-eq','offshore-crypto-gold'];\n"
+           "  var m = 9;\n"
+           "  var carryVec = [11.0, 11.5, 12.0, 12.0, 13.5, 10.8, 7.5, 11.2, 8.5];\n"
+           "  var scenDefs = [\n"
+           "    { id: 'br-fiscal-dominance', fx: 0.40, ipca: 0.12, r: [0.02, -0.09, -0.36, -0.275, -0.40, 0.33, 0.428, 0.33, 0.47] },\n"
+           "    { id: 'br-stagflation', fx: 0.25, ipca: 0.16, r: [0.13, 0.102, -0.072, -0.20, -0.22, 0.1875, 0.2875, 0.1875, 0.375] },\n"
+           "    { id: 'br-acute-political', fx: 0.20, ipca: 0.03, r: [0.005, -0.04, -0.16, -0.125, -0.25, 0.20, 0.212, 0.20, 0.224] },\n"
+           "    { id: 'br-perfect-storm', fx: 0.35, ipca: 0.10, r: [0.01, -0.07, -0.28, -0.225, -0.45, -0.055, 0.404, -0.055, 0.215] },\n"
+           "    { id: 'br-sovereign-confiscation', fx: 0.80, ipca: 0.35, r: [-0.25, -0.43, -0.67, -0.55, -0.60, 0.1115, 0.854, 0.71, 0.98] }\n"
+           "  ];\n"
+           "  function slIdx(p) {\n"
+           "    if (p.custody === 'br-b3-fx') return 5;\n"
+           "    if (p.custody === 'offshore' || p.custody === 'self-custody') {\n"
+           "      if (p.factor === 'usd-rf') return 6;\n"
+           "      if (p.factor === 'crypto-gold') return 8;\n"
+           "      return 7;\n"
+           "    }\n"
+           "    if (p.factor === 'brl-ipca') return p.durationBucket === 'short' ? 1 : 2;\n"
+           "    if (p.factor === 'brl-pre') return 3;\n"
+           "    if (p.factor === 'brl-rv') return 4;\n"
+           "    if (p.exposureCurrency !== D.currencyIso) return 5;\n"
+           "    return 0;\n"
+           "  }\n"
+           "  var valVec = [0,0,0,0,0,0,0,0,0], totVal = 0;\n"
+           "  for (var i = 0; i < rows.length; i++) {\n"
+           "    var mv = Math.max(0, rows[i].endValue || 0), idx = slIdx(rows[i]);\n"
+           "    totVal += mv; valVec[idx] += mv;\n"
+           "  }\n"
+           "  var w0 = [];\n"
+           "  for (var i = 0; i < m; i++) w0.push(totVal > 1e-6 ? valVec[i] / totVal : (i === 0 ? 1 : 0));\n"
+           "  function vecCarry(w) { var s = 0; for (var i = 0; i < m; i++) s += w[i] * carryVec[i]; return s; }\n"
+           "  var baseCarry = vecCarry(w0);\n"
+           "  function offSum(w) { return w[6] + w[7] + w[8]; }\n"
+           "  function defSum(w) { return w[5] + w[6] + w[7] + w[8]; }\n"
+           "  function scenMetrics(w, sc) {\n"
+           "    var nr = 0; for (var i = 0; i < m; i++) nr += w[i] * sc.r[i];\n"
+           "    var pn = 1 + nr;\n"
+           "    return { id: sc.id, nominalReturnPct: 100 * nr, realReturnPct: 100 * (pn / (1 + sc.ipca) - 1), usdPowerReturnPct: 100 * (pn / (1 + sc.fx) - 1) };\n"
+           "  }\n"
+           "  function worstAndAvg(w, lens, incExt) {\n"
+           "    var lim = incExt ? 5 : 4, wv = 1e9, av = 0;\n"
+           "    for (var s = 0; s < lim; s++) {\n"
+           "      var sm = scenMetrics(w, scenDefs[s]);\n"
+           "      var v = lens === 'usd' ? sm.usdPowerReturnPct : (lens === 'nominal' ? sm.nominalReturnPct : sm.realReturnPct);\n"
+           "      if (v < wv) wv = v; av += v;\n"
+           "    }\n"
+           "    return { worst: wv, avg: av / lim };\n"
+           "  }\n"
+           "  function evalProf(id, lbl, w, lens, maxLoss, minOff, incExt) {\n"
+           "    var scs = [], wCR = 1e9, wCU = 1e9, wAR = 1e9, wAU = 1e9;\n"
+           "    for (var s = 0; s < 5; s++) {\n"
+           "      var sm = scenMetrics(w, scenDefs[s]); scs.push(sm);\n"
+           "      if (s < 4) { if (sm.realReturnPct < wCR) wCR = sm.realReturnPct; if (sm.usdPowerReturnPct < wCU) wCU = sm.usdPowerReturnPct; }\n"
+           "      if (sm.realReturnPct < wAR) wAR = sm.realReturnPct; if (sm.usdPowerReturnPct < wAU) wAU = sm.usdPowerReturnPct;\n"
+           "    }\n"
+           "    var offP = 100 * offSum(w), b3P = 100 * w[5], expC = vecCarry(w), l1 = 0;\n"
+           "    var wuT = 0, vuC = 0, wkT = 0, vkC = 0, hasBuy = false, wts = {}, dts = {}, dvs = {}, ms = {};\n"
+           "    for (var i = 0; i < m; i++) {\n"
+           "      var k = slIds[i], wi = w[i], dw = wi - w0[i]; l1 += Math.abs(dw);\n"
+           "      wts[k] = 100 * wi; dts[k] = 100 * dw; dvs[k] = totVal * dw;\n"
+           "      if (dw > 1e-4) { hasBuy = true; wuT += wi; vuC += valVec[i]; }\n"
+           "      if (dw >= -1e-4 && wi > 1e-4) { wkT += wi; vkC += valVec[i]; }\n"
+           "    }\n"
+           "    var mc = Math.max(0, cfg.monthlyContrib || 0), cNeed = 0;\n"
+           "    if (hasBuy && totVal > 1e-6) {\n"
+           "      if (wkT > 1e-6 && wkT < 0.99) cNeed = Math.max(0, (wkT * totVal - vkC) / (1 - wkT));\n"
+           "      else if (wuT > 1e-6 && wuT < 0.9999) cNeed = Math.max(0, (wuT * totVal - vuC) / (1 - wuT));\n"
+           "    }\n"
+           "    var mNeed = (mc > 1e-6 && cNeed > 1e-4) ? Math.ceil(cNeed / mc) : 0;\n"
+           "    var buys = [], bSum = 0;\n"
+           "    for (var i = 0; i < m; i++) { var b = Math.max(0, w[i] * (totVal + cNeed) - valVec[i]); buys.push(b); bSum += b; }\n"
+           "    for (var i = 0; i < m; i++) { ms[slIds[i]] = (cNeed > 1e-4 && bSum > 1e-6) ? (mc * buys[i] / bSum) : 0; }\n"
+           "    var wa = worstAndAvg(w, lens, incExt);\n"
+           "    var res = computeResilienceScore(wCR, wCU, scs[4].usdPowerReturnPct, offP);\n"
+           "    var alignPct = clamp(100 - 50 * l1, 0, 100);\n"
+           "    return { id: id, label: lbl, targetMet: (offP + 1e-3 >= minOff) && (wa.worst + 1e-3 >= maxLoss), weights: wts, deltas: dts, deltaValues: dvs, monthlySplit: ms, contribNeeded: cNeed, monthsToTarget: mNeed, turnoverPct: 50 * l1, alignmentPct: alignPct, resilienceScore: res.score, resilienceGrade: res.grade, resilienceBreakdown: res, expectedCarryPct: expC, carryDragPct: expC - baseCarry, offshoreProtectedPct: offP, b3DollarizedPct: b3P, defensivePct: offP + b3P, worstCoreRealPct: wCR, worstCoreUsdPct: wCU, worstAllRealPct: wAR, worstAllUsdPct: wAU, extremeRealPct: scs[4].realReturnPct, extremeUsdPct: scs[4].usdPowerReturnPct, scenarioReturns: scs };\n"
+           "  }\n"
+           "  function solveHedge(id, lbl, lens, maxLoss, minOffPct, maxDefPct, incExt) {\n"
+           "    var minOff = clamp(minOffPct / 100, 0, 0.85), maxDef = Math.max(minOff, clamp(maxDefPct / 100, 0.10, 0.90));\n"
+           "    var maxCry = Math.max(w0[8], 0.15), w = w0.slice();\n"
+           "    for (var k = 0; k < 160; k++) {\n"
+           "      var step = k < 120 ? 0.01 : 0.0025;\n"
+           "      var curOff = offSum(w), curDef = defSum(w), offGap = Math.max(0, minOff - curOff);\n"
+           "      var wa = worstAndAvg(w, lens, incExt), wRet = wa.worst, aRet = wa.avg, curCarry = vecCarry(w);\n"
+           "      var lossGap = Math.max(0, maxLoss - wRet);\n"
+           "      if (offGap <= 1e-4 && lossGap <= 1e-4) break;\n"
+           "      var bSc = -1e18, bFr = -1, bTo = -1, bDl = 0;\n"
+           "      for (var fr = 0; fr < m; fr++) {\n"
+           "        if (w[fr] <= 1e-6) continue;\n"
+           "        var dl = Math.min(step, w[fr]);\n"
+           "        for (var to = 0; to < m; to++) {\n"
+           "          if (fr === to) continue;\n"
+           "          if (to === 8 && w[8] + dl > maxCry + 1e-6) continue;\n"
+           "          if (to >= 5 && fr < 5 && curDef + dl > maxDef + 1e-6) continue;\n"
+           "          if (fr >= 6 && to < 6 && curOff - dl < minOff - 1e-6) continue;\n"
+           "          if (offGap > 1e-4 && !(to >= 6 && fr < 6)) continue;\n"
+           "          w[fr] -= dl; w[to] += dl;\n"
+           "          var wa2 = worstAndAvg(w, lens, incExt), off2 = offSum(w), c2 = vecCarry(w);\n"
+           "          var cPen = Math.max(0, curCarry - c2);\n"
+           "          var ok = (offGap > 1e-4) ? (off2 > curOff + 1e-6) : (wa2.worst > wRet + 1e-6);\n"
+           "          var sc = (offGap > 1e-4) ? (10 * (off2 - curOff) + (wa2.worst - wRet) - 0.12 * cPen) : ((wa2.worst - wRet) + 0.20 * (wa2.avg - aRet) - 0.15 * cPen);\n"
+           "          if (ok && sc > bSc) { bSc = sc; bFr = fr; bTo = to; bDl = dl; }\n"
+           "          w[fr] += dl; w[to] -= dl;\n"
+           "        }\n"
+           "      }\n"
+           "      if (bFr >= 0) { w[bFr] = Math.max(0, w[bFr] - bDl); w[bTo] += bDl; } else break;\n"
+           "    }\n"
+           "    return evalProf(id, lbl, w, lens, maxLoss, minOff * 100, incExt);\n"
+           "  }\n"
+           "  var slv = [];\n"
+           "  for (var i = 0; i < m; i++) slv.push({ id: slIds[i], currentValue: valVec[i], currentWeightPct: 100 * w0[i], expectedCarryPct: carryVec[i] });\n"
+           "  return {\n"
+           "    totalValue: totVal, baseCarryPct: baseCarry, sleeves: slv,\n"
+           "    profiles: [\n"
+           "      evalProf('current', D.hedgeProfLabels.current, w0, cfg.lens, cfg.maxLossPct, cfg.minOffshorePct, cfg.includeExtreme),\n"
+           "      solveHedge('moderate', D.hedgeProfLabels.moderate, 'real', -10.0, 15.0, 40.0, false),\n"
+           "      solveHedge('strong', D.hedgeProfLabels.strong, 'real', -5.0, 25.0, 55.0, false),\n"
+           "      solveHedge('extreme', D.hedgeProfLabels.extreme, 'usd', -25.0, 45.0, 70.0, true),\n"
+           "      solveHedge('custom', D.hedgeProfLabels.custom, cfg.lens, cfg.maxLossPct, cfg.minOffshorePct, cfg.maxDefensivePct, cfg.includeExtreme)\n"
+           "    ]\n"
+           "  };\n"
+           "}\n"
+           "function renderHedgePlanner() {\n"
+           "  var plan = computeBrazilHedgePlan(latestRows, hedgeCfg);\n"
+           "  var profs = plan.profiles || [], slv = plan.sleeves || [];\n"
+           "  var curP = profs[0], selP = profs[4] || profs[0];\n"
+           "  for (var i = 0; i < profs.length; i++) if (profs[i].id === selectedHedgeId) { selP = profs[i]; break; }\n"
+           "  function gradeClass(gr) {\n"
+           "    if (gr === 'A+' || gr === 'A') return 'fxr-grade-a';\n"
+           "    if (gr === 'B') return 'fxr-grade-b';\n"
+           "    if (gr === 'C') return 'fxr-grade-c';\n"
+           "    if (gr === 'D') return 'fxr-grade-d';\n"
+           "    return 'fxr-grade-f';\n"
+           "  }\n"
+           "  var scHost = el('hedge-scorecard');\n"
+           "  if (scHost && curP && selP) {\n"
+           "    scHost.innerHTML = '';\n"
+           "    function buildCard(titleTxt, pObj, isRec) {\n"
+           "      var col = document.createElement('div'); col.className = 'fxr-sc-col';\n"
+           "      var top = document.createElement('div'); top.className = 'fxr-sc-top';\n"
+           "      var tEl = document.createElement('div'); tEl.className = 'fxr-sc-lbl'; tEl.textContent = titleTxt; top.appendChild(tEl);\n"
+           "      var bdg = document.createElement('span'); bdg.className = 'fxr-grade-badge ' + gradeClass(pObj.resilienceGrade); bdg.textContent = pObj.resilienceGrade;\n"
+           "      var scVal = document.createElement('span'); scVal.className = 'fxr-sc-num'; scVal.textContent = Math.round(pObj.resilienceScore) + ' / 100';\n"
+           "      var rowG = document.createElement('div'); rowG.className = 'fxr-sc-grade-row'; rowG.appendChild(bdg); rowG.appendChild(scVal);\n"
+           "      col.appendChild(top); col.appendChild(rowG);\n"
+           "      var trk = document.createElement('div'); trk.className = 'fxr-bar-track';\n"
+           "      var fl = document.createElement('div'); fl.className = 'fxr-bar-fill ' + gradeClass(pObj.resilienceGrade); fl.style.width = Math.max(3, Math.min(100, pObj.resilienceScore)).toFixed(0) + '%';\n"
+           "      trk.appendChild(fl); col.appendChild(trk);\n"
+           "      var bd = pObj.resilienceBreakdown || {};\n"
+           "      var subs = [\n"
+           "        [D.labels.subCoreReal, bd.coreRealPts || 0, 35],\n"
+           "        [D.labels.subCoreUsd, bd.coreUsdPts || 0, 25],\n"
+           "        [D.labels.subExtreme, bd.extremePts || 0, 20],\n"
+           "        [D.labels.subOffshore, bd.offshorePts || 0, 20]\n"
+           "      ];\n"
+           "      var subGrid = document.createElement('div'); subGrid.className = 'fxr-subgrid';\n"
+           "      for (var si = 0; si < subs.length; si++) {\n"
+           "        var item = document.createElement('div'); item.className = 'fxr-subitem';\n"
+           "        item.textContent = subs[si][0] + ': ' + subs[si][1].toFixed(0) + '/' + subs[si][2];\n"
+           "        subGrid.appendChild(item);\n"
+           "      }\n"
+           "      col.appendChild(subGrid);\n"
+           "      if (isRec) {\n"
+           "        var nt = document.createElement('div'); nt.className = 'fxr-sync-tag'; nt.textContent = D.labels.syncedAssetAlloc;\n"
+           "        col.appendChild(nt);\n"
+           "      }\n"
+           "      return col;\n"
+           "    }\n"
+           "    scHost.appendChild(buildCard(D.labels.curResilienceTitle, curP, false));\n"
+           "    var mid = document.createElement('div'); mid.className = 'fxr-sc-mid';\n"
+           "    var dPts = selP.resilienceScore - curP.resilienceScore;\n"
+           "    var m1 = document.createElement('div'); m1.className = 'fxr-sc-delta ' + (dPts >= 0 ? 'fxr-pos' : 'fxr-neg'); m1.textContent = (dPts >= 0 ? '+' : '') + dPts.toFixed(0) + ' pts';\n"
+           "    var m2 = document.createElement('div'); m2.className = 'fxr-sc-lbl'; m2.textContent = D.labels.alignLabel + ': ' + fmtPct(selP.alignmentPct, 1);\n"
+           "    var m3 = document.createElement('div'); m3.className = 'fxr-sc-sub'; m3.textContent = D.labels.hedgeCarryDrag + ': ' + fmtPct(selP.carryDragPct, 2);\n"
+           "    mid.appendChild(m1); mid.appendChild(m2); mid.appendChild(m3);\n"
+           "    scHost.appendChild(mid);\n"
+           "    scHost.appendChild(buildCard(D.labels.recResilienceTitle + ' (' + selP.label + ')', selP, true));\n"
+           "  }\n"
+           "  var sumHost = el('hedge-summary');\n"
+           "  if (sumHost && curP && selP) {\n"
+           "    sumHost.innerHTML = '';\n"
+           "    var badge = document.createElement('span');\n"
+           "    badge.className = 'fxr-badge ' + (selP.targetMet ? 'fxr-badge-ok' : 'fxr-badge-warn');\n"
+           "    badge.textContent = selP.label + ': ' + (selP.targetMet ? D.labels.hedgeMet : D.labels.hedgeBestCap);\n"
+           "    sumHost.appendChild(badge);\n"
+           "    var mets = [\n"
+           "      D.labels.hedgeWorstReal + ': ' + fmtPct(curP.worstCoreRealPct, 1) + ' -> ' + fmtPct(selP.worstCoreRealPct, 1),\n"
+           "      D.labels.hedgeExtremeUsd + ': ' + fmtPct(curP.extremeUsdPct, 1) + ' -> ' + fmtPct(selP.extremeUsdPct, 1),\n"
+           "      D.labels.brOffshoreProt + ': ' + fmtPct(curP.offshoreProtectedPct, 1) + ' -> ' + fmtPct(selP.offshoreProtectedPct, 1),\n"
+           "      D.labels.hedgeCarryDrag + ': ' + fmtPct(selP.carryDragPct, 2),\n"
+           "      D.labels.hedgeMonths + ': ' + (selP.monthsToTarget > 0 ? (selP.monthsToTarget + 'm') : '0m')\n"
+           "    ];\n"
+           "    for (var mi = 0; mi < mets.length; mi++) { var sp = document.createElement('span'); sp.className = 'fxr-hedge-stat'; sp.textContent = mets[mi]; sumHost.appendChild(sp); }\n"
+           "  }\n"
+           "  var pHost = el('hedge-profiles-table');\n"
+           "  if (pHost) {\n"
+           "    pHost.innerHTML = '';\n"
+           "    var tbl = document.createElement('table'); tbl.className = 'fxr-tbl';\n"
+           "    var hdrs = [D.labels.hedgeProfileCol, D.labels.gradeCol, D.labels.hedgeWorstReal, D.labels.hedgeWorstUsd, D.labels.hedgeExtremeUsd, D.labels.hedgeOffshoreCol, D.labels.hedgeB3Col, D.labels.hedgeCarryDrag, D.labels.hedgeTurnover, D.labels.hedgeMonths];\n"
+           "    var thead = document.createElement('thead'), hr = document.createElement('tr');\n"
+           "    for (var h = 0; h < hdrs.length; h++) { var th = document.createElement('th'); if (h > 0) th.className = 'fxr-num'; th.textContent = hdrs[h]; hr.appendChild(th); }\n"
+           "    thead.appendChild(hr); tbl.appendChild(thead);\n"
+           "    var tbody = document.createElement('tbody');\n"
+           "    for (var i = 0; i < profs.length; i++) {\n"
+           "      (function(pr) {\n"
+           "        var trw = document.createElement('tr');\n"
+           "        trw.style.cursor = 'pointer';\n"
+           "        if (pr.id === selP.id) trw.className = 'fxr-hedge-sel';\n"
+           "        trw.onclick = function() {\n"
+           "          selectedHedgeId = pr.id;\n"
+           "          if (pr.id !== 'current') {\n"
+           "            hedgeCfg.selectedProfile = pr.id;\n"
+           "            syncReportOptions(D.reportId, [{ section: D.optSectionRisk, name: D.hedgeOptNames.profile, value: pr.id }]);\n"
+           "          }\n"
+           "          renderHedgePlanner();\n"
+           "        };\n"
+           "        var grStr = pr.resilienceGrade + ' (' + Math.round(pr.resilienceScore) + '/100)';\n"
+           "        var cells = [pr.label, grStr, fmtPct(pr.worstCoreRealPct, 1), fmtPct(pr.worstCoreUsdPct, 1), fmtPct(pr.extremeUsdPct, 1), fmtPct(pr.offshoreProtectedPct, 1), fmtPct(pr.b3DollarizedPct, 1), fmtPct(pr.carryDragPct, 2), fmtPct(pr.turnoverPct, 1), pr.id === 'current' ? '—' : (pr.monthsToTarget > 0 ? (pr.monthsToTarget + 'm') : '0m')];\n"
+           "        for (var c = 0; c < cells.length; c++) { var td = document.createElement('td'); if (c > 0) td.className = 'fxr-num'; td.textContent = cells[c]; trw.appendChild(td); }\n"
+           "        tbody.appendChild(trw);\n"
+           "      })(profs[i]);\n"
+           "    }\n"
+           "    tbl.appendChild(tbody); pHost.appendChild(tbl);\n"
+           "  }\n"
+           "  var hCv = el('hedge-canvas');\n"
+           "  if (typeof Chart === 'function' && hCv && curP && selP) {\n"
+           "    var useUsd = (hedgeCfg.lens === 'usd');\n"
+           "    var hLbls = [], cVals = [], sVals = [];\n"
+           "    for (var si = 0; si < selP.scenarioReturns.length; si++) {\n"
+           "      var cs = curP.scenarioReturns[si], ss = selP.scenarioReturns[si];\n"
+           "      hLbls.push(D.brScenLabels[ss.id] || ss.id);\n"
+           "      cVals.push(useUsd ? cs.usdPowerReturnPct : cs.realReturnPct);\n"
+           "      sVals.push(useUsd ? ss.usdPowerReturnPct : ss.realReturnPct);\n"
+           "    }\n"
+           "    if (hChart) {\n"
+           "      hChart.data.labels = hLbls;\n"
+           "      hChart.data.datasets[0].label = curP.label;\n"
+           "      hChart.data.datasets[0].data = cVals;\n"
+           "      hChart.data.datasets[1].label = selP.label;\n"
+           "      hChart.data.datasets[1].data = sVals;\n"
+           "      hChart.update(0);\n"
+           "    } else {\n"
+           "      hChart = new Chart(hCv.getContext('2d'), {\n"
+           "        type: 'horizontalBar',\n"
+           "        data: { labels: hLbls, datasets: [\n"
+           "          { label: curP.label, data: cVals, backgroundColor: '#94a3b8' },\n"
+           "          { label: selP.label, data: sVals, backgroundColor: '#0f766e' }\n"
+           "        ] },\n"
+           "        options: { responsive: true, maintainAspectRatio: false, animation: { duration: 120 }, tooltips: { mode: 'index', intersect: false, callbacks: { label: function(it, d) { return d.datasets[it.datasetIndex].label + ': ' + fmtPct(it.xLabel, 1); } } }, scales: { xAxes: [{ ticks: { callback: function(v) { return fmtPct(v, 0); } } }] } }\n"
+           "      });\n"
+           "    }\n"
+           "  }\n"
+           "  var dHost = el('hedge-delta-table');\n"
+           "  if (dHost && selP) {\n"
+           "    dHost.innerHTML = '';\n"
+           "    var tbl = document.createElement('table'); tbl.className = 'fxr-tbl';\n"
+           "    var hdrs = [D.labels.sleeveCol, D.labels.curWeightCol, D.labels.sugWeightCol, D.labels.deltaPctCol, D.labels.deltaValCol, D.labels.monthlyBuyCol];\n"
+           "    var thead = document.createElement('thead'), hr = document.createElement('tr');\n"
+           "    for (var h = 0; h < hdrs.length; h++) { var th = document.createElement('th'); if (h > 0) th.className = 'fxr-num'; th.textContent = hdrs[h]; hr.appendChild(th); }\n"
+           "    thead.appendChild(hr); tbl.appendChild(thead);\n"
+           "    var tbody = document.createElement('tbody');\n"
+           "    for (var i = 0; i < slv.length; i++) {\n"
+           "      var sl = slv[i], k = sl.id, sugW = selP.weights[k] || 0, dw = selP.deltas[k] || 0, dv = selP.deltaValues[k] || 0, mb = selP.monthlySplit[k] || 0;\n"
+           "      if (sl.currentWeightPct < 0.05 && sugW < 0.05) continue;\n"
+           "      var trw = document.createElement('tr');\n"
+           "      var cells = [D.sleeveLabels[k] || k, fmtPct(sl.currentWeightPct, 1), fmtPct(sugW, 1), (dw >= 0 ? '+' : '') + fmtPct(dw, 1), fmtCur(dv), mb > 0.5 ? fmtCur(mb) : '—'];\n"
+           "      for (var c = 0; c < cells.length; c++) {\n"
+           "        var td = document.createElement('td');\n"
+           "        var cls = c > 0 ? 'fxr-num' : '';\n"
+           "        if (c === 3 || c === 4) cls += (dw > 0.05 ? ' fxr-pos' : (dw < -0.05 ? ' fxr-neg' : ''));\n"
+           "        td.className = cls; td.textContent = cells[c]; trw.appendChild(td);\n"
+           "      }\n"
+           "      tbody.appendChild(trw);\n"
+           "    }\n"
+           "    tbl.appendChild(tbody); dHost.appendChild(tbl);\n"
+           "    var np = document.createElement('p'); np.className = 'fxr-note'; np.style.marginTop = '8px';\n"
+           "    np.textContent = selP.contribNeeded > 1 ? (D.labels.zeroTaxPrefix + ': ' + fmtCur(selP.contribNeeded) + ' (' + selP.monthsToTarget + ' ' + D.labels.monthsSuffix + ' @ ' + fmtCur(hedgeCfg.monthlyContrib || 0) + '/m)') : D.labels.zeroTaxMet;\n"
+           "    dHost.appendChild(np);\n"
+           "  }\n"
+           "}\n"
+           "var hedgeHost = el('hedge-controls');\n"
+           "if (hedgeHost) {\n"
+           "  var row1 = document.createElement('div'); row1.className = 'fxr-ctls'; row1.style.marginBottom = '8px';\n"
+           "  var lBox = document.createElement('div'); lBox.className = 'fxr-ctl';\n"
+           "  var lSp = document.createElement('span'); lSp.textContent = D.labels.lensLabel;\n"
+           "  var lSel = document.createElement('select'); lSel.className = 'fxr-select';\n"
+           "  var optR = document.createElement('option'); optR.value = 'real'; optR.textContent = D.labels.lensReal; if (hedgeCfg.lens !== 'usd') optR.selected = true;\n"
+           "  var optU = document.createElement('option'); optU.value = 'usd'; optU.textContent = D.labels.lensUsd; if (hedgeCfg.lens === 'usd') optU.selected = true;\n"
+           "  lSel.appendChild(optR); lSel.appendChild(optU);\n"
+           "  lSel.onchange = function() {\n"
+           "    hedgeCfg.lens = lSel.value; hedgeCfg.selectedProfile = 'custom'; selectedHedgeId = 'custom';\n"
+           "    syncReportOptions(D.reportId, [\n"
+           "      { section: D.optSectionRisk, name: D.hedgeOptNames.lens, value: lSel.value },\n"
+           "      { section: D.optSectionRisk, name: D.hedgeOptNames.profile, value: 'custom' }\n"
+           "    ]);\n"
+           "    renderHedgePlanner();\n"
+           "  };\n"
+           "  lBox.appendChild(lSp); lBox.appendChild(lSel); row1.appendChild(lBox);\n"
+           "  var mBox = document.createElement('div'); mBox.className = 'fxr-ctl';\n"
+           "  var mSp = document.createElement('span'); mSp.textContent = D.labels.monthlyBuyCol;\n"
+           "  var mInp = document.createElement('input'); mInp.type = 'number'; mInp.className = 'fxr-select'; mInp.min = '0'; mInp.step = '500'; mInp.value = String(hedgeCfg.monthlyContrib || 5000);\n"
+           "  function applyMc() { var v = parseFloat(mInp.value); if (!isNaN(v) && v >= 0) { hedgeCfg.monthlyContrib = v; renderHedgePlanner(); } }\n"
+           "  mInp.oninput = applyMc; mInp.onchange = function() { applyMc(); syncReportOptions(D.reportId, [{ section: D.optSectionRisk, name: D.hedgeOptNames.monthlyContrib, value: hedgeCfg.monthlyContrib }]); };\n"
+           "  mBox.appendChild(mSp); mBox.appendChild(mInp); row1.appendChild(mBox);\n"
+           "  var eBox = document.createElement('div'); eBox.className = 'fxr-ctl';\n"
+           "  var eSp = document.createElement('span'); eSp.textContent = D.labels.includeExtLbl;\n"
+           "  var eInp = document.createElement('input'); eInp.type = 'checkbox'; eInp.checked = !!hedgeCfg.includeExtreme; eInp.style.width = '18px'; eInp.style.height = '18px';\n"
+           "  eInp.onchange = function() {\n"
+           "    hedgeCfg.includeExtreme = !!eInp.checked; hedgeCfg.selectedProfile = 'custom'; selectedHedgeId = 'custom';\n"
+           "    syncReportOptions(D.reportId, [\n"
+           "      { section: D.optSectionRisk, name: D.hedgeOptNames.includeExtreme, value: hedgeCfg.includeExtreme },\n"
+           "      { section: D.optSectionRisk, name: D.hedgeOptNames.profile, value: 'custom' }\n"
+           "    ]);\n"
+           "    renderHedgePlanner();\n"
+           "  };\n"
+           "  eBox.appendChild(eSp); eBox.appendChild(eInp); row1.appendChild(eBox);\n"
+           "  hedgeHost.appendChild(row1);\n"
+           "  var hSpecs = [\n"
+           "    { key: 'maxLossPct', opt: D.hedgeOptNames.maxLoss, lbl: D.labels.targetMaxLoss, min: -40, max: 0, step: 2.5 },\n"
+           "    { key: 'minOffshorePct', opt: D.hedgeOptNames.minOffshore, lbl: D.labels.targetMinOff, min: 0, max: 75, step: 5 },\n"
+           "    { key: 'maxDefensivePct', opt: D.hedgeOptNames.maxDefensive, lbl: D.labels.targetMaxDef, min: 10, max: 85, step: 5 }\n"
+           "  ];\n"
+           "  var row2 = document.createElement('div'); row2.className = 'fxr-ctls';\n"
+           "  for (var i = 0; i < hSpecs.length; i++) {\n"
+           "    (function(sp) {\n"
+           "      var box = document.createElement('div'); box.className = 'fxr-ctl';\n"
+           "      var t = document.createElement('span');\n"
+           "      function updH() { t.textContent = sp.lbl + ': ' + Number(hedgeCfg[sp.key]).toFixed(1) + '%'; }\n"
+           "      updH();\n"
+           "      var inp = document.createElement('input'); inp.type = 'range'; inp.min = sp.min; inp.max = sp.max; inp.step = sp.step; inp.value = hedgeCfg[sp.key];\n"
+           "      function applyH() { var v = parseFloat(inp.value); if (isNaN(v)) return; hedgeCfg[sp.key] = v; hedgeCfg.selectedProfile = 'custom'; selectedHedgeId = 'custom'; updH(); renderHedgePlanner(); }\n"
+           "      inp.oninput = applyH;\n"
+           "      inp.onchange = function() { applyH(); syncReportOptions(D.reportId, [{ section: D.optSectionRisk, name: sp.opt, value: parseFloat(inp.value) }, { section: D.optSectionRisk, name: D.hedgeOptNames.profile, value: 'custom' }]); };\n"
+           "      box.appendChild(t); box.appendChild(inp); row2.appendChild(box);\n"
+           "    })(hSpecs[i]);\n"
+           "  }\n"
+           "  hedgeHost.appendChild(row2);\n"
+           "}\n"
            "var shockHost = el('custom-controls');\n"
            "if (shockHost) {\n"
            "  var specs = [\n"
@@ -1392,7 +1680,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
          (show-fx? (assoc-ref payload 'showFx))
          (show-lt? (assoc-ref payload 'showLookthrough))
          (show-stress? (assoc-ref payload 'showStress))
-         (show-br-tail? (assoc-ref payload 'showBrTail)))
+         (show-br-tail? (assoc-ref payload 'showBrTail))
+         (show-hedge? (assoc-ref payload 'showHedgePlanner)))
     (gnc:make-html-text
      (string-append
       (gnc:html-js-include "chartjs-2/Chart.bundle.min.js")
@@ -1422,6 +1711,32 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
       ".fxr-br-extreme td { background:#fef2f2; font-weight:600; }\n"
       ".fxr-hm-title { font-weight:600; font-size:0.92em; color:#334155; margin:14px 0 4px 0; }\n"
       ".fxr-hm-cell { font-weight:600; }\n"
+      ".fxr-hedge-card { border-top:4px solid #0f766e; }\n"
+      ".fxr-hedge-box { margin:8px 0 12px 0; padding:10px 12px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:4px; }\n"
+      ".fxr-hedge-sum { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-bottom:10px; padding:8px 10px; background:#f1f5f9; border-radius:4px; font-size:0.88em; }\n"
+      ".fxr-hedge-stat { color:#1e293b; font-weight:600; }\n"
+      ".fxr-badge { padding:3px 8px; border-radius:4px; font-weight:700; font-size:0.88em; }\n"
+      ".fxr-badge-ok { background:#dcfce7; color:#166534; }\n"
+      ".fxr-badge-warn { background:#fef3c7; color:#92400e; }\n"
+      ".fxr-hedge-sel td { background:#ecfdf5; font-weight:600; }\n"
+      ".fxr-scorecard { display:flex; flex-wrap:wrap; gap:12px; margin:8px 0 12px 0; padding:12px; background:#ffffff; border:1px solid #cbd5e1; border-radius:6px; align-items:stretch; }\n"
+      ".fxr-sc-col { flex:1 1 260px; padding:8px 10px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:4px; }\n"
+      ".fxr-sc-mid { flex:0 0 170px; display:flex; flex-direction:column; justify-content:center; align-items:center; text-align:center; gap:4px; padding:6px; }\n"
+      ".fxr-sc-lbl { font-size:0.79em; font-weight:700; text-transform:uppercase; color:#475569; }\n"
+      ".fxr-sc-sub { font-size:0.78em; color:#64748b; }\n"
+      ".fxr-sc-delta { font-size:1.35em; font-weight:800; }\n"
+      ".fxr-sc-grade-row { display:flex; align-items:center; gap:10px; margin:6px 0; }\n"
+      ".fxr-grade-badge { display:inline-block; min-width:34px; text-align:center; padding:4px 9px; border-radius:5px; font-size:1.15em; font-weight:800; color:#ffffff; }\n"
+      ".fxr-grade-a { background:#15803d; }\n"
+      ".fxr-grade-b { background:#0284c7; }\n"
+      ".fxr-grade-c { background:#ca8a04; }\n"
+      ".fxr-grade-d { background:#ea580c; }\n"
+      ".fxr-grade-f { background:#b91c1c; }\n"
+      ".fxr-sc-num { font-size:1.15em; font-weight:700; color:#0f172a; }\n"
+      ".fxr-bar-track { height:8px; width:100%; background:#e2e8f0; border-radius:4px; overflow:hidden; margin-bottom:8px; }\n"
+      ".fxr-bar-fill { height:100%; border-radius:4px; }\n"
+      ".fxr-subgrid { display:flex; flex-wrap:wrap; gap:6px 12px; font-size:0.78em; color:#334155; }\n"
+      ".fxr-sync-tag { margin-top:6px; font-size:0.76em; font-weight:600; color:#0f766e; }\n"
       ".fxr-tbl { width:100%; border-collapse:collapse; font-size:0.84em; background:#ffffff; border:1px solid #e5e7eb; margin-top:8px; }\n"
       ".fxr-tbl th { background:#f8fafc; color:#334155; text-align:left; padding:6px 8px; border-bottom:1px solid #cbd5e1; }\n"
       ".fxr-tbl td { padding:5px 8px; border-bottom:1px solid #f1f5f9; }\n"
@@ -1477,6 +1792,18 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    <div style='overflow-x:auto;' id='" wid "-br-tail-heatmap'></div>\n"
            "  </div>\n")
           "")
+      (if show-hedge?
+          (string-append
+           "  <div class='fxr-card fxr-hedge-card'>\n"
+           "    <div class='fxr-title'>" (gnc:html-string-sanitize (G_ "Brazil Tail-Risk Hedge Planner & Zero-Tax Transition")) "</div>\n"
+           "    <div class='fxr-scorecard' id='" wid "-hedge-scorecard'></div>\n"
+           "    <div class='fxr-hedge-box' id='" wid "-hedge-controls'></div>\n"
+           "    <div class='fxr-hedge-sum' id='" wid "-hedge-summary'></div>\n"
+           "    <div style='overflow-x:auto;margin-bottom:12px;' id='" wid "-hedge-profiles-table'></div>\n"
+           "    <div style='position:relative;height:" (number->string chart-px) "px;margin-bottom:12px;'><canvas id='" wid "-hedge-canvas'></canvas></div>\n"
+           "    <div style='overflow-x:auto;' id='" wid "-hedge-delta-table'></div>\n"
+           "  </div>\n")
+          "")
       "</div>\n"
       "<script type='text/javascript'>\n"
       js-script
@@ -1509,11 +1836,21 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
          (sh-fx-usd (/ (exact->inexact (get-option pagename-risk optname-shock-fx-usd)) 100.0))
          (sh-br-rf (/ (exact->inexact (get-option pagename-risk optname-shock-br-rf)) 100.0))
          (sh-cry (/ (exact->inexact (get-option pagename-risk optname-shock-crypto-gold)) 100.0))
+         (hg-max-loss (exact->inexact (get-option pagename-risk optname-hedge-max-loss)))
+         (hg-min-off (exact->inexact (get-option pagename-risk optname-hedge-min-offshore)))
+         (hg-max-def (exact->inexact (get-option pagename-risk optname-hedge-max-defensive)))
+         (hg-monthly (exact->inexact (get-option pagename-risk optname-hedge-monthly-contrib)))
+         (hg-profile (let ((p (get-option pagename-risk optname-hedge-profile)))
+                       (if (symbol? p) (symbol->string p) (or p "custom"))))
+         (hg-lens (let ((l (get-option pagename-risk optname-hedge-lens)))
+                    (if (symbol? l) (symbol->string l) (or l "real"))))
+         (hg-inc-ext? (get-option pagename-risk optname-hedge-include-extreme))
 
          (show-fx? (get-option gnc:pagename-display optname-show-fx))
          (show-lt? (get-option gnc:pagename-display optname-show-lookthrough))
          (show-stress? (get-option gnc:pagename-display optname-show-stress))
          (show-br-tail? (get-option gnc:pagename-display optname-show-br-tail))
+         (show-hedge? (get-option gnc:pagename-display optname-show-hedge-planner))
          (show-zero? (get-option gnc:pagename-display optname-show-zero))
          (width (get-option gnc:pagename-display optname-plot-width))
          (height (get-option gnc:pagename-display optname-plot-height))
@@ -1680,6 +2017,17 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                      (stress (gnc:compute-stress-scenarios
                               stress-positions rep-iso hist-dates hist-rets custom-shocks))
                      (br-tail (gnc:compute-brazil-tail-risk stress-positions rep-iso))
+                     (hedge-cfg `((selectedProfile . ,hg-profile)
+                                  (lens . ,hg-lens)
+                                  (maxLossPct . ,hg-max-loss)
+                                  (minOffshorePct . ,hg-min-off)
+                                  (maxDefensivePct . ,hg-max-def)
+                                  (includeExtreme . ,(if hg-inc-ext? #t #f))
+                                  (monthlyContrib . ,hg-monthly)
+                                  (factorOverrides . ,overrides-str)))
+                     (hedge-plan (gnc:compute-brazil-hedge-plan stress-positions rep-iso hedge-cfg))
+                     (_saved-prefs (when (and (not (eq? export-type 'csv)) root (not (null? root)))
+                                     (gnc:save-book-brazil-hedge-prefs! root hedge-cfg)))
                      (override-json
                       (list->vector
                        (map (lambda (kv)
@@ -1718,9 +2066,18 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                         (showLookthrough . ,(if show-lt? #t #f))
                         (showStress . ,(if show-stress? #t #f))
                         (showBrTail . ,(if show-br-tail? #t #f))
+                        (showHedgePlanner . ,(if show-hedge? #t #f))
                         (showZero . ,(if show-zero? #t #f))
                         (optSectionRisk . ,pagename-risk)
                         (optOverridesName . ,optname-factor-overrides)
+                        (hedgeConfig . ,hedge-cfg)
+                        (hedgeOptNames . ((maxLoss . ,optname-hedge-max-loss)
+                                          (minOffshore . ,optname-hedge-min-offshore)
+                                          (maxDefensive . ,optname-hedge-max-defensive)
+                                          (monthlyContrib . ,optname-hedge-monthly-contrib)
+                                          (profile . ,optname-hedge-profile)
+                                          (lens . ,optname-hedge-lens)
+                                          (includeExtreme . ,optname-hedge-include-extreme)))
                         (optNames . ((brRv . ,optname-shock-br-rv)
                                      (usdGlobal . ,optname-shock-usd-global)
                                      (fxUsd . ,optname-shock-fx-usd)
@@ -1751,6 +2108,32 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                            (fiscalHedgeOffsetPct . ,(assoc-ref br-tail 'fiscalHedgeOffsetPct))
                                            (custodyBreakdown . ,(list->vector (assoc-ref br-tail 'custodyBreakdown)))
                                            (scenarios . ,(list->vector (assoc-ref br-tail 'scenarios)))))
+                        (brazilHedgePlan . ((totalValue . ,(assoc-ref hedge-plan 'totalValue))
+                                            (baseCarryPct . ,(assoc-ref hedge-plan 'baseCarryPct))
+                                            (monthlyContrib . ,(assoc-ref hedge-plan 'monthlyContrib))
+                                            (sleeves . ,(list->vector (assoc-ref hedge-plan 'sleeves)))
+                                            (profiles . ,(list->vector
+                                                          (map (lambda (pr)
+                                                                 (map (lambda (kv)
+                                                                        (if (eq? (car kv) 'scenarioReturns)
+                                                                            (cons 'scenarioReturns (list->vector (cdr kv)))
+                                                                            kv))
+                                                                      pr))
+                                                               (assoc-ref hedge-plan 'profiles))))))
+                        (hedgeProfLabels . ((current . ,(G_ "Current Portfolio"))
+                                            (moderate . ,(G_ "Moderate Shield (Fiscal & FX)"))
+                                            (strong . ,(G_ "Strong Shield (Fiscal + Global)"))
+                                            (extreme . ,(G_ "Extreme Shield (Sovereign & Offshore)"))
+                                            (custom . ,(G_ "Custom Protection Target"))))
+                        (sleeveLabels . ((br-local-cdi . ,(G_ "BR Local CDI / Selic"))
+                                         (br-local-ipca-short . ,(G_ "BR Local IPCA+ Short (<3y)"))
+                                         (br-local-ipca-long . ,(G_ "BR Local IPCA+ Med/Long"))
+                                         (br-local-pre . ,(G_ "BR Local Fixed Rate (Pre)"))
+                                         (br-local-rv . ,(G_ "BR Local Equities / FIIs"))
+                                         (br-b3-fx . ,(G_ "BR-B3 Dollarized FX ETFs"))
+                                         (offshore-usd-rf . ,(G_ "Offshore USD Fixed Income / T-Bills"))
+                                         (offshore-eq . ,(G_ "Offshore Global Equities"))
+                                         (offshore-crypto-gold . ,(G_ "Offshore / Self-Custody Crypto & Gold"))))
                         (stress . ((parametric . ,(list->vector (assoc-ref stress 'parametric)))
                                    (historical . ,(list->vector (assoc-ref stress 'historical)))
                                    (totalValue . ,(assoc-ref stress 'totalValue))))
@@ -1864,7 +2247,39 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                    (usdPctCol . ,(G_ "USD Power %"))
                                    (hedgeCol . ,(G_ "Hedge Offset"))
                                    (brHeatmapTitle . ,(G_ "Scenario x Factor / Custody Contribution (% of Portfolio)"))
-                                   (brJurisdictionNote . ,(G_ "Note: In Extreme Tail (Sovereign Haircut & Capital Controls), dollarized assets domiciled in Brazil (BR-B3 FX, e.g. IVVB11/WRLD11) receive a -35% jurisdictional/conversion haircut relative to Offshore or Self-Custody assets.")))))))
+                                   (brJurisdictionNote . ,(G_ "Note: In Extreme Tail (Sovereign Haircut & Capital Controls), dollarized assets domiciled in Brazil (BR-B3 FX, e.g. IVVB11/WRLD11) receive a -35% jurisdictional/conversion haircut relative to Offshore or Self-Custody assets."))
+                                   (hedgeMet . ,(G_ "Target Met"))
+                                   (hedgeBestCap . ,(G_ "Best Possible Under Cap"))
+                                   (hedgeWorstReal . ,(G_ "Worst BR Real"))
+                                   (hedgeWorstUsd . ,(G_ "Worst BR USD"))
+                                   (hedgeExtremeUsd . ,(G_ "Extreme Tail USD"))
+                                   (hedgeOffshoreCol . ,(G_ "Offshore+Self %"))
+                                   (hedgeB3Col . ,(G_ "B3 FX %"))
+                                   (hedgeCarryDrag . ,(G_ "Carry Drag p.a."))
+                                   (hedgeTurnover . ,(G_ "Turnover %"))
+                                   (hedgeMonths . ,(G_ "Zero-Tax Months"))
+                                   (hedgeProfileCol . ,(G_ "Shield Profile (click to inspect)"))
+                                   (sleeveCol . ,(G_ "Asset Sleeve / Custody"))
+                                   (curWeightCol . ,(G_ "Current %"))
+                                   (sugWeightCol . ,(G_ "Suggested %"))
+                                   (deltaPctCol . ,(G_ "Delta %"))
+                                   (deltaValCol . ,(G_ "Delta Value"))
+                                   (monthlyBuyCol . ,(G_ "Monthly Contrib"))
+                                   (includeExtLbl . ,(G_ "Include Sovereign Extreme Tail"))
+                                   (targetMaxLoss . ,(G_ "Max BR Loss Floor"))
+                                   (targetMinOff . ,(G_ "Min Offshore+Self"))
+                                   (targetMaxDef . ,(G_ "Max Defensive Cap"))
+                                   (zeroTaxPrefix . ,(G_ "Zero-Tax Transition: Direct 100% of new contributions to underweight sleeves for"))
+                                   (zeroTaxMet . ,(G_ "Zero-Tax Transition: Portfolio already meets or requires no new net contributions."))
+                                   (gradeCol . ,(G_ "Resilience"))
+                                   (curResilienceTitle . ,(G_ "Current Allocation Resilience"))
+                                   (recResilienceTitle . ,(G_ "Recommended Allocation"))
+                                   (alignLabel . ,(G_ "Alignment"))
+                                   (subCoreReal . ,(G_ "BR Real"))
+                                   (subCoreUsd . ,(G_ "BR USD"))
+                                   (subExtreme . ,(G_ "Extreme Tail"))
+                                   (subOffshore . ,(G_ "Offshore"))
+                                   (syncedAssetAlloc . ,(G_ "Available in Asset Allocation -> Brazil Tail-Risk Hedge")))))))
 
                 (gnc:html-document-add-object!
                  document
@@ -1947,7 +2362,29 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                        (assoc-ref s 'usdPowerReturnPct)
                                        (assoc-ref s 'hedgeOffsetPct)
                                        (assoc-ref s 'topDriver)))
-                               (assoc-ref br-tail 'scenarios))))
+                               (assoc-ref br-tail 'scenarios)))
+                         (hp-hdr (list '()
+                                       (list (G_ "Brazil Hedge Profile") (G_ "Resilience Grade")
+                                             (G_ "Resilience Score") (G_ "Target Met")
+                                             (G_ "Worst BR Real (%)") (G_ "Worst BR USD (%)")
+                                             (G_ "Extreme Tail USD (%)") (G_ "Offshore (%)")
+                                             (G_ "B3 FX (%)") (G_ "Carry Drag (%)")
+                                             (G_ "Turnover (%)") (G_ "Zero-Tax Months"))))
+                         (hp-rows
+                          (map (lambda (pr)
+                                 (list (assoc-ref pr 'label)
+                                       (assoc-ref pr 'resilienceGrade)
+                                       (assoc-ref pr 'resilienceScore)
+                                       (if (assoc-ref pr 'targetMet) "YES" "NO")
+                                       (assoc-ref pr 'worstCoreRealPct)
+                                       (assoc-ref pr 'worstCoreUsdPct)
+                                       (assoc-ref pr 'extremeUsdPct)
+                                       (assoc-ref pr 'offshoreProtectedPct)
+                                       (assoc-ref pr 'b3DollarizedPct)
+                                       (assoc-ref pr 'carryDragPct)
+                                       (assoc-ref pr 'turnoverPct)
+                                       (assoc-ref pr 'monthsToTarget)))
+                               (assoc-ref hedge-plan 'profiles))))
                     (gnc:html-document-set-export-string
                      document
                      (gnc:lists->csv
@@ -1955,7 +2392,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                               fx-hdr fx-rows
                               tr-hdr tr-rows
                               st-hdr st-rows
-                              bt-hdr bt-rows))))))))))))
+                              bt-hdr bt-rows
+                              hp-hdr hp-rows))))))))))))
 
     (unless (gnc:html-document-export-string document)
       (gnc:html-document-set-export-error document (G_ "No exportable data")))

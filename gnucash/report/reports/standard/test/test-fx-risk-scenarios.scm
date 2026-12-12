@@ -49,6 +49,7 @@
   (fx-risk-regressions-test)
   (fx-risk-edge-cases-test)
   (fx-risk-brazil-tail-test)
+  (fx-risk-hedge-planner-test)
   (test-end "test-fx-risk-scenarios"))
 
 (define (set-option! options section name value)
@@ -347,13 +348,14 @@
                (robj (gnc-report-find rid))
                (doc ((gnc:report-template-export-thunk template) robj 'csv))
                (csv (gnc:html-document-export-string doc)))
-          (test-assert "CSV export contains Effective Exposure, FX Attribution, Tail Risk, Stress, and Brazil Tail Risk Scenarios"
+          (test-assert "CSV export contains Effective Exposure, FX Attribution, Tail Risk, Stress, Brazil Tail Risk, and Hedge Planner"
             (and (string? csv)
                  (string-contains csv "Effective Exposure")
                  (string-contains csv "FX Attribution Account")
                  (string-contains csv "Tail Risk Metric")
                  (string-contains csv "Stress Scenario")
                  (string-contains csv "Brazil Tail Risk Scenario")
+                 (string-contains csv "Brazil Hedge Profile")
                  (string-contains csv "PETR4"))))))
     (teardown)))
 
@@ -764,4 +766,183 @@
               (and (near? (assoc-ref bt-ov "b3DollarizedPct") 0.0 1e-4)
                    (> (assoc-ref bt-ov "offshoreProtectedPct") (assoc-ref bt "offshoreProtectedPct"))
                    (> (assoc-ref ext-after "nominalReturnPct") (assoc-ref ext-before "nominalReturnPct"))))))))
+      (teardown)))
+
+(define (fx-risk-hedge-planner-test)
+  (test-group "fx-risk-hedge-planner-unit"
+    (let* ((find-p (lambda (plan id)
+                     (find (lambda (p) (equal? (assoc-ref p 'id) id))
+                           (assoc-ref plan 'profiles)))))
+      ;; 1. Vulnerable BR-only portfolio -> Moderate & Strong shields improve loss & meet offshore floor
+      (let* ((br-only
+              (list
+               '((fullName . "Acoes BR") (marketValue . 5000.0) (factor . brl-rv) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "na"))
+               '((fullName . "IPCA 2055") (marketValue . 3000.0) (factor . brl-ipca) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "long"))
+               '((fullName . "Selic") (marketValue . 2000.0) (factor . brl-cdi) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "na"))))
+             (plan (gnc:compute-brazil-hedge-plan br-only "BRL" '()))
+             (p-cur (find-p plan "current"))
+             (p-mod (find-p plan "moderate"))
+             (p-str (find-p plan "strong")))
+        (test-assert "Moderate and Strong shields reduce BR crisis loss, respect caps, and track carry drag"
+          (and (> (assoc-ref p-mod 'worstCoreRealPct) (assoc-ref p-cur 'worstCoreRealPct))
+               (> (assoc-ref p-str 'worstCoreRealPct) (assoc-ref p-mod 'worstCoreRealPct))
+               (>= (assoc-ref p-mod 'offshoreProtectedPct) 14.99)
+               (<= (assoc-ref p-mod 'defensivePct) 40.01)
+               (>= (assoc-ref p-str 'offshoreProtectedPct) 24.99)
+               (<= (assoc-ref p-str 'defensivePct) 55.01)
+               (<= (assoc-ref (assoc-ref p-str 'weights) 'offshore-crypto-gold) 15.01)
+               (real? (assoc-ref p-str 'carryDragPct))
+               (> (assoc-ref p-str 'turnoverPct) 0.0)
+               (< (assoc-ref p-cur 'resilienceScore) 45.0)
+               (> (assoc-ref p-str 'resilienceScore) (assoc-ref p-mod 'resilienceScore))
+               (> (assoc-ref p-mod 'resilienceScore) (assoc-ref p-cur 'resilienceScore))
+               (member (assoc-ref p-cur 'resilienceGrade) '("D" "F"))
+               (near? (assoc-ref p-cur 'alignmentPct) 100.0 1e-4))))
+
+      ;; 1b. Direct resilience score & Macro Class solver tests
+      (let* ((sc-bad (gnc:compute-brazil-resilience-score -32.0 -38.0 -55.0 0.0))
+             (sc-good (gnc:compute-brazil-resilience-score -4.0 -10.0 -15.0 45.0))
+             (mvecs (vector
+                     #(0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0)   ;; BR RV
+                     #(0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0)   ;; BR IPCA Long
+                     #(0.0 0.0 0.0 0.0 0.0 0.0 0.5 0.5 0.0))) ;; Offshore USD 50/50 RF+Eq
+             (cur-w #(0.5 0.5 0.0))
+             (lo-w  #(0.05 0.05 0.05))
+             (hi-w  #(0.80 0.80 0.70))
+             (sol (gnc:compute-macro-brazil-hedge-weights
+                   mvecs cur-w lo-w hi-w
+                   '((selectedProfile . "strong") (lens . "real")
+                     (maxLossPct . -5.0) (minOffshorePct . 25.0) (maxDefensivePct . 55.0))))
+             (w-sol (assoc-ref sol 'weights)))
+        (test-assert "Resilience grader scores shielded portfolio A/A+ vs D/F for vulnerable BR"
+          (and (< (assoc-ref sc-bad 'score) 25.0)
+               (equal? "F" (assoc-ref sc-bad 'grade))
+               (>= (assoc-ref sc-good 'score) 80.0)
+               (member (assoc-ref sc-good 'grade) '("A" "A+"))))
+        (test-assert "Macro hedge solver respects bounds, sums to 1, adds Offshore USD, and boosts resilience"
+          (and (= 3 (vector-length w-sol))
+               (near? (+ (vector-ref w-sol 0) (vector-ref w-sol 1) (vector-ref w-sol 2)) 1.0 1e-5)
+               (>= (vector-ref w-sol 0) (- (vector-ref lo-w 0) 1e-5))
+               (<= (vector-ref w-sol 2) (+ (vector-ref hi-w 2) 1e-5))
+               (>= (vector-ref w-sol 2) 0.249)
+               (> (assoc-ref (assoc-ref sol 'recommendedResilience) 'score)
+                  (assoc-ref (assoc-ref sol 'currentResilience) 'score)))))
+
+      ;; 2. Extreme shield distinguishes B3-FX (WRLD11) from true Offshore and rotates B3-FX -> Offshore
+      (let* ((b3-heavy
+              (list
+               '((fullName . "Selic") (marketValue . 5000.0) (factor . brl-cdi) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "na"))
+               '((fullName . "WRLD11 B3") (marketValue . 5000.0) (factor . usd-global) (exposureCurrency . "USD") (custody . "br-b3-fx") (durationBucket . "na"))))
+             (plan2 (gnc:compute-brazil-hedge-plan b3-heavy "BRL" '()))
+             (p2-cur (find-p plan2 "current"))
+             (p2-ext (find-p plan2 "extreme")))
+        (test-assert "Extreme shield rotates BR-B3-FX into true Offshore and cuts Sovereign USD loss"
+          (and (< (assoc-ref p2-ext 'b3DollarizedPct) (assoc-ref p2-cur 'b3DollarizedPct))
+               (>= (assoc-ref p2-ext 'offshoreProtectedPct) 44.99)
+               (> (assoc-ref p2-ext 'extremeUsdPct) (assoc-ref p2-cur 'extremeUsdPct)))))
+
+      ;; 3. Exact Zero-Tax Contribution Transition math: 90k CDI + 10k Offshore, minOffshore=30%, contrib=5000/mo -> 28571.43 / 6m
+      (let* ((zt-pos
+              (list
+               '((fullName . "Selic") (marketValue . 90000.0) (factor . brl-cdi) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "na"))
+               '((fullName . "IB01 Offshore") (marketValue . 10000.0) (factor . usd-rf) (exposureCurrency . "USD") (custody . "offshore") (durationBucket . "na"))))
+             (plan3 (gnc:compute-brazil-hedge-plan
+                     zt-pos "BRL"
+                     '((lens . "real") (maxLossPct . -40.0) (minOffshorePct . 30.0)
+                       (maxDefensivePct . 50.0) (includeExtreme . #f) (monthlyContrib . 5000.0))))
+             (p3-cus (find-p plan3 "custom"))
+             (split-sum (fold (lambda (kv a) (+ a (cdr kv))) 0.0 (assoc-ref p3-cus 'monthlySplit))))
+        (test-assert "Zero-tax contribution plan yields exact R$ 28,571.43 (6 months @ R$ 5k/mo) and split sums to 5000"
+          (and (near? (assoc-ref p3-cus 'contribNeeded) (/ 20000.0 0.70) 1.0)
+               (= (assoc-ref p3-cus 'monthsToTarget) 6)
+               (near? split-sum 5000.0 1e-3))))))
+
+  ;; 4. E2E test: Hedge Planner UI, JSON payload, XHTML validity
+  (test-group-with-cleanup "fx-risk-hedge-planner-e2e"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (comm-table (gnc-commodity-table-get-table book))
+           (BRL (gnc-commodity-table-lookup comm-table "CURRENCY" "BRL"))
+           (USD (gnc-commodity-table-lookup comm-table "CURRENCY" "USD"))
+           (IVVB (gnc-commodity-new book "iShares SP500 B3" "B3" "IVVB11" "" 1))
+           (IB01 (gnc-commodity-new book "iShares Treasury Bond 0-1yr" "LSE" "IB01" "" 1))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "Bank BRL" (list (cons 'type ACCT-TYPE-BANK)))
+                            (list "Bank USD" (list (cons 'type ACCT-TYPE-BANK)))
+                            (list "Tesouro Selic" (list (cons 'type ACCT-TYPE-ASSET)))
+                            (list "IVVB11" (list (cons 'type ACCT-TYPE-STOCK)))
+                            (list "IB01" (list (cons 'type ACCT-TYPE-STOCK)))
+                            (list "Equity BRL" (list (cons 'type ACCT-TYPE-EQUITY)))
+                            (list "Equity USD" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (bank-brl (cdr (assoc "Bank BRL" accounts)))
+           (bank-usd (cdr (assoc "Bank USD" accounts)))
+           (selic (cdr (assoc "Tesouro Selic" accounts)))
+           (ivvb (cdr (assoc "IVVB11" accounts)))
+           (ib01 (cdr (assoc "IB01" accounts)))
+           (eq-brl (cdr (assoc "Equity BRL" accounts)))
+           (eq-usd (cdr (assoc "Equity USD" accounts))))
+      (for-each (cut xaccAccountSetCommodity <> BRL) (list bank-brl selic eq-brl))
+      (for-each (cut xaccAccountSetCommodity <> USD) (list bank-usd eq-usd))
+      (for-each (cut gnc-commodity-table-insert comm-table <>) (list IVVB IB01))
+      (xaccAccountSetCommodity ivvb IVVB)
+      (xaccAccountSetCommodity ib01 IB01)
+
+      (gnc-pricedb-create BRL USD (gnc-dmy2time64 31 12 2024) 5)
+      (gnc-pricedb-create BRL USD (gnc-dmy2time64 31 03 2025) 5)
+      (env-transfer env 01 12 2024 eq-brl bank-brl 10000)
+      (env-transfer env 01 12 2024 bank-brl selic 6000)
+      (env-create-transaction env (gnc-dmy2time64 01 12 2024) eq-usd bank-usd 1000)
+      (env-create-multisplit-transaction
+       env 01 12 2024 (list (vector bank-brl -2000 -2000) (vector ivvb 2000 20)) #:currency BRL #:pricedb? #f)
+      (env-create-multisplit-transaction
+       env 01 12 2024 (list (vector bank-usd -400 -400) (vector ib01 400 20)) #:currency USD #:pricedb? #f)
+      (gnc-pricedb-create BRL IVVB (gnc-dmy2time64 31 03 2025) 100)
+      (gnc-pricedb-create USD IB01 (gnc-dmy2time64 31 03 2025) 20)
+
+      (let ((opts (gnc:make-report-options fx-risk-scenarios-uuid))
+            (prev-mc-env (getenv "GNC_MACRO_CLASSES_DIR"))
+            (tmp-mc (format #f "/tmp/gnc-fxr-mc-prefs-~a" (getpid))))
+        (dynamic-wind
+          (lambda () (setenv "GNC_MACRO_CLASSES_DIR" tmp-mc))
+          (lambda ()
+            (set-option! opts "General" "Start Date" (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+            (set-option! opts "General" "End Date" (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+            (set-option! opts "General" "Report's currency" BRL)
+            (set-option! opts "General" "Price Source" 'pricedb-before)
+            (set-option! opts "Accounts" "Investment & Cash Accounts" (list selic ivvb ib01))
+            (set-option! opts "FX & Risk" "Use 10Y Ticker/CDI Backfill for Stress & VaR" #f)
+            (set-option! opts "FX & Risk" "Hedge Target: Active Shield Profile" 'strong)
+            (let* ((sxml (gnc:options->sxml fx-risk-scenarios-uuid opts
+                                            "test-fx-risk-scenarios" "hedge-e2e"
+                                            #:strip-tag "script"))
+                   (html (gnc:options->render fx-risk-scenarios-uuid opts
+                                              "test-fx-risk-scenarios" "hedge-e2e"))
+                   (data (extract-fxr-data-json html))
+                   (hp (assoc-ref data "brazilHedgePlan"))
+                   (profs (vector->list (assoc-ref hp "profiles")))
+                   (loaded (gnc:load-book-brazil-hedge-prefs (gnc-get-current-root-account))))
+              (test-assert "Hedge Planner E2E XHTML parses cleanly" sxml)
+              (test-assert "Rendered HTML includes Hedge Scorecard, 5 profiles with grades, JS grader, and book pref persistence"
+                (and hp
+                     (= 5 (length profs))
+                     (every (lambda (pr)
+                              (and (number? (assoc-ref pr "resilienceScore"))
+                                   (string? (assoc-ref pr "resilienceGrade"))))
+                            profs)
+                     (string-contains html "-hedge-scorecard")
+                     (string-contains html "-hedge-controls")
+                     (string-contains html "-hedge-profiles-table")
+                     (string-contains html "-hedge-delta-table")
+                     (string-contains html "function computeResilienceScore(")
+                     (string-contains html "function computeBrazilHedgePlan(")
+                     loaded
+                     (equal? "strong" (assoc-ref loaded 'selectedProfile))))))
+          (lambda ()
+            (if prev-mc-env
+                (setenv "GNC_MACRO_CLASSES_DIR" prev-mc-env)
+                (unsetenv "GNC_MACRO_CLASSES_DIR"))
+            (system* "rm" "-rf" tmp-mc)))))
       (teardown)))

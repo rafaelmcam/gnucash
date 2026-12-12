@@ -169,6 +169,7 @@
        (vector 'max-div (G_ "Max Diversification"))
        (vector 'black-litterman (G_ "Black-Litterman"))
        (vector 'equal-weight (G_ "Equal Weight (1/N)"))
+       (vector 'brazil-tail-hedge (G_ "Brazil Tail-Risk Hedge"))
        (vector 'frontier-point (G_ "Selected Frontier"))))
 
     (gnc-register-multichoice-option options
@@ -184,6 +185,7 @@
        (vector 'max-div (G_ "Max Diversification"))
        (vector 'black-litterman (G_ "Black-Litterman"))
        (vector 'equal-weight (G_ "Equal Weight (1/N)"))
+       (vector 'brazil-tail-hedge (G_ "Brazil Tail-Risk Hedge"))
        (vector 'frontier-point (G_ "Selected Frontier"))))
 
     (gnc-register-number-range-option options
@@ -447,6 +449,122 @@
                          (cons 'strategies new-strats)
                          p))
                    opt-res))))))
+
+(define (augment-opt-result-with-brazil-hedge opt-res root active-macro-nodes acct-end-val report-currency)
+  "Append the Brazil Tail-Risk Hedge strategy (solved over Macro Classes using account
+risk/custody classification and saved FX & Risk preferences) to opt-res."
+  (define (sleeve-idx-for-class fac curr cust dur rep-iso)
+    (let ((f (symbol->string fac))
+          (c (string-upcase (or curr rep-iso)))
+          (cu (symbol->string cust))
+          (d (symbol->string dur)))
+      (cond
+       ((string=? cu "br-b3-fx") 5)
+       ((or (string=? cu "offshore") (string=? cu "self-custody"))
+        (cond ((string=? f "usd-rf") 6)
+              ((string=? f "crypto-gold") 8)
+              (else 7)))
+       ((string=? f "brl-ipca") (if (string=? d "short") 1 2))
+       ((string=? f "brl-pre") 3)
+       ((string=? f "brl-rv") 4)
+       ((not (string=? c rep-iso)) 5)
+       (else 0))))
+
+  (define (fallback-macro-name-sleeve mname)
+    (let ((s (string-downcase (or mname ""))))
+      (cond
+       ((or (string-contains s "ouro") (string-contains s "gold")
+            (string-contains s "cripto") (string-contains s "crypto")
+            (string-contains s "btc"))
+        8)
+       ((or (string-contains s "t-bill") (string-contains s "tbill")
+            (string-contains s "usd rf") (string-contains s "caixa usd"))
+        6)
+       ((or (string-contains s "offshore") (string-contains s "exterior")
+            (string-contains s "global") (string-contains s "internac")
+            (string-contains s "dolar") (string-contains s "dólar")
+            (string-contains s "usd"))
+        7)
+       ((string-contains s "ipca")
+        (if (or (string-contains s "curto") (string-contains s "short")) 1 2))
+       ((or (string-contains s "prefix") (string-contains s "pré")) 3)
+       ((or (string-contains s "selic") (string-contains s "cdi")
+            (string-contains s "reserva") (string-contains s "caixa"))
+        0)
+       (else 4))))
+
+  (if (or (not opt-res) (not (assoc-ref opt-res 'ok)) (null? active-macro-nodes))
+      opt-res
+      (let* ((opt-names (vector->list (assoc-ref opt-res 'names)))
+             (n (length opt-names))
+             (rep-iso (string-upcase (or (and report-currency (gnc-commodity-get-mnemonic report-currency)) "BRL")))
+             (prefs (and root (not (null? root)) (gnc:load-book-brazil-hedge-prefs root)))
+             (ovr-str (or (and prefs (assoc-ref prefs 'factorOverrides)) ""))
+             (name->node (map (lambda (m) (cons (macro-name m) m)) active-macro-nodes))
+             (sleeve-vecs (make-vector n #f))
+             (cur-w (make-vector n 0.0)))
+        (do ((j 0 (1+ j))) ((>= j n))
+          (let* ((mname (list-ref opt-names j))
+                 (mnode (assoc-ref name->node mname))
+                 (accts (if mnode (macro-universe-accts mnode) '()))
+                 (sv (make-vector 9 0.0))
+                 (mval (if mnode (max 0.0 (exact->inexact (macro-actual-val mnode))) 0.0))
+                 (tot-ac 0.0))
+            (vector-set! cur-w j mval)
+            (for-each
+             (lambda (a)
+               (let ((av (max 0.0 (exact->inexact (acct-end-val a)))))
+                 (when (> av 1e-6)
+                   (let* ((cls (gnc:classify-account-brazil-risk a report-currency ovr-str))
+                          (idx (sleeve-idx-for-class (list-ref cls 0) (list-ref cls 1)
+                                                     (list-ref cls 2) (list-ref cls 3) rep-iso)))
+                     (set! tot-ac (+ tot-ac av))
+                     (vector-set! sv idx (+ (vector-ref sv idx) av))))))
+             accts)
+            (when (<= tot-ac 1e-6)
+              (if (pair? accts)
+                  (begin
+                    (for-each
+                     (lambda (a)
+                       (let* ((cls (gnc:classify-account-brazil-risk a report-currency ovr-str))
+                              (idx (sleeve-idx-for-class (list-ref cls 0) (list-ref cls 1)
+                                                         (list-ref cls 2) (list-ref cls 3) rep-iso)))
+                         (set! tot-ac (+ tot-ac 1.0))
+                         (vector-set! sv idx (+ (vector-ref sv idx) 1.0))))
+                     accts))
+                  (begin
+                    (vector-set! sv (fallback-macro-name-sleeve mname) 1.0)
+                    (set! tot-ac 1.0))))
+            (when (> tot-ac 1e-6)
+              (do ((i 0 (1+ i))) ((>= i 9))
+                (vector-set! sv i (/ (vector-ref sv i) tot-ac))))
+            (vector-set! sleeve-vecs j sv)))
+        (let* ((sol (gnc:compute-macro-brazil-hedge-weights
+                     sleeve-vecs cur-w
+                     (assoc-ref opt-res 'minWeights)
+                     (assoc-ref opt-res 'maxWeights)
+                     prefs))
+               (w-vec (assoc-ref sol 'weights))
+               (metrics (gnc:portfolio-metrics
+                         w-vec
+                         (assoc-ref opt-res 'muPeriod)
+                         (assoc-ref opt-res 'rfPeriod)
+                         (assoc-ref opt-res 'covMatrix)
+                         (assoc-ref opt-res 'periodsPerYear)))
+               (hedge-strat
+                `((key . "brazil-tail-hedge")
+                  (label . ,(G_ "Brazil Tail-Risk Hedge"))
+                  ,@metrics))
+               (orig-strats
+                (filter (lambda (st)
+                          (not (equal? (assoc-ref st 'key) "brazil-tail-hedge")))
+                        (vector->list (assoc-ref opt-res 'strategies))))
+               (new-strats (list->vector (append orig-strats (list hedge-strat)))))
+          (map (lambda (p)
+                 (if (eq? (car p) 'strategies)
+                     (cons 'strategies new-strats)
+                     p))
+               opt-res)))))
 
 (define (parse-allocations-string raw guid->acct)
   (let ((acct->direct (make-hash-table))
@@ -2211,6 +2329,8 @@
            "    var st = stratsArr[s];\n"
            "    if (st && st.key === 'frontier-point') {\n"
            "      datasets.push({ label: st.label, data: [pt(st.annVol, st.annReturn, st)], showLine: false, backgroundColor: '#06b6d4', borderColor: '#0e7490', borderWidth: 3, pointStyle: 'rectRot', pointRadius: 9, pointHoverRadius: 11 });\n"
+           "    } else if (st && st.key === 'brazil-tail-hedge') {\n"
+           "      datasets.push({ label: st.label, data: [pt(st.annVol, st.annReturn, st)], showLine: false, backgroundColor: '#0f766e', borderColor: '#115e59', borderWidth: 3, pointStyle: 'triangle', pointRadius: 8, pointHoverRadius: 10 });\n"
            "    } else {\n"
            "      var sty = stratStyles[s % stratStyles.length];\n"
            "      datasets.push({ label: st.label, data: [pt(st.annVol, st.annReturn, st)], showLine: false, backgroundColor: sty.bg, borderColor: sty.bd, borderWidth: 2, pointStyle: sty.shape, pointRadius: 7, pointHoverRadius: 9 });\n"
@@ -2487,6 +2607,7 @@
            "    else if (orig.key === 'hrp') strats.push(wrap(orig, optHRP(cov, lo, hi)));\n"
            "    else if (orig.key === 'max-div') strats.push(wrap(orig, optMaxDiv(cov, lo, hi)));\n"
            "    else if (orig.key === 'black-litterman') strats.push(wrap(orig, optMaxSharpe(D.muBLPeriod || mu, rf, cov, lo, hi)));\n"
+           "    else if (orig.key === 'brazil-tail-hedge') strats.push(wrap(orig, projectCappedSimplex(orig.weights, lo, hi)));\n"
            "    else strats.push(orig);\n"
            "  }\n"
            "  baseStrats = strats;\n"
@@ -4182,7 +4303,9 @@
                               interval acct-end-val acct->direct)))
                        (opt-res (and opt-ctx
                                      (augment-opt-result-with-selected-frontier
-                                      (assoc-ref opt-ctx 'result)
+                                      (augment-opt-result-with-brazil-hedge
+                                       (assoc-ref opt-ctx 'result)
+                                       root active-macro-nodes acct-end-val report-currency)
                                       opt-selected-frontier)))
                        (macro-tree-data
                         (build-macro-alloc-tree-data

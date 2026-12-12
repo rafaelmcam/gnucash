@@ -1097,12 +1097,15 @@
                 "cdi" (assoc-ref opt-data "rfSource"))
               (test-assert "CDI annualized rate > 5%"
                 (> (assoc-ref opt-data "rfAnnual") 0.05))
-              (test-equal "Computes all 7 optimization strategies" 7 (length strategies))
+              (test-equal "Computes all 8 optimization strategies (including Brazil Tail-Risk Hedge)"
+                8 (length strategies))
               (test-assert "HRP strategy is present" (and st-hrp #t))
               (test-assert "Black-Litterman strategy is present" (and st-bl #t))
-              (test-assert "HTML includes optHRP, contribution hrp, and frontier click selection UI"
+              (test-assert "Brazil Tail-Risk Hedge strategy is present" (and (find-strat "brazil-tail-hedge") #t))
+              (test-assert "HTML includes optHRP, contribution hrp, brazil-tail-hedge dropdown, and frontier click selection UI"
                 (and (string-contains html "function optHRP")
                      (string-contains html "<option value='hrp'")
+                     (string-contains html "<option value='brazil-tail-hedge'")
                      (string-contains html "assetAllocTableData")
                      (string-contains html "aa-opt-strategies-updated")
                      (string-contains html "frontier-sel-bar")
@@ -1283,7 +1286,7 @@
                      (string-contains serialized-sf "Selicados=0.300000;Acoes=0.500000;Ouro=0.200000")
                      (string-contains serialized-sf "frontier-point")))
               (test-assert "Persisted Selected Frontier XHTML parses cleanly" sxml-sf)
-              (test-equal "Persisted Selected Frontier adds 8th strategy" 8 (length sf-strats))
+              (test-equal "Persisted Selected Frontier adds 9th strategy (alongside Brazil Tail-Risk Hedge)" 9 (length sf-strats))
               (test-assert "Persisted frontier-point strategy has expected weights and riskContrib"
                 (and sf-entry
                      (equal? (assoc-ref sf-entry "label") "Selected Frontier")
@@ -1299,7 +1302,30 @@
                      second-sel
                      (string-contains sxml-sf-text "30.00%")
                      (string-contains sxml-sf-text "50.00%")
-                     (string-contains csv-sf "Selected Frontier (%)"))))))
+                     (string-contains csv-sf "Selected Frontier (%)"))))
+
+            ;; 6. Selecting Brazil Tail-Risk Hedge as Allocation & Contribution Target Source
+            (set-option! options "Allocation" "Allocation Table Target Source" 'brazil-tail-hedge)
+            (set-option! options "Allocation" "Contribution Target Source" 'brazil-tail-hedge)
+            (let* ((rep-bh-id (gnc:make-report asset-allocation-uuid options))
+                   (rep-bh-obj (gnc-report-find rep-bh-id))
+                   (html-bh (gnc:options->render asset-allocation-uuid options
+                                                 "test-asset-allocation" "opt-br-hedge"))
+                   (sxml-bh (gnc:options->sxml asset-allocation-uuid options
+                                               "test-asset-allocation" "opt-br-hedge"
+                                               #:strip-tag "script"))
+                   (tpl-bh (gnc:find-report-template asset-allocation-uuid))
+                   (doc-bh ((gnc:report-template-export-thunk tpl-bh) rep-bh-obj 'csv))
+                   (csv-bh (gnc:html-document-export-string doc-bh))
+                   (bh-tag "<option value='brazil-tail-hedge' selected='selected'>Brazil Tail-Risk Hedge</option>")
+                   (bh-first (string-contains html-bh bh-tag))
+                   (bh-second (and bh-first (string-contains html-bh bh-tag (+ bh-first 1)))))
+              (test-assert "Brazil Tail-Risk Hedge target selection renders valid XHTML, selects both dropdowns, and exports CSV"
+                (and sxml-bh
+                     bh-first
+                     bh-second
+                     (string-contains (sxml->text sxml-bh) "Brazil Tail-Risk Hedge")
+                     (string-contains csv-bh "Brazil Tail-Risk Hedge (%)"))))))
         (lambda ()
           (when (file-exists? cdi-path) (delete-file cdi-path))
           (when (file-exists? tmpdir) (rmdir tmpdir))
@@ -1771,8 +1797,8 @@
             'configured
             (gnc-optiondb-lookup-value (gnc:report-options report-obj)
                                        "Allocation" "Allocation Table Target Source"))
-          (test-equal "Initial alloc table JSON carries configured target source and all 7 optTargets"
-            (list "configured" 7)
+          (test-equal "Initial alloc table JSON carries configured target source and all 8 optTargets"
+            (list "configured" 8)
             (list (assoc-ref table-init "initialTargetSource")
                   (vector-length (assoc-ref table-init "optTargets"))))
           (test-assert "Rendered HTML includes WebKit gncReportOption sync hook"
