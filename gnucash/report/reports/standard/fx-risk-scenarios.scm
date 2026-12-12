@@ -785,7 +785,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    if (d === 'short') return 2.0; if (d === 'long') return 11.0; return 5.0;\n"
            "  }\n"
            "  function hmBucket(f, cust) {\n"
-           "    if (cust === 'br-b3-fx') return 'br-b3-fx';\n"
+           "    if (cust === 'br-b3-fx') return (f === 'usd-rf') ? 'br-b3-fx-rf' : 'br-b3-fx-rv';\n"
            "    if (f === 'usd-rf') return 'offshore-usd-rf';\n"
            "    if (f === 'usd-global' || f === 'eur-other-fx') return 'offshore-eq';\n"
            "    if (f === 'crypto-gold') return 'offshore-crypto-gold';\n"
@@ -794,22 +794,33 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    if (f === 'brl-rv') return 'br-local-rv';\n"
            "    return 'br-local-cdi';\n"
            "  }\n"
-           "  var tot = 0, brlVal = 0, sovVal = 0, b3FxVal = 0, offVal = 0, selfVal = 0, longDurVal = 0;\n"
+           "  var tot = 0, brlVal = 0, sovVal = 0, b3FxVal = 0, b3RfVal = 0, b3RvVal = 0, offVal = 0, selfVal = 0, offRfVal = 0, offRvVal = 0, offCgVal = 0, longDurVal = 0;\n"
            "  for (var i = 0; i < rows.length; i++) {\n"
            "    var p = rows[i], v = p.endValue;\n"
            "    tot += v;\n"
            "    if (p.exposureCurrency === D.currencyIso) brlVal += v;\n"
-           "    if (p.custody === 'br-b3-fx') b3FxVal += v;\n"
-           "    else if (p.custody === 'offshore') offVal += v;\n"
-           "    else if (p.custody === 'self-custody') selfVal += v;\n"
-           "    else sovVal += v;\n"
+           "    if (p.custody === 'br-b3-fx') {\n"
+           "      b3FxVal += v;\n"
+           "      if (p.factor === 'usd-rf') b3RfVal += v; else b3RvVal += v;\n"
+           "    } else if (p.custody === 'offshore') {\n"
+           "      offVal += v;\n"
+           "      if (p.factor === 'usd-rf') offRfVal += v;\n"
+           "      else if (p.factor === 'crypto-gold') offCgVal += v;\n"
+           "      else offRvVal += v;\n"
+           "    } else if (p.custody === 'self-custody') {\n"
+           "      selfVal += v;\n"
+           "      if (p.factor === 'crypto-gold') offCgVal += v;\n"
+           "      else if (p.factor === 'usd-rf') offRfVal += v;\n"
+           "      else offRvVal += v;\n"
+           "    } else sovVal += v;\n"
            "    if ((p.factor === 'brl-ipca' || p.factor === 'brl-pre') && p.durationBucket === 'long') longDurVal += v;\n"
            "  }\n"
            "  function pct(x) { return Math.abs(tot) > 1e-6 ? 100 * x / tot : 0; }\n"
            "  var brlPct = pct(brlVal), sovPct = pct(sovVal), b3Pct = pct(b3FxVal);\n"
-           "  var jurBrPct = sovPct + b3Pct, offPct = pct(offVal + selfVal), longPct = pct(longDurVal);\n"
+           "  var b3RfPct = pct(b3RfVal), b3RvPct = pct(b3RvVal);\n"
+           "  var jurBrPct = sovPct + b3Pct, offPct = pct(offVal + selfVal), offRfPct = pct(offRfVal), offRvPct = pct(offRvVal), offCgPct = pct(offCgVal), longPct = pct(longDurVal);\n"
            "  var score = clamp(0.35 * brlPct + 0.30 * sovPct + 0.25 * jurBrPct + 0.10 * longPct, 0, 100);\n"
-           "  var buckets = ['br-local-cdi','br-local-ipca','br-local-pre','br-local-rv','br-b3-fx','offshore-usd-rf','offshore-eq','offshore-crypto-gold'];\n"
+           "  var buckets = ['br-local-cdi','br-local-ipca','br-local-pre','br-local-rv','br-b3-fx-rf','br-b3-fx-rv','offshore-usd-rf','offshore-eq','offshore-crypto-gold'];\n"
            "  function evalBr(id, fxUsd, ipca, yBps, b3Hc, fn) {\n"
            "    var imp = 0, gGain = 0, gLoss = 0, bAbs = -1, bName = '—', bktMap = {};\n"
            "    for (var i = 0; i < rows.length; i++) {\n"
@@ -884,12 +895,22 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "      return re;\n"
            "    })\n"
            "  ];\n"
-           "  return { totalValue: tot, riskScore: score, brlCurrencyPct: brlPct, sovereignBrPct: sovPct, b3DollarizedPct: b3Pct, jurisdictionBrPct: jurBrPct, offshoreProtectedPct: offPct, longDurationBrPct: longPct, fiscalHedgeOffsetPct: scs[0].hedgeOffsetPct, scenarios: scs };\n"
+           "  return { totalValue: tot, riskScore: score, brlCurrencyPct: brlPct, sovereignBrPct: sovPct, b3DollarizedPct: b3Pct, b3FxRfPct: b3RfPct, b3FxRvPct: b3RvPct, jurisdictionBrPct: jurBrPct, offshoreProtectedPct: offPct, offshoreRfPct: offRfPct, offshoreRvPct: offRvPct, offshoreCryptoGoldPct: offCgPct, longDurationBrPct: longPct, fiscalHedgeOffsetPct: scs[0].hedgeOffsetPct, scenarios: scs };\n"
            "}\n"
            "function renderAll() {\n"
            "  var rawPos = D.fxAttribution.positions || [];\n"
            "  var rows = [], visRows = [];\n"
-           "  var fMap = {}, cMap = {}, fOrder = ['brl-cdi','brl-ipca','brl-pre','brl-rv','usd-rf','usd-global','eur-other-fx','crypto-gold'];\n"
+           "  var fMap = {}, ltMap = {}, cMap = {};\n"
+           "  var ltOrder = ['brl-cdi','brl-ipca','brl-pre','brl-rv','br-b3-fx-rf','br-b3-fx-rv','offshore-usd-rf','offshore-eq','offshore-crypto-gold','usd-rf','usd-global','eur-other-fx','crypto-gold'];\n"
+           "  function ltBucket(f, cust) {\n"
+           "    if (cust === 'br-b3-fx') return (f === 'usd-rf') ? 'br-b3-fx-rf' : 'br-b3-fx-rv';\n"
+           "    if (cust === 'offshore' || cust === 'self-custody') {\n"
+           "      if (f === 'usd-rf') return 'offshore-usd-rf';\n"
+           "      if (f === 'crypto-gold') return 'offshore-crypto-gold';\n"
+           "      return 'offshore-eq';\n"
+           "    }\n"
+           "    return f;\n"
+           "  }\n"
            "  var totEnd = 0, foreignEnd = 0, usdEnd = 0;\n"
            "  var totPnl = 0, totLoc = 0, totFx = 0, totCross = 0, totStart = 0, totFlow = 0, totCap = 0;\n"
            "  for (var i = 0; i < rawPos.length; i++) {\n"
@@ -901,11 +922,17 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    if (ep.exposureCurrency !== D.currencyIso) foreignEnd += ep.endValue;\n"
            "    if (ep.exposureCurrency === 'USD') usdEnd += ep.endValue;\n"
            "    fMap[ep.factor] = (fMap[ep.factor] || 0) + ep.endValue;\n"
+           "    var lb = ltBucket(ep.factor, ep.custody);\n"
+           "    ltMap[lb] = (ltMap[lb] || 0) + ep.endValue;\n"
            "    cMap[ep.exposureCurrency] = (cMap[ep.exposureCurrency] || 0) + ep.endValue;\n"
            "    if (D.showZero || Math.abs(ep.endValue) > 1e-4 || Math.abs(ep.startValue) > 1e-4 || Math.abs(ep.totalPnl) > 1e-4) visRows.push(ep);\n"
            "  }\n"
            "  var fxPct = Math.abs(totEnd) > 1e-6 ? 100 * foreignEnd / totEnd : 0;\n"
            "  var usdPct = Math.abs(totEnd) > 1e-6 ? 100 * usdEnd / totEnd : 0;\n"
+           "  var b3RfPct = Math.abs(totEnd) > 1e-6 ? 100 * (ltMap['br-b3-fx-rf'] || 0) / totEnd : 0;\n"
+           "  var b3RvPct = Math.abs(totEnd) > 1e-6 ? 100 * (ltMap['br-b3-fx-rv'] || 0) / totEnd : 0;\n"
+           "  var offRfPct = Math.abs(totEnd) > 1e-6 ? 100 * (ltMap['offshore-usd-rf'] || 0) / totEnd : 0;\n"
+           "  var offRvPct = Math.abs(totEnd) > 1e-6 ? 100 * (ltMap['offshore-eq'] || 0) / totEnd : 0;\n"
            "  var pTotR = totCap > 1e-6 ? 100 * totPnl / totCap : 0;\n"
            "  var pLocR = totCap > 1e-6 ? 100 * totLoc / totCap : 0;\n"
            "  var pFxR = totCap > 1e-6 ? 100 * totFx / totCap : 0;\n"
@@ -914,7 +941,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  if (kpiHost) {\n"
            "    var confPct = Math.round((tr.confidence || 0.95) * 100);\n"
            "    var cards = [\n"
-           "      { lbl: D.labels.kpiEndVal, val: fmtCur(totEnd), sub: D.labels.foreignExp + ': ' + fmtPct(fxPct, 1) + ' (USD: ' + fmtPct(usdPct, 1) + ')' },\n"
+           "      { lbl: D.labels.kpiEndVal, val: fmtCur(totEnd), sub: D.labels.foreignExp + ': ' + fmtPct(fxPct, 1) + ' (B3 RF/RV ' + fmtPct(b3RfPct, 1) + '/' + fmtPct(b3RvPct, 1) + ' | Offsh. ' + fmtPct(offRfPct, 1) + '/' + fmtPct(offRvPct, 1) + ')' },\n"
            "      { lbl: D.labels.kpiTotPnl, val: fmtCur(totPnl), cls: totPnl >= 0 ? 'fxr-pos' : 'fxr-neg', sub: D.labels.periodRet + ': ' + fmtPct(pTotR, 2) },\n"
            "      { lbl: D.labels.kpiLocalFx, val: fmtCur(totLoc) + ' / ' + fmtCur(totFx), sub: D.labels.localCol + ': ' + fmtPct(pLocR, 2) + ' | FX: ' + fmtPct(pFxR, 2) },\n"
            "      { lbl: D.labels.kpiVar + ' (' + confPct + '%)', val: tr.hasEnoughData ? fmtPct(100 * tr.histVar, 2) : '—', cls: 'fxr-neg', sub: 'CVaR: ' + (tr.hasEnoughData ? fmtPct(100 * tr.histCvar, 2) : '—') + ' | Vol: ' + (tr.hasEnoughData ? fmtPct(100 * tr.annualizedVol, 1) : '—') },\n"
@@ -932,11 +959,11 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  var fcCv = el('factor-canvas');\n"
            "  if (typeof Chart === 'function' && fcCv) {\n"
            "    if (fChart) { fChart.destroy(); fChart = null; }\n"
-           "    var fLbls = [], fVals = [], fCols = ['#0f766e','#0284c7','#7c3aed','#16a34a','#0d9488','#2563eb','#ea580c','#ca8a04'];\n"
+           "    var fLbls = [], fVals = [], fCols = ['#0f766e','#0284c7','#7c3aed','#16a34a','#0891b2','#f59e0b','#0d9488','#2563eb','#ca8a04','#0d9488','#2563eb','#ea580c','#ca8a04'];\n"
            "    var fBg = [];\n"
-           "    for (var i = 0; i < fOrder.length; i++) {\n"
-           "      var fk = fOrder[i], fv = fMap[fk] || 0;\n"
-           "      if (Math.abs(fv) > 1e-4) { fLbls.push(D.factorLabels[fk] || fk); fVals.push(fv); fBg.push(fCols[i % fCols.length]); }\n"
+           "    for (var i = 0; i < ltOrder.length; i++) {\n"
+           "      var lk = ltOrder[i], fv = ltMap[lk] || 0;\n"
+           "      if (Math.abs(fv) > 1e-4) { fLbls.push((D.ltBucketLabels && D.ltBucketLabels[lk]) || D.factorLabels[lk] || lk); fVals.push(fv); fBg.push(fCols[i % fCols.length]); }\n"
            "    }\n"
            "    fChart = new Chart(fcCv.getContext('2d'), {\n"
            "      type: 'horizontalBar',\n"
@@ -1050,7 +1077,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    var tbody = document.createElement('tbody');\n"
            "    for (var i = 0; i < visRows.length; i++) {\n"
            "      var r = visRows[i], tr = document.createElement('tr');\n"
-           "      var cells = [r.fullName, r.exposureCurrency, fmtCur(r.startValue), fmtCur(r.netFlow), fmtCur(r.endValue), fmtPct(100*r.localReturn, 2), fmtPct(100*r.fxReturn, 2), fmtPct(100*r.totalReturn, 2), fmtCur(r.localPnl), fmtCur(r.fxPnl), fmtCur(r.crossPnl), fmtCur(r.totalPnl)];\n"
+           "      var fTag = r.custody === 'br-b3-fx' ? (r.exposureCurrency + (r.factor === 'usd-rf' ? ' (B3 RF)' : ' (B3 RV)')) : ((r.custody === 'offshore' || r.custody === 'self-custody') ? (r.exposureCurrency + (r.factor === 'usd-rf' ? ' (Offsh. RF)' : (r.factor === 'crypto-gold' ? ' (Offsh. Cr/Au)' : ' (Offsh. RV)'))) : r.exposureCurrency);\n"
+           "      var cells = [r.fullName, fTag, fmtCur(r.startValue), fmtCur(r.netFlow), fmtCur(r.endValue), fmtPct(100*r.localReturn, 2), fmtPct(100*r.fxReturn, 2), fmtPct(100*r.totalReturn, 2), fmtCur(r.localPnl), fmtCur(r.fxPnl), fmtCur(r.crossPnl), fmtCur(r.totalPnl)];\n"
            "      for (var c = 0; c < cells.length; c++) { var td = document.createElement('td'); if (c > 1) td.className = 'fxr-num'; td.textContent = cells[c]; tr.appendChild(td); }\n"
            "      tbody.appendChild(tr);\n"
            "    }\n"
@@ -1167,8 +1195,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    var bCards = [\n"
            "      { lbl: D.labels.brRiskScore, val: br.riskScore.toFixed(0) + ' / 100', cls: scCls, sub: scLvl + ' | ' + D.labels.longRf + ': ' + fmtPct(br.longDurationBrPct, 1) },\n"
            "      { lbl: D.labels.brCurrencyExp, val: fmtPct(br.brlCurrencyPct, 1), sub: D.labels.brCurrencySub },\n"
-           "      { lbl: D.labels.brJurisdiction, val: fmtPct(br.jurisdictionBrPct, 1), cls: br.jurisdictionBrPct > 75 ? 'fxr-neg' : '', sub: D.labels.brLocalShort + ': ' + fmtPct(br.sovereignBrPct, 1) + ' | B3 FX: ' + fmtPct(br.b3DollarizedPct, 1) },\n"
-           "      { lbl: D.labels.brOffshoreProt, val: fmtPct(br.offshoreProtectedPct, 1), cls: br.offshoreProtectedPct >= 20 ? 'fxr-pos' : '', sub: D.labels.brOffshoreSub },\n"
+           "      { lbl: D.labels.brJurisdiction, val: fmtPct(br.jurisdictionBrPct, 1), cls: br.jurisdictionBrPct > 75 ? 'fxr-neg' : '', sub: D.labels.brLocalShort + ': ' + fmtPct(br.sovereignBrPct, 1) + ' | B3 FX RF/RV: ' + fmtPct(br.b3FxRfPct, 1) + ' / ' + fmtPct(br.b3FxRvPct, 1) },\n"
+           "      { lbl: D.labels.brOffshoreProt, val: fmtPct(br.offshoreProtectedPct, 1), cls: br.offshoreProtectedPct >= 20 ? 'fxr-pos' : '', sub: 'Offsh. RF/RV: ' + fmtPct(br.offshoreRfPct, 1) + ' / ' + fmtPct(br.offshoreRvPct, 1) },\n"
            "      { lbl: D.labels.brHedgeOffset, val: fmtPct(br.fiscalHedgeOffsetPct, 0), sub: D.labels.brHedgeSub }\n"
            "    ];\n"
            "    kHost.innerHTML = '';\n"
@@ -1260,7 +1288,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  var hmHost = el('br-tail-heatmap');\n"
            "  if (hmHost) {\n"
            "    hmHost.innerHTML = '';\n"
-           "    var bOrder = ['br-local-cdi','br-local-ipca','br-local-pre','br-local-rv','br-b3-fx','offshore-usd-rf','offshore-eq','offshore-crypto-gold'];\n"
+           "    var bOrder = ['br-local-cdi','br-local-ipca','br-local-pre','br-local-rv','br-b3-fx-rf','br-b3-fx-rv','offshore-usd-rf','offshore-eq','offshore-crypto-gold'];\n"
            "    var activeBkts = [];\n"
            "    for (var bi = 0; bi < bOrder.length; bi++) {\n"
            "      var bk = bOrder[bi], hasAny = false;\n"
@@ -1308,30 +1336,30 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "}\n"
            "function computeBrazilHedgePlan(rows, cfg) {\n"
            "  function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }\n"
-           "  var slIds = ['br-local-cdi','br-local-ipca-short','br-local-ipca-long','br-local-pre','br-local-rv','br-b3-fx','offshore-usd-rf','offshore-eq','offshore-crypto-gold'];\n"
-           "  var m = 9;\n"
-           "  var carryVec = [11.0, 11.5, 12.0, 12.0, 13.5, 10.8, 7.5, 11.2, 8.5];\n"
+           "  var slIds = ['br-local-cdi','br-local-ipca-short','br-local-ipca-long','br-local-pre','br-local-rv','br-b3-fx-rf','br-b3-fx-rv','offshore-usd-rf','offshore-eq','offshore-crypto-gold'];\n"
+           "  var m = 10;\n"
+           "  var carryVec = [11.0, 11.5, 12.0, 12.0, 13.5, 7.3, 10.8, 7.5, 11.2, 8.5];\n"
            "  var scenDefs = [\n"
-           "    { id: 'br-fiscal-dominance', fx: 0.40, ipca: 0.12, r: [0.02, -0.09, -0.36, -0.275, -0.40, 0.33, 0.428, 0.33, 0.47] },\n"
-           "    { id: 'br-stagflation', fx: 0.25, ipca: 0.16, r: [0.13, 0.102, -0.072, -0.20, -0.22, 0.1875, 0.2875, 0.1875, 0.375] },\n"
-           "    { id: 'br-acute-political', fx: 0.20, ipca: 0.03, r: [0.005, -0.04, -0.16, -0.125, -0.25, 0.20, 0.212, 0.20, 0.224] },\n"
-           "    { id: 'br-perfect-storm', fx: 0.35, ipca: 0.10, r: [0.01, -0.07, -0.28, -0.225, -0.45, -0.055, 0.404, -0.055, 0.215] },\n"
-           "    { id: 'br-sovereign-confiscation', fx: 0.80, ipca: 0.35, r: [-0.25, -0.43, -0.67, -0.55, -0.60, 0.1115, 0.854, 0.71, 0.98] }\n"
+           "    { id: 'br-fiscal-dominance', fx: 0.40, ipca: 0.12, r: [0.02, -0.09, -0.36, -0.275, -0.40, 0.428, 0.33, 0.428, 0.33, 0.47] },\n"
+           "    { id: 'br-stagflation', fx: 0.25, ipca: 0.16, r: [0.13, 0.102, -0.072, -0.20, -0.22, 0.2875, 0.1875, 0.2875, 0.1875, 0.375] },\n"
+           "    { id: 'br-acute-political', fx: 0.20, ipca: 0.03, r: [0.005, -0.04, -0.16, -0.125, -0.25, 0.212, 0.20, 0.212, 0.20, 0.224] },\n"
+           "    { id: 'br-perfect-storm', fx: 0.35, ipca: 0.10, r: [0.01, -0.07, -0.28, -0.225, -0.45, 0.404, -0.055, 0.404, -0.055, 0.215] },\n"
+           "    { id: 'br-sovereign-confiscation', fx: 0.80, ipca: 0.35, r: [-0.25, -0.43, -0.67, -0.55, -0.60, 0.2051, 0.1115, 0.854, 0.71, 0.98] }\n"
            "  ];\n"
            "  function slIdx(p) {\n"
-           "    if (p.custody === 'br-b3-fx') return 5;\n"
+           "    if (p.custody === 'br-b3-fx') return (p.factor === 'usd-rf') ? 5 : 6;\n"
            "    if (p.custody === 'offshore' || p.custody === 'self-custody') {\n"
-           "      if (p.factor === 'usd-rf') return 6;\n"
-           "      if (p.factor === 'crypto-gold') return 8;\n"
-           "      return 7;\n"
+           "      if (p.factor === 'usd-rf') return 7;\n"
+           "      if (p.factor === 'crypto-gold') return 9;\n"
+           "      return 8;\n"
            "    }\n"
            "    if (p.factor === 'brl-ipca') return p.durationBucket === 'short' ? 1 : 2;\n"
            "    if (p.factor === 'brl-pre') return 3;\n"
            "    if (p.factor === 'brl-rv') return 4;\n"
-           "    if (p.exposureCurrency !== D.currencyIso) return 5;\n"
+           "    if (p.exposureCurrency !== D.currencyIso) return (p.factor === 'usd-rf') ? 5 : 6;\n"
            "    return 0;\n"
            "  }\n"
-           "  var valVec = [0,0,0,0,0,0,0,0,0], totVal = 0;\n"
+           "  var valVec = [0,0,0,0,0,0,0,0,0,0], totVal = 0;\n"
            "  for (var i = 0; i < rows.length; i++) {\n"
            "    var mv = Math.max(0, rows[i].endValue || 0), idx = slIdx(rows[i]);\n"
            "    totVal += mv; valVec[idx] += mv;\n"
@@ -1340,8 +1368,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  for (var i = 0; i < m; i++) w0.push(totVal > 1e-6 ? valVec[i] / totVal : (i === 0 ? 1 : 0));\n"
            "  function vecCarry(w) { var s = 0; for (var i = 0; i < m; i++) s += w[i] * carryVec[i]; return s; }\n"
            "  var baseCarry = vecCarry(w0);\n"
-           "  function offSum(w) { return w[6] + w[7] + w[8]; }\n"
-           "  function defSum(w) { return w[5] + w[6] + w[7] + w[8]; }\n"
+           "  function offSum(w) { return w[7] + w[8] + w[9]; }\n"
+           "  function defSum(w) { return w[5] + w[6] + w[7] + w[8] + w[9]; }\n"
            "  function scenMetrics(w, sc) {\n"
            "    var nr = 0; for (var i = 0; i < m; i++) nr += w[i] * sc.r[i];\n"
            "    var pn = 1 + nr;\n"
@@ -1363,7 +1391,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "      if (s < 4) { if (sm.realReturnPct < wCR) wCR = sm.realReturnPct; if (sm.usdPowerReturnPct < wCU) wCU = sm.usdPowerReturnPct; }\n"
            "      if (sm.realReturnPct < wAR) wAR = sm.realReturnPct; if (sm.usdPowerReturnPct < wAU) wAU = sm.usdPowerReturnPct;\n"
            "    }\n"
-           "    var offP = 100 * offSum(w), b3P = 100 * w[5], expC = vecCarry(w), l1 = 0;\n"
+           "    var b3RfP = 100 * w[5], b3RvP = 100 * w[6], b3P = b3RfP + b3RvP;\n"
+           "    var offRfP = 100 * w[7], offRvP = 100 * w[8], offCgP = 100 * w[9], offP = offRfP + offRvP + offCgP, expC = vecCarry(w), l1 = 0;\n"
            "    var wuT = 0, vuC = 0, wkT = 0, vkC = 0, hasBuy = false, wts = {}, dts = {}, dvs = {}, ms = {};\n"
            "    for (var i = 0; i < m; i++) {\n"
            "      var k = slIds[i], wi = w[i], dw = wi - w0[i]; l1 += Math.abs(dw);\n"
@@ -1383,11 +1412,11 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    var wa = worstAndAvg(w, lens, incExt);\n"
            "    var res = computeResilienceScore(wCR, wCU, scs[4].usdPowerReturnPct, offP);\n"
            "    var alignPct = clamp(100 - 50 * l1, 0, 100);\n"
-           "    return { id: id, label: lbl, targetMet: (offP + 1e-3 >= minOff) && (wa.worst + 1e-3 >= maxLoss), weights: wts, deltas: dts, deltaValues: dvs, monthlySplit: ms, contribNeeded: cNeed, monthsToTarget: mNeed, turnoverPct: 50 * l1, alignmentPct: alignPct, resilienceScore: res.score, resilienceGrade: res.grade, resilienceBreakdown: res, expectedCarryPct: expC, carryDragPct: expC - baseCarry, offshoreProtectedPct: offP, b3DollarizedPct: b3P, defensivePct: offP + b3P, worstCoreRealPct: wCR, worstCoreUsdPct: wCU, worstAllRealPct: wAR, worstAllUsdPct: wAU, extremeRealPct: scs[4].realReturnPct, extremeUsdPct: scs[4].usdPowerReturnPct, scenarioReturns: scs };\n"
+           "    return { id: id, label: lbl, targetMet: (offP + 1e-3 >= minOff) && (wa.worst + 1e-3 >= maxLoss), weights: wts, deltas: dts, deltaValues: dvs, monthlySplit: ms, contribNeeded: cNeed, monthsToTarget: mNeed, turnoverPct: 50 * l1, alignmentPct: alignPct, resilienceScore: res.score, resilienceGrade: res.grade, resilienceBreakdown: res, expectedCarryPct: expC, carryDragPct: expC - baseCarry, offshoreProtectedPct: offP, offshoreRfPct: offRfP, offshoreRvPct: offRvP, offshoreCryptoGoldPct: offCgP, b3DollarizedPct: b3P, b3FxRfPct: b3RfP, b3FxRvPct: b3RvP, defensivePct: offP + b3P, worstCoreRealPct: wCR, worstCoreUsdPct: wCU, worstAllRealPct: wAR, worstAllUsdPct: wAU, extremeRealPct: scs[4].realReturnPct, extremeUsdPct: scs[4].usdPowerReturnPct, scenarioReturns: scs };\n"
            "  }\n"
            "  function solveHedge(id, lbl, lens, maxLoss, minOffPct, maxDefPct, incExt) {\n"
            "    var minOff = clamp(minOffPct / 100, 0, 0.85), maxDef = Math.max(minOff, clamp(maxDefPct / 100, 0.10, 0.90));\n"
-           "    var maxCry = Math.max(w0[8], 0.15), w = w0.slice();\n"
+           "    var maxCry = Math.max(w0[9], 0.15), w = w0.slice();\n"
            "    for (var k = 0; k < 160; k++) {\n"
            "      var step = k < 120 ? 0.01 : 0.0025;\n"
            "      var curOff = offSum(w), curDef = defSum(w), offGap = Math.max(0, minOff - curOff);\n"
@@ -1400,10 +1429,10 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "        var dl = Math.min(step, w[fr]);\n"
            "        for (var to = 0; to < m; to++) {\n"
            "          if (fr === to) continue;\n"
-           "          if (to === 8 && w[8] + dl > maxCry + 1e-6) continue;\n"
+           "          if (to === 9 && w[9] + dl > maxCry + 1e-6) continue;\n"
            "          if (to >= 5 && fr < 5 && curDef + dl > maxDef + 1e-6) continue;\n"
-           "          if (fr >= 6 && to < 6 && curOff - dl < minOff - 1e-6) continue;\n"
-           "          if (offGap > 1e-4 && !(to >= 6 && fr < 6)) continue;\n"
+           "          if (fr >= 7 && to < 7 && curOff - dl < minOff - 1e-6) continue;\n"
+           "          if (offGap > 1e-4 && !(to >= 7 && fr < 7)) continue;\n"
            "          w[fr] -= dl; w[to] += dl;\n"
            "          var wa2 = worstAndAvg(w, lens, incExt), off2 = offSum(w), c2 = vecCarry(w);\n"
            "          var cPen = Math.max(0, curCarry - c2);\n"
@@ -1525,7 +1554,9 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "          renderHedgePlanner();\n"
            "        };\n"
            "        var grStr = pr.resilienceGrade + ' (' + Math.round(pr.resilienceScore) + '/100)';\n"
-           "        var cells = [pr.label, grStr, fmtPct(pr.worstCoreRealPct, 1), fmtPct(pr.worstCoreUsdPct, 1), fmtPct(pr.extremeUsdPct, 1), fmtPct(pr.offshoreProtectedPct, 1), fmtPct(pr.b3DollarizedPct, 1), fmtPct(pr.carryDragPct, 2), fmtPct(pr.turnoverPct, 1), pr.id === 'current' ? '—' : (pr.monthsToTarget > 0 ? (pr.monthsToTarget + 'm') : '0m')];\n"
+           "        var offStr = fmtPct(pr.offshoreProtectedPct, 1) + ' (' + fmtPct(pr.offshoreRfPct, 0) + '/' + fmtPct(pr.offshoreRvPct, 0) + ')';\n"
+           "        var b3Str = fmtPct(pr.b3DollarizedPct, 1) + ' (' + fmtPct(pr.b3FxRfPct, 0) + '/' + fmtPct(pr.b3FxRvPct, 0) + ')';\n"
+           "        var cells = [pr.label, grStr, fmtPct(pr.worstCoreRealPct, 1), fmtPct(pr.worstCoreUsdPct, 1), fmtPct(pr.extremeUsdPct, 1), offStr, b3Str, fmtPct(pr.carryDragPct, 2), fmtPct(pr.turnoverPct, 1), pr.id === 'current' ? '—' : (pr.monthsToTarget > 0 ? (pr.monthsToTarget + 'm') : '0m')];\n"
            "        for (var c = 0; c < cells.length; c++) { var td = document.createElement('td'); if (c > 0) td.className = 'fxr-num'; td.textContent = cells[c]; trw.appendChild(td); }\n"
            "        tbody.appendChild(trw);\n"
            "      })(profs[i]);\n"
@@ -2092,17 +2123,27 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                         (currencies . ,(list->vector (assoc-ref lookthrough 'currencies)))
                                         (totalValue . ,(assoc-ref lookthrough 'totalValue))
                                         (foreignCurrencyPct . ,(assoc-ref lookthrough 'foreignCurrencyPct))
-                                        (usdLookthroughPct . ,(assoc-ref lookthrough 'usdLookthroughPct))))
+                                        (usdLookthroughPct . ,(assoc-ref lookthrough 'usdLookthroughPct))
+                                        (foreignBreakdown . ,(list->vector (or (assoc-ref lookthrough 'foreignBreakdown) '())))
+                                        (b3FxRfPct . ,(assoc-ref lookthrough 'b3FxRfPct))
+                                        (b3FxRvPct . ,(assoc-ref lookthrough 'b3FxRvPct))
+                                        (offshoreRfPct . ,(assoc-ref lookthrough 'offshoreRfPct))
+                                        (offshoreRvPct . ,(assoc-ref lookthrough 'offshoreRvPct))))
                         (tailRisk . ,tail-risk)
                         (brazilTailRisk . ((totalValue . ,(assoc-ref br-tail 'totalValue))
                                            (riskScore . ,(assoc-ref br-tail 'riskScore))
                                            (brlCurrencyPct . ,(assoc-ref br-tail 'brlCurrencyPct))
                                            (sovereignBrPct . ,(assoc-ref br-tail 'sovereignBrPct))
                                            (b3DollarizedPct . ,(assoc-ref br-tail 'b3DollarizedPct))
+                                           (b3FxRfPct . ,(assoc-ref br-tail 'b3FxRfPct))
+                                           (b3FxRvPct . ,(assoc-ref br-tail 'b3FxRvPct))
                                            (jurisdictionBrPct . ,(assoc-ref br-tail 'jurisdictionBrPct))
                                            (offshorePct . ,(assoc-ref br-tail 'offshorePct))
                                            (selfCustodyPct . ,(assoc-ref br-tail 'selfCustodyPct))
                                            (offshoreProtectedPct . ,(assoc-ref br-tail 'offshoreProtectedPct))
+                                           (offshoreRfPct . ,(assoc-ref br-tail 'offshoreRfPct))
+                                           (offshoreRvPct . ,(assoc-ref br-tail 'offshoreRvPct))
+                                           (offshoreCryptoGoldPct . ,(assoc-ref br-tail 'offshoreCryptoGoldPct))
                                            (usdRfPct . ,(assoc-ref br-tail 'usdRfPct))
                                            (longDurationBrPct . ,(assoc-ref br-tail 'longDurationBrPct))
                                            (fiscalHedgeOffsetPct . ,(assoc-ref br-tail 'fiscalHedgeOffsetPct))
@@ -2130,10 +2171,20 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                          (br-local-ipca-long . ,(G_ "BR Local IPCA+ Med/Long"))
                                          (br-local-pre . ,(G_ "BR Local Fixed Rate (Pre)"))
                                          (br-local-rv . ,(G_ "BR Local Equities / FIIs"))
-                                         (br-b3-fx . ,(G_ "BR-B3 Dollarized FX ETFs"))
-                                         (offshore-usd-rf . ,(G_ "Offshore USD Fixed Income / T-Bills"))
-                                         (offshore-eq . ,(G_ "Offshore Global Equities"))
+                                         (br-b3-fx-rf . ,(G_ "Exterior B3 — Renda Fixa USD (USDB11 / BDR RF)"))
+                                         (br-b3-fx-rv . ,(G_ "Exterior B3 — Renda Variável (WRLD11 / IVVB11 / BDR)"))
+                                         (offshore-usd-rf . ,(G_ "Exterior Jurisdicional — Renda Fixa USD / T-Bills"))
+                                         (offshore-eq . ,(G_ "Exterior Jurisdicional — Renda Variável Global"))
                                          (offshore-crypto-gold . ,(G_ "Offshore / Self-Custody Crypto & Gold"))))
+                        (ltBucketLabels . ((brl-cdi . ,(G_ "BR Local — CDI / Selic"))
+                                           (brl-ipca . ,(G_ "BR Local — IPCA+"))
+                                           (brl-pre . ,(G_ "BR Local — Prefixado"))
+                                           (brl-rv . ,(G_ "BR Local — Renda Variável"))
+                                           (br-b3-fx-rf . ,(G_ "Exterior B3 — Renda Fixa USD"))
+                                           (br-b3-fx-rv . ,(G_ "Exterior B3 — Renda Variável"))
+                                           (offshore-usd-rf . ,(G_ "Exterior Jurisdicional — Renda Fixa USD"))
+                                           (offshore-eq . ,(G_ "Exterior Jurisdicional — Renda Variável"))
+                                           (offshore-crypto-gold . ,(G_ "Offshore / Self-Custody Crypto & Ouro"))))
                         (stress . ((parametric . ,(list->vector (assoc-ref stress 'parametric)))
                                    (historical . ,(list->vector (assoc-ref stress 'historical)))
                                    (totalValue . ,(assoc-ref stress 'totalValue))))
@@ -2167,9 +2218,10 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                            (br-local-ipca . ,(G_ "BR IPCA+"))
                                            (br-local-pre . ,(G_ "BR Pre"))
                                            (br-local-rv . ,(G_ "BR RV"))
-                                           (br-b3-fx . ,(G_ "B3 FX"))
-                                           (offshore-usd-rf . ,(G_ "Offshore RF"))
-                                           (offshore-eq . ,(G_ "Offshore Eq"))
+                                           (br-b3-fx-rf . ,(G_ "B3 FX RF"))
+                                           (br-b3-fx-rv . ,(G_ "B3 FX RV"))
+                                           (offshore-usd-rf . ,(G_ "Offsh. RF"))
+                                           (offshore-eq . ,(G_ "Offsh. RV"))
                                            (offshore-crypto-gold . ,(G_ "Crypto/Gold"))))
                         (scenLabels . ((equity-crash-30 . ,(G_ "Global & BR Equities Crash (-30%)"))
                                        (br-crisis . ,(G_ "Brazil Local Crisis (RV -35%, FX +25%, Rates +300bps)"))
@@ -2367,8 +2419,10 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                        (list (G_ "Brazil Hedge Profile") (G_ "Resilience Grade")
                                              (G_ "Resilience Score") (G_ "Target Met")
                                              (G_ "Worst BR Real (%)") (G_ "Worst BR USD (%)")
-                                             (G_ "Extreme Tail USD (%)") (G_ "Offshore (%)")
-                                             (G_ "B3 FX (%)") (G_ "Carry Drag (%)")
+                                             (G_ "Extreme Tail USD (%)") (G_ "Offshore Total (%)")
+                                             (G_ "Offshore RF (%)") (G_ "Offshore RV (%)")
+                                             (G_ "B3 FX Total (%)") (G_ "B3 FX RF (%)")
+                                             (G_ "B3 FX RV (%)") (G_ "Carry Drag (%)")
                                              (G_ "Turnover (%)") (G_ "Zero-Tax Months"))))
                          (hp-rows
                           (map (lambda (pr)
@@ -2380,7 +2434,11 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                        (assoc-ref pr 'worstCoreUsdPct)
                                        (assoc-ref pr 'extremeUsdPct)
                                        (assoc-ref pr 'offshoreProtectedPct)
+                                       (assoc-ref pr 'offshoreRfPct)
+                                       (assoc-ref pr 'offshoreRvPct)
                                        (assoc-ref pr 'b3DollarizedPct)
+                                       (assoc-ref pr 'b3FxRfPct)
+                                       (assoc-ref pr 'b3FxRvPct)
                                        (assoc-ref pr 'carryDragPct)
                                        (assoc-ref pr 'turnoverPct)
                                        (assoc-ref pr 'monthsToTarget)))

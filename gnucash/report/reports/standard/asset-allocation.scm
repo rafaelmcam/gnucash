@@ -105,23 +105,28 @@
   (rel-diff-pct node-rel-diff-pct set-node-rel-diff-pct!))
 
 (define-record-type <macro-node>
-  (make-macro-node name explicit-target opt-min opt-max
-                   accounts-sum accounts-has-target? effective has-target?
-                   assigned-accts universe-accts
+  (make-macro-node name parent-name explicit-target opt-min opt-max
+                   direct-accounts-sum accounts-sum accounts-has-target?
+                   effective has-target?
+                   assigned-accts own-covered-accts universe-accts child-nodes
                    val-series actual-pct-series
                    target-val actual-val diff-val
                    actual-pct diff-pct-pts rel-diff-pct)
   macro-node?
   (name macro-name)
+  (parent-name macro-parent-name)
   (explicit-target macro-explicit-target)
   (opt-min macro-opt-min)
   (opt-max macro-opt-max)
-  (accounts-sum macro-accounts-sum)
-  (accounts-has-target? macro-accounts-has-target?)
-  (effective macro-effective)
-  (has-target? macro-has-target?)
+  (direct-accounts-sum macro-direct-accounts-sum)
+  (accounts-sum macro-accounts-sum set-macro-accounts-sum!)
+  (accounts-has-target? macro-accounts-has-target? set-macro-accounts-has-target?!)
+  (effective macro-effective set-macro-effective!)
+  (has-target? macro-has-target? set-macro-has-target?!)
   (assigned-accts macro-assigned-accts)
-  (universe-accts macro-universe-accts)
+  (own-covered-accts macro-own-covered-accts)
+  (universe-accts macro-universe-accts set-macro-universe-accts!)
+  (child-nodes macro-child-nodes set-macro-child-nodes!)
   (val-series macro-val-series set-macro-val-series!)
   (actual-pct-series macro-actual-pct-series set-macro-actual-pct-series!)
   (target-val macro-target-val set-macro-target-val!)
@@ -450,49 +455,10 @@
                          p))
                    opt-res))))))
 
-(define (augment-opt-result-with-brazil-hedge opt-res root active-macro-nodes acct-end-val report-currency)
+(define* (augment-opt-result-with-brazil-hedge opt-res root active-macro-nodes acct-end-val report-currency
+                                            #:optional (group-bounds '()))
   "Append the Brazil Tail-Risk Hedge strategy (solved over Macro Classes using account
 risk/custody classification and saved FX & Risk preferences) to opt-res."
-  (define (sleeve-idx-for-class fac curr cust dur rep-iso)
-    (let ((f (symbol->string fac))
-          (c (string-upcase (or curr rep-iso)))
-          (cu (symbol->string cust))
-          (d (symbol->string dur)))
-      (cond
-       ((string=? cu "br-b3-fx") 5)
-       ((or (string=? cu "offshore") (string=? cu "self-custody"))
-        (cond ((string=? f "usd-rf") 6)
-              ((string=? f "crypto-gold") 8)
-              (else 7)))
-       ((string=? f "brl-ipca") (if (string=? d "short") 1 2))
-       ((string=? f "brl-pre") 3)
-       ((string=? f "brl-rv") 4)
-       ((not (string=? c rep-iso)) 5)
-       (else 0))))
-
-  (define (fallback-macro-name-sleeve mname)
-    (let ((s (string-downcase (or mname ""))))
-      (cond
-       ((or (string-contains s "ouro") (string-contains s "gold")
-            (string-contains s "cripto") (string-contains s "crypto")
-            (string-contains s "btc"))
-        8)
-       ((or (string-contains s "t-bill") (string-contains s "tbill")
-            (string-contains s "usd rf") (string-contains s "caixa usd"))
-        6)
-       ((or (string-contains s "offshore") (string-contains s "exterior")
-            (string-contains s "global") (string-contains s "internac")
-            (string-contains s "dolar") (string-contains s "dólar")
-            (string-contains s "usd"))
-        7)
-       ((string-contains s "ipca")
-        (if (or (string-contains s "curto") (string-contains s "short")) 1 2))
-       ((or (string-contains s "prefix") (string-contains s "pré")) 3)
-       ((or (string-contains s "selic") (string-contains s "cdi")
-            (string-contains s "reserva") (string-contains s "caixa"))
-        0)
-       (else 4))))
-
   (if (or (not opt-res) (not (assoc-ref opt-res 'ok)) (null? active-macro-nodes))
       opt-res
       (let* ((opt-names (vector->list (assoc-ref opt-res 'names)))
@@ -507,7 +473,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
           (let* ((mname (list-ref opt-names j))
                  (mnode (assoc-ref name->node mname))
                  (accts (if mnode (macro-universe-accts mnode) '()))
-                 (sv (make-vector 9 0.0))
+                 (sv (make-vector 10 0.0))
                  (mval (if mnode (max 0.0 (exact->inexact (macro-actual-val mnode))) 0.0))
                  (tot-ac 0.0))
             (vector-set! cur-w j mval)
@@ -516,8 +482,8 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                (let ((av (max 0.0 (exact->inexact (acct-end-val a)))))
                  (when (> av 1e-6)
                    (let* ((cls (gnc:classify-account-brazil-risk a report-currency ovr-str))
-                          (idx (sleeve-idx-for-class (list-ref cls 0) (list-ref cls 1)
-                                                     (list-ref cls 2) (list-ref cls 3) rep-iso)))
+                          (idx (gnc:brazil-sleeve-index (list-ref cls 0) (list-ref cls 1)
+                                                        (list-ref cls 2) (list-ref cls 3) rep-iso)))
                      (set! tot-ac (+ tot-ac av))
                      (vector-set! sv idx (+ (vector-ref sv idx) av))))))
              accts)
@@ -527,23 +493,24 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                     (for-each
                      (lambda (a)
                        (let* ((cls (gnc:classify-account-brazil-risk a report-currency ovr-str))
-                              (idx (sleeve-idx-for-class (list-ref cls 0) (list-ref cls 1)
-                                                         (list-ref cls 2) (list-ref cls 3) rep-iso)))
+                              (idx (gnc:brazil-sleeve-index (list-ref cls 0) (list-ref cls 1)
+                                                            (list-ref cls 2) (list-ref cls 3) rep-iso)))
                          (set! tot-ac (+ tot-ac 1.0))
                          (vector-set! sv idx (+ (vector-ref sv idx) 1.0))))
                      accts))
                   (begin
-                    (vector-set! sv (fallback-macro-name-sleeve mname) 1.0)
+                    (vector-set! sv (gnc:classify-macro-name-brazil-sleeve mname) 1.0)
                     (set! tot-ac 1.0))))
             (when (> tot-ac 1e-6)
-              (do ((i 0 (1+ i))) ((>= i 9))
+              (do ((i 0 (1+ i))) ((>= i 10))
                 (vector-set! sv i (/ (vector-ref sv i) tot-ac))))
             (vector-set! sleeve-vecs j sv)))
         (let* ((sol (gnc:compute-macro-brazil-hedge-weights
                      sleeve-vecs cur-w
                      (assoc-ref opt-res 'minWeights)
                      (assoc-ref opt-res 'maxWeights)
-                     prefs))
+                     prefs
+                     group-bounds))
                (w-vec (assoc-ref sol 'weights))
                (metrics (gnc:portfolio-metrics
                          w-vec
@@ -636,14 +603,24 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                     (opt-min (and (>= (length parts) 2)
                                   (parse-opt-bound-pct (list-ref parts 1))))
                     (opt-max (and (>= (length parts) 3)
-                                  (parse-opt-bound-pct (list-ref parts 2)))))
+                                  (parse-opt-bound-pct (list-ref parts 2))))
+                    (parent-raw (and (>= (length parts) 4)
+                                     (string-trim-both
+                                      (unescape-alloc-token (list-ref parts 3)))))
+                    (parent (and parent-raw (not (string-null? parent-raw)) parent-raw)))
                (unless (or (string-null? name) (hash-ref seen name))
                  (hash-set! seen name #t)
                  (set! entries
-                   (cons (list name explicit opt-min opt-max)
+                   (cons (list name explicit opt-min opt-max parent)
                          entries)))))))
        (string-split raw #\;)))
     (reverse entries)))
+
+(define (dedupe-accounts accts)
+  (delete-duplicates
+   accts
+   (lambda (a b)
+     (string=? (gncAccountGetGUID a) (gncAccountGetGUID b)))))
 
 (define (build-macro-nodes root macro-specs acct->direct acct->macro)
   (let ((macro-table (make-hash-table))
@@ -656,19 +633,35 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
        (let ((name (car spec))
              (explicit (list-ref spec 1))
              (opt-min (list-ref spec 2))
-             (opt-max (list-ref spec 3)))
+             (opt-max (list-ref spec 3))
+             (parent (list-ref spec 4)))
          (unless (hash-ref macro-table name)
-           ;; entry: (list explicit accounts-sum accounts-has-target? assigned-accts-rev covered-accts-rev opt-min opt-max)
-           (hash-set! macro-table name (list explicit 0.0 #f '() '() opt-min opt-max))
+           ;; entry: (list explicit direct-sum direct-has-tgt? assigned-rev covered-rev opt-min opt-max parent)
+           (hash-set! macro-table name (list explicit 0.0 #f '() '() opt-min opt-max parent))
            (set! ordered-names (cons name ordered-names)))))
      macro-specs)
 
-    ;; Walk tree top-down tracking nearest macro class per account (no double-counting).
+    ;; Strip accidental dropdown prefix ("↳ ") if a saved allocation references an existing macro class
+    (define (resolve-macro-name raw)
+      (if (or (not raw) (string-null? raw))
+          #f
+          (if (hash-ref macro-table raw)
+              raw
+              (let ((stripped
+                     (let loop ((s (string-trim-both raw)))
+                       (if (and (> (string-length s) 0)
+                                (char=? (string-ref s 0) #\x21b3))
+                           (loop (string-trim-both (substring s 1)))
+                           s))))
+                (if (and (not (string-null? stripped))
+                         (hash-ref macro-table stripped))
+                    stripped
+                    raw)))))
+
+    ;; Walk account tree top-down tracking nearest macro class per account (no double-counting).
     (define (walk acct inherited-macro)
       (let* ((own-macro-raw (hash-ref acct->macro acct))
-             (own-macro (and own-macro-raw
-                             (not (string-null? own-macro-raw))
-                             own-macro-raw))
+             (own-macro (resolve-macro-name own-macro-raw))
              (eff-macro (or own-macro inherited-macro))
              (direct-raw (hash-ref acct->direct acct))
              (has-direct? (number? direct-raw))
@@ -680,7 +673,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
             (begin
               (hash-set! acct->eff-macro (gncAccountGetGUID acct) eff-macro)
               (unless (hash-ref macro-table eff-macro)
-                (hash-set! macro-table eff-macro (list #f 0.0 #f '() '() #f #f))
+                (hash-set! macro-table eff-macro (list #f 0.0 #f '() '() #f #f #f))
                 (set! ordered-names (cons eff-macro ordered-names)))
               (let* ((entry (hash-ref macro-table eff-macro))
                      (explicit (list-ref entry 0))
@@ -690,6 +683,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                      (covered-rev (list-ref entry 4))
                      (opt-min (list-ref entry 5))
                      (opt-max (list-ref entry 6))
+                     (parent (list-ref entry 7))
                      (new-assigned
                       (if (and own-macro (not (equal? own-macro inherited-macro)))
                           (cons acct assigned-rev)
@@ -701,7 +695,8 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                  new-assigned
                                  (cons acct covered-rev)
                                  opt-min
-                                 opt-max)))))
+                                 opt-max
+                                 parent)))))
         (for-each (cut walk <> eff-macro)
                   (gnc-account-get-children-sorted acct))))
 
@@ -709,29 +704,105 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
       (for-each (cut walk <> #f)
                 (gnc-account-get-children-sorted root)))
 
-    (values
-     (map
-      (lambda (name)
-        (let* ((entry (hash-ref macro-table name))
-               (explicit (list-ref entry 0))
-               (accounts-sum (list-ref entry 1))
-               (accounts-has-target? (list-ref entry 2))
-               (assigned-accts (reverse (list-ref entry 3)))
-               (covered-accts (reverse (list-ref entry 4)))
-               (opt-min (list-ref entry 5))
-               (opt-max (list-ref entry 6))
-               (has-target? (or (number? explicit) accounts-has-target?))
-               (effective (cond ((number? explicit) explicit)
-                                (accounts-has-target? accounts-sum)
-                                (else 0.0))))
-          (make-macro-node name explicit opt-min opt-max
-                           accounts-sum accounts-has-target? effective has-target?
-                           assigned-accts covered-accts
-                           '() '() 0.0 0.0 0.0 0.0 0.0 0.0)))
-      (reverse ordered-names))
-     outside-macros-direct
-     outside-macros-has-target?
-     acct->eff-macro)))
+    (let* ((nodes
+            (map
+             (lambda (name)
+               (let* ((entry (hash-ref macro-table name))
+                      (explicit (list-ref entry 0))
+                      (direct-sum (list-ref entry 1))
+                      (direct-has-target? (list-ref entry 2))
+                      (assigned-accts (reverse (list-ref entry 3)))
+                      (covered-accts (reverse (list-ref entry 4)))
+                      (opt-min (list-ref entry 5))
+                      (opt-max (list-ref entry 6))
+                      (parent (list-ref entry 7))
+                      (has-target? (or (number? explicit) direct-has-target?))
+                      (effective (cond ((number? explicit) explicit)
+                                       (direct-has-target? direct-sum)
+                                       (else 0.0))))
+                 (make-macro-node name parent explicit opt-min opt-max
+                                  direct-sum direct-sum direct-has-target?
+                                  effective has-target?
+                                  assigned-accts covered-accts covered-accts '()
+                                  '() '() 0.0 0.0 0.0 0.0 0.0 0.0)))
+             (reverse ordered-names)))
+           (name->node (make-hash-table))
+           (children-tbl (make-hash-table))
+           (root-nodes '())
+           (hierarchy-errors '()))
+      (for-each (lambda (m) (hash-set! name->node (macro-name m) m)) nodes)
+
+      (define (creates-cycle? m pname)
+        (let loop ((cur pname) (seen (list (macro-name m))))
+          (cond
+           ((not cur) #f)
+           ((member cur seen) #t)
+           (else
+            (let ((pm (hash-ref name->node cur)))
+              (if pm
+                  (loop (macro-parent-name pm) (cons cur seen))
+                  #f))))))
+
+      (for-each
+       (lambda (m)
+         (let ((pname (macro-parent-name m)))
+           (cond
+            ((not pname)
+             (set! root-nodes (cons m root-nodes)))
+            ((not (hash-ref name->node pname))
+             (set! hierarchy-errors
+               (cons (format #f (G_ "Macro Class \"~a\" references missing parent \"~a\"")
+                             (macro-name m) pname)
+                     hierarchy-errors))
+             (set! root-nodes (cons m root-nodes)))
+            ((creates-cycle? m pname)
+             (set! hierarchy-errors
+               (cons (format #f (G_ "Cyclic parent relationship involving Macro Class \"~a\" and \"~a\"")
+                             (macro-name m) pname)
+                     hierarchy-errors))
+             (set! root-nodes (cons m root-nodes)))
+            (else
+             (hash-set! children-tbl pname
+                        (cons m (or (hash-ref children-tbl pname) '())))))))
+       nodes)
+      (set! root-nodes (reverse root-nodes))
+
+      (let ((visited (make-hash-table)))
+        (define (rollup! m)
+          (let ((mname (macro-name m)))
+            (unless (hash-ref visited mname)
+              (hash-set! visited mname #t)
+              (let ((kids (reverse (or (hash-ref children-tbl mname) '()))))
+                (set-macro-child-nodes! m kids)
+                (for-each rollup! kids)
+                (let* ((kids-eff-sum (fold + 0.0 (map macro-effective kids)))
+                       (kids-has-tgt? (any macro-has-target? kids))
+                       (direct-sum (macro-direct-accounts-sum m))
+                       (direct-has-tgt? (macro-accounts-has-target? m))
+                       (sub-items-sum (+ kids-eff-sum direct-sum))
+                       (has-sub-tgts? (or kids-has-tgt? direct-has-tgt?))
+                       (exp (macro-explicit-target m))
+                       (eff (cond ((number? exp) exp)
+                                  (has-sub-tgts? sub-items-sum)
+                                  (else 0.0)))
+                       (has-tgt? (or (number? exp) has-sub-tgts?))
+                       (all-accts (dedupe-accounts
+                                   (append (macro-own-covered-accts m)
+                                           (append-map macro-universe-accts kids)))))
+                  (set-macro-accounts-sum! m sub-items-sum)
+                  (set-macro-accounts-has-target?! m has-sub-tgts?)
+                  (set-macro-effective! m eff)
+                  (set-macro-has-target?! m has-tgt?)
+                  (set-macro-universe-accts! m all-accts))))))
+        (for-each rollup! root-nodes))
+
+      (values
+       nodes
+       root-nodes
+       outside-macros-direct
+       outside-macros-has-target?
+       acct->eff-macro
+       (reverse hierarchy-errors)))))
 
 (define (build-allocation-tree root acct->direct)
   (define nodes '())
@@ -806,7 +877,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                      (> ta tb)
                      (string<? (assoc-ref a 'name) (assoc-ref b 'name))))))))))))
 
-(define (build-macro-acct-rows acct parent-id depth id-box allowed-fn
+(define (build-macro-acct-rows acct parent-id depth acct-depth id-box allowed-fn
                                macro-name macro-eff macro-actual
                                acct->direct acct-end-val total-end-val acct->name)
   (if (not (allowed-fn acct))
@@ -822,7 +893,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
               (filter-map
                (lambda (child)
                  (build-macro-acct-rows
-                  child my-id (+ depth 1) id-box allowed-fn
+                  child my-id (+ depth 1) (+ acct-depth 1) id-box allowed-fn
                   macro-name macro-eff macro-actual
                   acct->direct acct-end-val total-end-val acct->name))
                (gnc-account-get-children-sorted acct)))
@@ -883,7 +954,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                              (* 100.0 (/ total-actual total-end-val))
                              0.0))
              (diff-val (- total-actual target-val)))
-        (if (and (> depth 1)
+        (if (and (> acct-depth 1)
                  (<= (abs total-actual) 1e-6)
                  (not has-target?)
                  (null? final-children))
@@ -915,84 +986,154 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                  0.0))
               (children . ,final-children))))))
 
-(define (build-macro-alloc-tree-data active-macro-nodes acct->direct acct->eff-macro
-                                     acct-end-val total-end-val acct->name)
+(define (macro-active? m)
+  (or (macro-has-target? m)
+      (pair? (macro-assigned-accts m))
+      (any macro-active? (macro-child-nodes m))))
+
+(define (build-opt-leaves-and-groups active-root-nodes)
+  "Flatten active Macro Class tree into optimization leaves plus parent group constraint specs."
+  (let ((leaves-rev '())
+        (groups-rev '())
+        (leaf-names-of (make-hash-table)))
+    (define (walk m)
+      (let* ((kids (filter macro-active? (macro-child-nodes m)))
+             (mname (macro-name m)))
+        (if (null? kids)
+            (begin
+              (set! leaves-rev (cons m leaves-rev))
+              (hash-set! leaf-names-of mname (list mname))
+              (list mname))
+            (let* ((kid-leaf-names (append-map walk kids))
+                   (own-cov (macro-own-covered-accts m))
+                   (direct-sum (macro-direct-accounts-sum m))
+                   (has-hybrid? (or (pair? own-cov) (> direct-sum 1e-6)))
+                   (all-leaf-names
+                    (if has-hybrid?
+                        (let* ((dname (format #f (G_ "~a (Direct)") mname))
+                               (kids-eff (fold + 0.0 (map macro-effective kids)))
+                               (rem-eff (max direct-sum (max 0.0 (- (macro-effective m) kids-eff))))
+                               (dnode (make-macro-node
+                                       dname mname rem-eff #f #f
+                                       direct-sum direct-sum (macro-accounts-has-target? m)
+                                       rem-eff (or (macro-accounts-has-target? m) (> rem-eff 1e-6))
+                                       (macro-assigned-accts m) own-cov own-cov '()
+                                       '() '() 0.0 0.0 0.0 0.0 0.0 0.0)))
+                          (set! leaves-rev (cons dnode leaves-rev))
+                          (append kid-leaf-names (list dname)))
+                        kid-leaf-names)))
+              (hash-set! leaf-names-of mname all-leaf-names)
+              (set! groups-rev
+                (cons `((name . ,mname)
+                        (parent . ,(macro-parent-name m))
+                        (leafNames . ,all-leaf-names)
+                        (optMin . ,(macro-opt-min m))
+                        (optMax . ,(macro-opt-max m)))
+                      groups-rev))
+              all-leaf-names))))
+    (for-each walk active-root-nodes)
+    (values (reverse leaves-rev) (reverse groups-rev) leaf-names-of)))
+
+(define (build-macro-alloc-tree-data active-root-nodes acct->direct acct->eff-macro
+                                     acct-end-val total-end-val acct->name leaf-names-of)
   (let ((id-box (list 0)))
-    (map
-     (lambda (m idx)
-       (let* ((mname (macro-name m))
-              (mid (string-append "m-" (number->string idx)))
-              (macro-eff (macro-effective m))
-              (macro-actual (macro-actual-val m))
-              (allowed-fn
-               (lambda (x)
-                 (equal? (hash-ref acct->eff-macro (gncAccountGetGUID x)) mname)))
-              (member-rows
-               (filter-map
-                (lambda (a)
-                  (build-macro-acct-rows
-                   a mid 1 id-box allowed-fn mname macro-eff macro-actual
-                   acct->direct acct-end-val total-end-val acct->name))
-                (macro-assigned-accts m)))
-              (members-tgt-sum (fold + 0.0 (map (cut assoc-ref <> 'targetPct) member-rows)))
-              (any-member-has-target? (any (cut assoc-ref <> 'hasTarget) member-rows))
-              (slack-pct (max 0.0 (- macro-eff members-tgt-sum)))
-              (flex-row
-               (and any-member-has-target?
-                    (> slack-pct 0.01)
-                    (let ((fid (let ((n (car id-box)))
-                                 (set-car! id-box (+ n 1))
-                                 (string-append "r-" (number->string n))))
-                          (sval (* total-end-val (/ slack-pct 100.0))))
-                      `((id . ,fid)
-                        (parentId . ,mid)
-                        (rowType . flexible)
-                        (depth . 1)
-                        (name . ,(G_ "Unassigned Target (Flexible)"))
-                        (fullName . ,(G_ "Unassigned Target (Flexible)"))
-                        (macroName . ,mname)
-                        (isFlex . #t)
-                        (hasTarget . #t)
-                        (targetPct . ,slack-pct)
-                        (targetPctOfMacro . ,(if (> macro-eff 1e-6)
-                                                 (* 100.0 (/ slack-pct macro-eff))
-                                                 0.0))
-                        (targetVal . ,sval)
-                        (actualVal . 0.0)
-                        (actualPct . 0.0)
-                        (actualPctOfMacro . 0.0)
-                        (diffVal . 0.0)
-                        (diffPctPts . 0.0)
-                        (relDiffPct . 0.0)
-                        (children . ())))))
-              (final-children
-               (sort-alloc-tree-rows
-                (if flex-row (cons flex-row member-rows) member-rows))))
-         `((id . ,mid)
-           (parentId . #f)
-           (rowType . macro)
-           (depth . 0)
-           (name . ,mname)
-           (fullName . ,mname)
-           (macroName . ,mname)
-           (assignedCount . ,(length (macro-assigned-accts m)))
-           (explicitTarget . ,(macro-explicit-target m))
-           (accountsSum . ,(macro-accounts-sum m))
-           (accountsHasTarget . ,(macro-accounts-has-target? m))
-           (isFlex . #f)
-           (hasTarget . ,(macro-has-target? m))
-           (targetPct . ,macro-eff)
-           (targetPctOfMacro . 100.0)
-           (targetVal . ,(macro-target-val m))
-           (actualVal . ,macro-actual)
-           (actualPct . ,(macro-actual-pct m))
-           (actualPctOfMacro . 100.0)
-           (diffVal . ,(macro-diff-val m))
-           (diffPctPts . ,(macro-diff-pct-pts m))
-           (relDiffPct . ,(macro-rel-diff-pct m))
-           (children . ,final-children))))
-     active-macro-nodes
-     (iota (length active-macro-nodes)))))
+    (define (build-macro-row m parent-id depth parent-eff parent-actual)
+      (let* ((mname (macro-name m))
+             (mid (string-append "m-" (number->string (let ((k (car id-box)))
+                                                        (set-car! id-box (+ k 1))
+                                                        k))))
+             (macro-eff (macro-effective m))
+             (macro-actual (macro-actual-val m))
+             (active-kids (filter macro-active? (macro-child-nodes m)))
+             (child-macro-rows
+              (map (lambda (c) (build-macro-row c mid (+ depth 1) macro-eff macro-actual))
+                   active-kids))
+             (allowed-fn
+              (lambda (x)
+                (equal? (hash-ref acct->eff-macro (gncAccountGetGUID x)) mname)))
+             (member-rows
+              (filter-map
+               (lambda (a)
+                 (build-macro-acct-rows
+                  a mid (+ depth 1) 1 id-box allowed-fn mname macro-eff macro-actual
+                  acct->direct acct-end-val total-end-val acct->name))
+               (macro-assigned-accts m)))
+             (kids-tgt-sum (fold + 0.0 (map (cut assoc-ref <> 'targetPct) child-macro-rows)))
+             (members-tgt-sum (fold + 0.0 (map (cut assoc-ref <> 'targetPct) member-rows)))
+             (any-member-has-target?
+              (or (any (cut assoc-ref <> 'hasTarget) child-macro-rows)
+                  (any (cut assoc-ref <> 'hasTarget) member-rows)))
+             (slack-pct (max 0.0 (- macro-eff (+ kids-tgt-sum members-tgt-sum))))
+             (flex-row
+              (and any-member-has-target?
+                   (> slack-pct 0.01)
+                   (let ((fid (let ((n (car id-box)))
+                                (set-car! id-box (+ n 1))
+                                (string-append "r-" (number->string n))))
+                         (sval (* total-end-val (/ slack-pct 100.0))))
+                     `((id . ,fid)
+                       (parentId . ,mid)
+                       (rowType . flexible)
+                       (depth . ,(+ depth 1))
+                       (name . ,(G_ "Unassigned Target (Flexible)"))
+                       (fullName . ,(G_ "Unassigned Target (Flexible)"))
+                       (macroName . ,mname)
+                       (leafNames . ())
+                       (isFlex . #t)
+                       (hasTarget . #t)
+                       (targetPct . ,slack-pct)
+                       (targetPctOfMacro . ,(if (> macro-eff 1e-6)
+                                                (* 100.0 (/ slack-pct macro-eff))
+                                                0.0))
+                       (targetVal . ,sval)
+                       (actualVal . 0.0)
+                       (actualPct . 0.0)
+                       (actualPctOfMacro . 0.0)
+                       (diffVal . 0.0)
+                       (diffPctPts . 0.0)
+                       (relDiffPct . 0.0)
+                       (children . ())))))
+             (non-macro-kids
+              (sort-alloc-tree-rows
+               (if flex-row (cons flex-row member-rows) member-rows)))
+             (final-children (append child-macro-rows non-macro-kids))
+             (tgt-of-parent (if (and parent-id (> parent-eff 1e-6))
+                                (* 100.0 (/ macro-eff parent-eff))
+                                100.0))
+             (act-of-parent (if (and parent-id (> (abs parent-actual) 1e-9))
+                                (* 100.0 (/ macro-actual parent-actual))
+                                100.0))
+             (lnames (or (and leaf-names-of (hash-ref leaf-names-of mname))
+                         (list mname))))
+        `((id . ,mid)
+          (parentId . ,parent-id)
+          (rowType . macro)
+          (depth . ,depth)
+          (name . ,mname)
+          (fullName . ,mname)
+          (macroName . ,mname)
+          (leafNames . ,lnames)
+          (isSubMacro . ,(if parent-id #t #f))
+          (isParentMacro . ,(if (pair? child-macro-rows) #t #f))
+          (assignedCount . ,(length (macro-assigned-accts m)))
+          (childMacroCount . ,(length child-macro-rows))
+          (explicitTarget . ,(macro-explicit-target m))
+          (accountsSum . ,(macro-accounts-sum m))
+          (accountsHasTarget . ,(macro-accounts-has-target? m))
+          (isFlex . #f)
+          (hasTarget . ,(macro-has-target? m))
+          (targetPct . ,macro-eff)
+          (targetPctOfMacro . ,tgt-of-parent)
+          (targetVal . ,(macro-target-val m))
+          (actualVal . ,macro-actual)
+          (actualPct . ,(macro-actual-pct m))
+          (actualPctOfMacro . ,act-of-parent)
+          (diffVal . ,(macro-diff-val m))
+          (diffPctPts . ,(macro-diff-pct-pts m))
+          (relDiffPct . ,(macro-rel-diff-pct m))
+          (children . ,final-children))))
+    (map (lambda (m) (build-macro-row m #f 0 100.0 total-end-val))
+         active-root-nodes)))
 
 (define (flatten-alloc-tree-rows nodes)
   (append-map
@@ -1054,50 +1195,69 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
          (effective-target-src (if matched-opt target-src-str "configured"))
          (flat-rows (flatten-alloc-tree-rows macro-tree-data))
          (resolve-row-eff
-          (lambda (row)
-            (let* ((is-macro? (eq? (assoc-ref row 'rowType) 'macro))
-                   (is-flex? (assoc-ref row 'isFlex))
-                   (cfg-has-tgt? (assoc-ref row 'hasTarget))
-                   (cfg-tgt-pct (assoc-ref row 'targetPct))
-                   (cfg-tgt-pct-m (assoc-ref row 'targetPctOfMacro))
-                   (act-val (assoc-ref row 'actualVal))
-                   (act-pct (assoc-ref row 'actualPct))
-                   (mname (assoc-ref row 'macroName)))
-              (if (not matched-opt)
-                  (let* ((tgt-val (assoc-ref row 'targetVal))
-                         (has-rel-base? (and cfg-has-tgt? (not is-flex?) (> (abs tgt-val) 1e-9))))
-                    `((hasTgt . ,cfg-has-tgt?)
-                      (tgtPct . ,cfg-tgt-pct)
-                      (tgtPctM . ,cfg-tgt-pct-m)
-                      (tgtVal . ,tgt-val)
-                      (diffVal . ,(assoc-ref row 'diffVal))
-                      (diffPp . ,(assoc-ref row 'diffPctPts))
-                      (relDiff . ,(assoc-ref row 'relDiffPct))
-                      (hasRelBase . ,has-rel-base?)))
-                  (let* ((wbm (assoc-ref matched-opt 'weightsByMacro))
-                         (macro-tgt (or (assoc-ref wbm mname) 0.0))
-                         (eff-has-tgt? (or is-macro? cfg-has-tgt?))
-                         (eff-tgt-pct-m (cond (is-macro? 100.0)
-                                              (cfg-has-tgt? cfg-tgt-pct-m)
-                                              (else 0.0)))
-                         (eff-tgt-pct (cond (is-macro? macro-tgt)
-                                            (cfg-has-tgt? (* macro-tgt (/ cfg-tgt-pct-m 100.0)))
-                                            (else 0.0)))
-                         (eff-tgt-val (* total-end-val (/ eff-tgt-pct 100.0)))
-                         (eff-diff-val (- act-val eff-tgt-val))
-                         (eff-diff-pp (- act-pct eff-tgt-pct))
-                         (has-rel-base? (and eff-has-tgt? (not is-flex?) (> (abs eff-tgt-val) 1e-9)))
-                         (eff-rel-diff (if has-rel-base?
-                                           (* 100.0 (/ eff-diff-val eff-tgt-val))
-                                           0.0)))
-                    `((hasTgt . ,eff-has-tgt?)
-                      (tgtPct . ,eff-tgt-pct)
-                      (tgtPctM . ,eff-tgt-pct-m)
-                      (tgtVal . ,eff-tgt-val)
-                      (diffVal . ,eff-diff-val)
-                      (diffPp . ,eff-diff-pp)
-                      (relDiff . ,eff-rel-diff)
-                      (hasRelBase . ,has-rel-base?)))))))
+          (let ((tgt-by-id (make-hash-table)))
+            (lambda (row)
+              (let* ((rid (assoc-ref row 'id))
+                     (pid (assoc-ref row 'parentId))
+                     (is-macro? (eq? (assoc-ref row 'rowType) 'macro))
+                     (is-sub-macro? (eq? (assoc-ref row 'isSubMacro) #t))
+                     (is-flex? (assoc-ref row 'isFlex))
+                     (cfg-has-tgt? (assoc-ref row 'hasTarget))
+                     (cfg-tgt-pct (assoc-ref row 'targetPct))
+                     (cfg-tgt-pct-m (assoc-ref row 'targetPctOfMacro))
+                     (act-val (assoc-ref row 'actualVal))
+                     (act-pct (assoc-ref row 'actualPct))
+                     (mname (assoc-ref row 'macroName))
+                     (lnames (or (assoc-ref row 'leafNames) (list mname))))
+                (if (not matched-opt)
+                    (let* ((tgt-val (assoc-ref row 'targetVal))
+                           (has-rel-base? (and cfg-has-tgt? (not is-flex?) (> (abs tgt-val) 1e-9))))
+                      `((hasTgt . ,cfg-has-tgt?)
+                        (tgtPct . ,cfg-tgt-pct)
+                        (tgtPctM . ,cfg-tgt-pct-m)
+                        (tgtVal . ,tgt-val)
+                        (diffVal . ,(assoc-ref row 'diffVal))
+                        (diffPp . ,(assoc-ref row 'diffPctPts))
+                        (relDiff . ,(assoc-ref row 'relDiffPct))
+                        (hasRelBase . ,has-rel-base?)))
+                    (let* ((wbm (assoc-ref matched-opt 'weightsByMacro))
+                           (macro-tgt
+                            (if is-macro?
+                                (fold (lambda (ln acc) (+ acc (or (assoc-ref wbm ln) 0.0)))
+                                      0.0 lnames)
+                                (or (assoc-ref wbm (format #f (G_ "~a (Direct)") mname))
+                                    (assoc-ref wbm mname)
+                                    0.0)))
+                           (parent-tgt (and pid (hash-ref tgt-by-id pid)))
+                           (eff-has-tgt? (or is-macro? cfg-has-tgt?))
+                           (eff-tgt-pct
+                            (cond (is-macro? macro-tgt)
+                                  (cfg-has-tgt? (* macro-tgt (/ cfg-tgt-pct-m 100.0)))
+                                  (else 0.0)))
+                           (eff-tgt-pct-m
+                            (cond ((and is-macro? (not is-sub-macro?)) 100.0)
+                                  (is-sub-macro?
+                                   (if (and parent-tgt (> parent-tgt 1e-6))
+                                       (* 100.0 (/ eff-tgt-pct parent-tgt))
+                                       0.0))
+                                  (cfg-has-tgt? cfg-tgt-pct-m)
+                                  (else 0.0)))
+                           (eff-tgt-val (* total-end-val (/ eff-tgt-pct 100.0)))
+                           (eff-diff-val (- act-val eff-tgt-val))
+                           (eff-diff-pp (- act-pct eff-tgt-pct))
+                           (has-rel-base? (and eff-has-tgt? (not is-flex?) (> (abs eff-tgt-val) 1e-9)))
+                           (eff-rel-diff (if has-rel-base?
+                                             (* 100.0 (/ eff-diff-val eff-tgt-val))
+                                             0.0)))
+                      (when rid (hash-set! tgt-by-id rid eff-tgt-pct))
+                      `((hasTgt . ,eff-has-tgt?)
+                        (tgtPct . ,eff-tgt-pct)
+                        (tgtPctM . ,eff-tgt-pct-m)
+                        (tgtVal . ,eff-tgt-val)
+                        (diffVal . ,eff-diff-val)
+                        (diffPp . ,eff-diff-pp)
+                        (relDiff . ,eff-rel-diff)
+                        (hasRelBase . ,has-rel-base?))))))))
          (oob-macro-count
           (count (lambda (m)
                    (let ((eff (resolve-row-eff m)))
@@ -1114,9 +1274,11 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
               total-allocation
               (fold + 0.0
                     (map (lambda (m)
-                           (or (assoc-ref (assoc-ref matched-opt 'weightsByMacro)
-                                          (assoc-ref m 'macroName))
-                               0.0))
+                           (let ((wbm (assoc-ref matched-opt 'weightsByMacro))
+                                 (lnames (or (assoc-ref m 'leafNames)
+                                             (list (assoc-ref m 'macroName)))))
+                             (fold (lambda (ln acc) (+ acc (or (assoc-ref wbm ln) 0.0)))
+                                   0.0 lnames)))
                          macro-tree-data))))
          (footer-tgt-val (* total-end-val (/ footer-tgt-pct 100.0)))
          (footer-diff-val (- total-end-val footer-tgt-val))
@@ -1128,8 +1290,11 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
           (list->vector
            (map (lambda (row)
                   `((id . ,(assoc-ref row 'id))
+                    (parentId . ,(or (assoc-ref row 'parentId) #f))
                     (macroName . ,(assoc-ref row 'macroName))
+                    (leafNames . ,(list->vector (or (assoc-ref row 'leafNames) '())))
                     (isMacro . ,(if (eq? (assoc-ref row 'rowType) 'macro) #t #f))
+                    (isSubMacro . ,(if (assoc-ref row 'isSubMacro) #t #f))
                     (isFlex . ,(if (assoc-ref row 'isFlex) #t #f))
                     (cfgHasTgt . ,(if (assoc-ref row 'hasTarget) #t #f))
                     (cfgTgtPct . ,(assoc-ref row 'targetPct))
@@ -1148,7 +1313,8 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
             (initialTargetSource . ,effective-target-src)
             (optTargets . ,(list->vector opt-targets))
             (rows . ,rows-payload)
-            (labels . ((macroWord . ,(G_ "macro"))))))
+            (labels . ((macroWord . ,(G_ "macro"))
+                       (parentWord . ,(G_ "parent"))))))
          (table-json-str (gnc:substring-replace
                           (scm->json-string table-payload #:pretty #f)
                           "</" "<\\/"))
@@ -1226,38 +1392,48 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                       (if has-children?
                           "<span class='aa-alloc-caret'>&#9656;</span> "
                           "<span class='aa-alloc-leaf-dot'>&#8226;</span> "))
+                     (is-sub-macro? (eq? (assoc-ref row 'isSubMacro) #t))
+                     (is-root-macro? (and is-macro? (not is-sub-macro?)))
                      (badge-html
-                      (cond
-                       ((and is-macro? (> (assoc-ref row 'assignedCount) 0))
-                        (let* ((cnt (assoc-ref row 'assignedCount))
-                               (exp (assoc-ref row 'explicitTarget))
-                               (flex-only? (and (number? exp)
-                                                (> exp 1e-6)
-                                                (not (assoc-ref row 'accountsHasTarget)))))
-                          (string-append
-                           " <span class='aa-badge aa-badge-macro'>"
-                           (format #f (G_ "~a accts") cnt)
-                           "</span>"
-                           (if flex-only?
+                      (let ((sub-badge
+                             (if is-sub-macro?
+                                 (string-append " <span class='aa-badge aa-badge-macro'>"
+                                                (gnc:html-string-sanitize (G_ "Sub-Macro"))
+                                                "</span>")
+                                 ""))
+                            (acct-badge
+                             (cond
+                              ((and is-macro? (> (assoc-ref row 'assignedCount) 0))
+                               (let* ((cnt (assoc-ref row 'assignedCount))
+                                      (exp (assoc-ref row 'explicitTarget))
+                                      (flex-only? (and (number? exp)
+                                                       (> exp 1e-6)
+                                                       (not (assoc-ref row 'accountsHasTarget)))))
+                                 (string-append
+                                  " <span class='aa-badge aa-badge-macro'>"
+                                  (format #f (G_ "~a accts") cnt)
+                                  "</span>"
+                                  (if flex-only?
+                                      (string-append " <span class='aa-badge aa-badge-flex'>"
+                                                     (gnc:html-string-sanitize (G_ "Flexible"))
+                                                     "</span>")
+                                      ""))))
+                              (is-flex?
                                (string-append " <span class='aa-badge aa-badge-flex'>"
                                               (gnc:html-string-sanitize (G_ "Flexible"))
-                                              "</span>")
-                               ""))))
-                       (is-flex?
-                        (string-append " <span class='aa-badge aa-badge-flex'>"
-                                       (gnc:html-string-sanitize (G_ "Flexible"))
-                                       "</span>"))
-                       (else "")))
+                                              "</span>"))
+                              (else ""))))
+                        (string-append sub-badge acct-badge)))
                      (tgt-pct-html
                       (cond
                        ((not has-tgt?) "—")
-                       (is-macro? (format #f "~,2f%" tgt-pct))
+                       (is-root-macro? (format #f "~,2f%" tgt-pct))
                        (else
                         (string-append
                          (format #f "~,2f%" tgt-pct)
                          " <span class='aa-sub-pct'>("
                          (format #f "~,1f%" tgt-pct-m)
-                         " " (gnc:html-string-sanitize (G_ "macro"))
+                         " " (gnc:html-string-sanitize (if is-sub-macro? (G_ "parent") (G_ "macro")))
                          ")</span>"))))
                      (tgt-val-str
                       (if has-tgt?
@@ -1272,13 +1448,13 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                      (act-pct-html
                       (cond
                        (is-flex? "—")
-                       (is-macro? (format #f "~,2f%" act-pct))
+                       (is-root-macro? (format #f "~,2f%" act-pct))
                        (else
                         (string-append
                          (format #f "~,2f%" act-pct)
                          " <span class='aa-sub-pct'>("
                          (format #f "~,1f%" act-pct-m)
-                         " " (gnc:html-string-sanitize (G_ "macro"))
+                         " " (gnc:html-string-sanitize (if is-sub-macro? (G_ "parent") (G_ "macro")))
                          ")</span>"))))
                      (diff-str
                       (if (and has-tgt? (not is-flex?))
@@ -1461,15 +1637,40 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  var opt = findOptTarget(srcKey);\n"
            "  var wbm = opt ? opt.weightsByMacro : null;\n"
            "  var totalEndVal = D.totalEndVal || 0.0;\n"
+           "  var tgtByRowId = {};\n"
+           "  function sumLeafWeights(lnames, fallbackName) {\n"
+           "    if (!wbm) return 0.0;\n"
+           "    if (lnames && lnames.length) {\n"
+           "      var s = 0.0;\n"
+           "      for (var k = 0; k < lnames.length; k++) if (wbm.hasOwnProperty(lnames[k])) s += wbm[lnames[k]];\n"
+           "      return s;\n"
+           "    }\n"
+           "    return wbm.hasOwnProperty(fallbackName) ? wbm[fallbackName] : 0.0;\n"
+           "  }\n"
            "  for (var i = 0; i < rows.length && D.rows && i < D.rows.length; i++) {\n"
            "    var r = rows[i], rData = D.rows[i];\n"
            "    var effHasTgt = rData.cfgHasTgt, effTgtPct = rData.cfgTgtPct, effTgtPctM = rData.cfgTgtPctM;\n"
+           "    var isRootMacro = rData.isMacro && !rData.isSubMacro;\n"
            "    if (wbm) {\n"
-           "      var mTgt = wbm.hasOwnProperty(rData.macroName) ? wbm[rData.macroName] : 0.0;\n"
-           "      if (rData.isMacro) { effHasTgt = true; effTgtPct = mTgt; effTgtPctM = 100.0; }\n"
-           "      else if (rData.cfgHasTgt) { effHasTgt = true; effTgtPctM = rData.cfgTgtPctM; effTgtPct = mTgt * (effTgtPctM / 100.0); }\n"
-           "      else { effHasTgt = false; effTgtPct = 0.0; effTgtPctM = 0.0; }\n"
+           "      if (rData.isMacro) {\n"
+           "        effHasTgt = true;\n"
+           "        effTgtPct = sumLeafWeights(rData.leafNames, rData.macroName);\n"
+           "        if (isRootMacro) { effTgtPctM = 100.0; }\n"
+           "        else {\n"
+           "          var pTgt = (rData.parentId && tgtByRowId.hasOwnProperty(rData.parentId)) ? tgtByRowId[rData.parentId] : 0.0;\n"
+           "          effTgtPctM = pTgt > 1e-6 ? (100.0 * effTgtPct / pTgt) : 0.0;\n"
+           "        }\n"
+           "      } else if (rData.cfgHasTgt) {\n"
+           "        var dKey = rData.macroName + ' (Direct)';\n"
+           "        var mTgt = wbm.hasOwnProperty(dKey) ? wbm[dKey] : (wbm.hasOwnProperty(rData.macroName) ? wbm[rData.macroName] : 0.0);\n"
+           "        effHasTgt = true;\n"
+           "        effTgtPctM = rData.cfgTgtPctM;\n"
+           "        effTgtPct = mTgt * (effTgtPctM / 100.0);\n"
+           "      } else {\n"
+           "        effHasTgt = false; effTgtPct = 0.0; effTgtPctM = 0.0;\n"
+           "      }\n"
            "    }\n"
+           "    if (rData.id) tgtByRowId[rData.id] = effTgtPct;\n"
            "    var effTgtVal = totalEndVal * (effTgtPct / 100.0);\n"
            "    var effDiffVal = rData.actualVal - effTgtVal;\n"
            "    var effDiffPp = rData.actualPct - effTgtPct;\n"
@@ -1481,11 +1682,12 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "    var tds = r.querySelectorAll('td');\n"
            "    if (tds.length >= 9) {\n"
            "      if (!effHasTgt) tds[1].textContent = '—';\n"
-           "      else if (rData.isMacro) tds[1].textContent = effTgtPct.toFixed(2) + '%';\n"
+           "      else if (isRootMacro) tds[1].textContent = effTgtPct.toFixed(2) + '%';\n"
            "      else {\n"
            "        tds[1].innerHTML = effTgtPct.toFixed(2) + \"% <span class='aa-sub-pct'></span>\";\n"
            "        var subSp = tds[1].querySelector('.aa-sub-pct');\n"
-           "        if (subSp) subSp.textContent = '(' + effTgtPctM.toFixed(1) + '% ' + D.labels.macroWord + ')';\n"
+           "        var subLbl = rData.isSubMacro ? (D.labels.parentWord || D.labels.macroWord) : D.labels.macroWord;\n"
+           "        if (subSp) subSp.textContent = '(' + effTgtPctM.toFixed(1) + '% ' + subLbl + ')';\n"
            "      }\n"
            "      tds[2].textContent = effHasTgt ? fmtCur(effTgtVal) : '—';\n"
            "      var showDiff = (effHasTgt && !rData.isFlex);\n"
@@ -1505,7 +1707,9 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "    var fTgtPct = D.totalAllocation;\n"
            "    if (wbm && D.rows) {\n"
            "      fTgtPct = 0.0;\n"
-           "      for (var i = 0; i < D.rows.length; i++) if (D.rows[i].isMacro && wbm.hasOwnProperty(D.rows[i].macroName)) fTgtPct += wbm[D.rows[i].macroName];\n"
+           "      for (var i = 0; i < D.rows.length; i++) {\n"
+           "        if (D.rows[i].isMacro && !D.rows[i].isSubMacro) fTgtPct += sumLeafWeights(D.rows[i].leafNames, D.rows[i].macroName);\n"
+           "      }\n"
            "    }\n"
            "    var fTgtVal = totalEndVal * (fTgtPct / 100.0), fDiffVal = totalEndVal - fTgtVal, fDiffPp = 100.0 - fTgtPct;\n"
            "    if (ftds.length >= 8) {\n"
@@ -1684,6 +1888,8 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
          (names-vec (assoc-ref opt-result 'names))
          (min-w-vec (assoc-ref opt-result 'minWeights))
          (max-w-vec (assoc-ref opt-result 'maxWeights))
+         (parent-groups-vec (or (assoc-ref opt-result 'allParentGroups) #()))
+         (parent-groups-list (vector->list parent-groups-vec))
          (hidden-macros (parse-hidden-chart-macros hidden-chart-macros-str))
          (payload
           `((reportId . ,(if (integer? report-id) report-id #f))
@@ -1699,8 +1905,10 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                    `((name . ,(list-ref m 0))
                                      (targetPct . ,(or (list-ref m 1) #f))
                                      (optMin . ,(or (list-ref m 2) #f))
-                                     (optMax . ,(or (list-ref m 3) #f))))
+                                     (optMax . ,(or (list-ref m 3) #f))
+                                     (parent . ,(or (list-ref m 4) #f))))
                                  (or macro-specs '()))))
+            (parentGroups . ,parent-groups-vec)
             (names . ,names-vec)
             (numPeriods . ,(assoc-ref opt-result 'numPeriods))
             (periodsPerYear . ,(assoc-ref opt-result 'periodsPerYear))
@@ -1735,7 +1943,9 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                        (weightsLbl . ,(G_ "Weights"))
                        (sumLabel . ,(G_ "Sum Min / Max"))
                        (errRange . ,(G_ "Values must be between 0% and 100%."))
-                       (errMinGtMax . ,(G_ "Min % cannot exceed Max % for a macro class."))
+                       (errMinGtMax . ,(G_ "Min % cannot exceed Max % for a macro class or parent group."))
+                       (errChildMinGtGroupMax . ,(G_ "Children Min % sum exceeds Parent Max %."))
+                       (errChildMaxLtGroupMin . ,(G_ "Children Max % sum is below Parent Min %."))
                        (errSumMin . ,(G_ "Sum of Min % bounds cannot exceed 100%."))
                        (errSumMax . ,(G_ "Sum of Max % bounds must be at least 100%."))
                        (selectedFrontier . ,(G_ "Selected Frontier"))
@@ -1747,23 +1957,90 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
          (title-text (format #f (G_ "~a — Efficient Frontier & Strategies (vs CDI)")
                              report-title))
          (bounds-rows-html
-          (string-concatenate
-           (map
-            (lambda (idx)
-              (let ((mname (vector-ref names-vec idx))
-                    (lo-pct (* 100.0 (vector-ref min-w-vec idx)))
-                    (hi-pct (* 100.0 (vector-ref max-w-vec idx))))
-                (string-append
-                 "<tr>"
-                 "<td class='aa-b-name'>" (gnc:html-string-sanitize mname) "</td>"
-                 "<td class='aa-b-cell'><input type='number' class='aa-bound-input' data-bound='min' data-idx='"
-                 (number->string idx) "' min='0' max='100' step='1' value='"
-                 (format #f "~,1f" lo-pct) "' /></td>"
-                 "<td class='aa-b-cell'><input type='number' class='aa-bound-input' data-bound='max' data-idx='"
-                 (number->string idx) "' min='0' max='100' step='1' value='"
-                 (format #f "~,1f" hi-pct) "' /></td>"
-                 "</tr>\n")))
-            (iota (vector-length names-vec)))))
+          (let* ((name->idx (make-hash-table))
+                 (spec-parent (make-hash-table))
+                 (gname->pair (make-hash-table))
+                 (emitted-leaf (make-hash-table))
+                 (emitted-grp (make-hash-table))
+                 (out '()))
+            (do ((i 0 (1+ i))) ((>= i (vector-length names-vec)))
+              (hash-set! name->idx (vector-ref names-vec i) i))
+            (for-each (lambda (ms)
+                        (hash-set! spec-parent (list-ref ms 0) (list-ref ms 4)))
+                      (or macro-specs '()))
+            (for-each (lambda (g gi)
+                        (hash-set! gname->pair (assoc-ref g 'name) (cons gi g)))
+                      parent-groups-list
+                      (iota (length parent-groups-list)))
+            (define (emit-leaf idx depth)
+              (unless (hash-ref emitted-leaf idx)
+                (hash-set! emitted-leaf idx #t)
+                (let* ((mname (vector-ref names-vec idx))
+                       (lo-pct (* 100.0 (vector-ref min-w-vec idx)))
+                       (hi-pct (* 100.0 (vector-ref max-w-vec idx)))
+                       (pad-px (+ 4 (* depth 16))))
+                  (set! out
+                    (cons
+                     (string-append
+                      "<tr>"
+                      "<td class='aa-b-name' style='padding-left:" (number->string pad-px) "px;'>"
+                      (if (> depth 0) "&#8627; " "")
+                      (gnc:html-string-sanitize mname) "</td>"
+                      "<td class='aa-b-cell'><input type='number' class='aa-bound-input' data-bound='min' data-idx='"
+                      (number->string idx) "' min='0' max='100' step='1' value='"
+                      (format #f "~,1f" lo-pct) "' /></td>"
+                      "<td class='aa-b-cell'><input type='number' class='aa-bound-input' data-bound='max' data-idx='"
+                      (number->string idx) "' min='0' max='100' step='1' value='"
+                      (format #f "~,1f" hi-pct) "' /></td>"
+                      "</tr>\n")
+                     out)))))
+            (define (emit-group g gi depth)
+              (unless (hash-ref emitted-grp gi)
+                (hash-set! emitted-grp gi #t)
+                (let* ((gname (assoc-ref g 'name))
+                       (ex-min (assoc-ref g 'explicitMin))
+                       (ex-max (assoc-ref g 'explicitMax))
+                       (min-str (if (number? ex-min) (format #f "~,1f" ex-min) ""))
+                       (max-str (if (number? ex-max) (format #f "~,1f" ex-max) ""))
+                       (pad-px (+ 4 (* depth 16)))
+                       (child-groups
+                        (filter (lambda (gp) (equal? (assoc-ref (cdr gp) 'parent) gname))
+                                (map cons (iota (length parent-groups-list)) parent-groups-list)))
+                       (g-indices (vector->list (assoc-ref g 'indices)))
+                       (direct-leaves
+                        (filter (lambda (li)
+                                  (let ((lname (vector-ref names-vec li)))
+                                    (or (equal? (hash-ref spec-parent lname) gname)
+                                        (equal? lname (format #f (G_ "~a (Direct)") gname)))))
+                                g-indices)))
+                  (set! out
+                    (cons
+                     (string-append
+                      "<tr class='aa-b-group'>"
+                      "<td class='aa-b-name' style='padding-left:" (number->string pad-px) "px;'>"
+                      (if (> depth 0) "&#8627; " "")
+                      (gnc:html-string-sanitize gname)
+                      " <span class='aa-badge aa-badge-macro'>" (gnc:html-string-sanitize (G_ "Group")) "</span></td>"
+                      "<td class='aa-b-cell'><input type='number' class='aa-bound-input aa-gbound-input' data-group-bound='min' data-gidx='"
+                      (number->string gi) "' min='0' max='100' step='1' placeholder='—' value='"
+                      min-str "' /></td>"
+                      "<td class='aa-b-cell'><input type='number' class='aa-bound-input aa-gbound-input' data-group-bound='max' data-gidx='"
+                      (number->string gi) "' min='0' max='100' step='1' placeholder='—' value='"
+                      max-str "' /></td>"
+                      "</tr>\n")
+                     out))
+                  (for-each (lambda (cgp) (emit-group (cdr cgp) (car cgp) (+ depth 1))) child-groups)
+                  (for-each (lambda (li) (emit-leaf li (+ depth 1))) direct-leaves)
+                  (for-each (lambda (li) (emit-leaf li (+ depth 1))) g-indices))))
+            (for-each (lambda (g gi)
+                        (let ((pname (assoc-ref g 'parent)))
+                          (when (or (not pname) (not (hash-ref gname->pair pname)))
+                            (emit-group g gi 0))))
+                      parent-groups-list
+                      (iota (length parent-groups-list)))
+            (do ((i 0 (1+ i))) ((>= i (vector-length names-vec)))
+              (emit-leaf i 0))
+            (string-concatenate (reverse out))))
          (chart-vis-items-html
           (string-concatenate
            (map
@@ -1861,46 +2138,113 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  }\n"
            "  return out;\n"
            "}\n"
+           "function projectTreeSimplex(v, lo, hi, groups) {\n"
+           "  var grps = groups || [], k = v.length;\n"
+           "  if (!grps.length || k <= 0) return projectCappedSimplex(v, lo, hi);\n"
+           "  function maxViol(w) {\n"
+           "    var vs = 0.0, vb = 0.0;\n"
+           "    for (var i = 0; i < k; i++) { vs += w[i]; vb = Math.max(vb, lo[i] - w[i], w[i] - hi[i]); }\n"
+           "    var vm = Math.max(Math.abs(vs - 1.0), vb);\n"
+           "    for (var gi = 0; gi < grps.length; gi++) {\n"
+           "      var g = grps[gi], gs = 0.0;\n"
+           "      for (var p = 0; p < g.indices.length; p++) gs += w[g.indices[p]];\n"
+           "      vm = Math.max(vm, g.minWeight - gs, gs - g.maxWeight);\n"
+           "    }\n"
+           "    return vm;\n"
+           "  }\n"
+           "  function projSlab(y, idxs, gLo, gHi) {\n"
+           "    var out = y.slice(0), gs = 0.0, m = idxs.length;\n"
+           "    for (var p = 0; p < m; p++) gs += y[idxs[p]];\n"
+           "    if (m > 0 && (gs < gLo || gs > gHi)) {\n"
+           "      var delta = (clampVal(gs, gLo, gHi) - gs) / m;\n"
+           "      for (var p = 0; p < m; p++) out[idxs[p]] += delta;\n"
+           "    }\n"
+           "    return out;\n"
+           "  }\n"
+           "  var p0 = new Array(k), pgs = new Array(grps.length), x = v.slice(0);\n"
+           "  for (var i = 0; i < k; i++) p0[i] = 0.0;\n"
+           "  for (var gi = 0; gi < grps.length; gi++) { pgs[gi] = new Array(k); for (var i = 0; i < k; i++) pgs[gi][i] = 0.0; }\n"
+           "  var bestX = projectCappedSimplex(v, lo, hi), bestV = 1e30;\n"
+           "  for (var cyc = 0; cyc < 150; cyc++) {\n"
+           "    var xPrev = x.slice(0);\n"
+           "    var y0 = vecAddScaled(x, 1.0, p0);\n"
+           "    var x0 = projectCappedSimplex(y0, lo, hi);\n"
+           "    p0 = vecAddScaled(y0, -1.0, x0);\n"
+           "    x = x0;\n"
+           "    for (var gi = 0; gi < grps.length; gi++) {\n"
+           "      var g = grps[gi], yg = vecAddScaled(x, 1.0, pgs[gi]);\n"
+           "      var xg = projSlab(yg, g.indices, g.minWeight, g.maxWeight);\n"
+           "      pgs[gi] = vecAddScaled(yg, -1.0, xg);\n"
+           "      x = xg;\n"
+           "    }\n"
+           "    var c0 = projectCappedSimplex(x, lo, hi);\n"
+           "    var vx = maxViol(x), vc0 = maxViol(c0), ch = vc0 <= vx + 1e-10 ? c0 : x, vl = Math.min(vx, vc0);\n"
+           "    if (vl < bestV) { bestV = vl; bestX = ch; }\n"
+           "    if (vl < 1e-8 && vecLinfDiff(x, xPrev) < 1e-9) break;\n"
+           "  }\n"
+           "  return bestX;\n"
+           "}\n"
+           "function buildGroupState(w, grps) {\n"
+           "  var k = w.length, list = grps || [], mG = list.length;\n"
+           "  var gLo = new Array(mG), gHi = new Array(mG), gSum = new Array(mG), memOf = new Array(k);\n"
+           "  for (var i = 0; i < k; i++) memOf[i] = [];\n"
+           "  for (var gi = 0; gi < mG; gi++) {\n"
+           "    var g = list[gi], s = 0.0;\n"
+           "    gLo[gi] = g.minWeight; gHi[gi] = g.maxWeight;\n"
+           "    for (var p = 0; p < g.indices.length; p++) { var idx = g.indices[p]; s += w[idx]; memOf[idx].push(gi); }\n"
+           "    gSum[gi] = s;\n"
+           "  }\n"
+           "  return { mG: mG, gLo: gLo, gHi: gHi, gSum: gSum, memOf: memOf };\n"
+           "}\n"
+           "function pairTransferCap(i, j, dBox, gs) {\n"
+           "  if (!gs || gs.mG === 0) return dBox;\n"
+           "  var cap = dBox, gi = gs.memOf[i], gj = gs.memOf[j];\n"
+           "  for (var p = 0; p < gi.length; p++) { var g = gi[p]; if (gj.indexOf(g) < 0) cap = Math.min(cap, gs.gHi[g] - gs.gSum[g]); }\n"
+           "  for (var p = 0; p < gj.length; p++) { var g = gj[p]; if (gi.indexOf(g) < 0) cap = Math.min(cap, gs.gSum[g] - gs.gLo[g]); }\n"
+           "  return Math.max(0.0, cap);\n"
+           "}\n"
+           "function applyPairGroupDelta(i, j, d, gs) {\n"
+           "  if (!gs || gs.mG === 0) return;\n"
+           "  var gi = gs.memOf[i], gj = gs.memOf[j];\n"
+           "  for (var p = 0; p < gi.length; p++) { var g = gi[p]; if (gj.indexOf(g) < 0) gs.gSum[g] += d; }\n"
+           "  for (var p = 0; p < gj.length; p++) { var g = gj[p]; if (gi.indexOf(g) < 0) gs.gSum[g] -= d; }\n"
+           "}\n"
            "function uniformW(k) { var w = new Array(k); for (var i = 0; i < k; i++) w[i] = 1.0 / k; return w; }\n"
            "function covDiagMin(m) { var mn = null; for (var i = 0; i < m.length; i++) { var d = Math.max(1e-12, m[i][i]); if (mn === null || d < mn) mn = d; } return Math.max(1e-12, mn || 1e-12); }\n"
-           "function pgdMin(objGrad, w0, lo, hi, maxIters, initStep, maxStepOpt) {\n"
-           "  var w = projectCappedSimplex(w0, lo, hi), step = initStep, maxS = maxStepOpt || (initStep * 64.0);\n"
-           "  for (var it = 0; it < maxIters; it++) {\n"
-           "    var res = objGrad(w), f = res.f, grad = res.grad;\n"
-           "    if (vecL2(grad) < 1e-15) break;\n"
-           "    var alpha = step, accepted = false;\n"
-           "    for (var bt = 0; bt < 35; bt++) {\n"
-           "      var cand = projectCappedSimplex(vecAddScaled(w, -alpha, grad), lo, hi);\n"
-           "      var fc = objGrad(cand).f;\n"
-           "      var lin = 1e-4 * vecDot(grad, vecAddScaled(cand, -1.0, w));\n"
-           "      if (fc - f <= lin || fc - f < -1e-15) {\n"
-           "        var diff = vecLinfDiff(cand, w);\n"
-           "        w = cand; accepted = true;\n"
-           "        if (diff < 1e-10) return w;\n"
-           "        step = Math.min(maxS, alpha * 1.5);\n"
-           "        break;\n"
-           "      }\n"
-           "      alpha *= 0.5;\n"
+           "function maximizeLinearBox(mu, lo, hi, grps) {\n"
+           "  var k = mu.length;\n"
+           "  if (!grps || !grps.length) {\n"
+           "    var w = new Array(k), rem = 1.0, idxs = new Array(k);\n"
+           "    for (var i = 0; i < k; i++) { w[i] = lo[i]; rem -= lo[i]; idxs[i] = i; }\n"
+           "    idxs.sort(function(a, b) { return mu[b] - mu[a]; });\n"
+           "    rem = Math.max(0.0, rem);\n"
+           "    for (var m = 0; m < k && rem > 1e-15; m++) {\n"
+           "      var idx = idxs[m], cap = Math.max(0.0, hi[idx] - w[idx]), add = Math.min(rem, cap);\n"
+           "      w[idx] += add; rem -= add;\n"
            "    }\n"
-           "    if (!accepted) break;\n"
+           "    return projectCappedSimplex(w, lo, hi);\n"
            "  }\n"
-           "  return w;\n"
-           "}\n"
-           "function maximizeLinearBox(mu, lo, hi) {\n"
-           "  var k = mu.length, w = new Array(k), rem = 1.0, idxs = new Array(k);\n"
-           "  for (var i = 0; i < k; i++) { w[i] = lo[i]; rem -= lo[i]; idxs[i] = i; }\n"
-           "  idxs.sort(function(a, b) { return mu[b] - mu[a]; });\n"
-           "  rem = Math.max(0.0, rem);\n"
-           "  for (var m = 0; m < k && rem > 1e-15; m++) {\n"
-           "    var idx = idxs[m], cap = Math.max(0.0, hi[idx] - w[idx]), add = Math.min(rem, cap);\n"
-           "    w[idx] += add; rem -= add;\n"
+           "  var w = projectTreeSimplex(uniformW(k), lo, hi, grps), gs = buildGroupState(w, grps);\n"
+           "  for (var it = 0; it < 20 * k * k; it++) {\n"
+           "    var bi = -1, bj = -1, bd = 0.0, bgain = 1e-13;\n"
+           "    for (var i = 0; i < k; i++) {\n"
+           "      var hiR = hi[i] - w[i]; if (hiR <= 1e-12) continue;\n"
+           "      for (var j = 0; j < k; j++) {\n"
+           "        if (i === j || mu[i] - mu[j] <= 1e-12) continue;\n"
+           "        var d = pairTransferCap(i, j, Math.min(hiR, w[j] - lo[j]), gs);\n"
+           "        var g = d * (mu[i] - mu[j]);\n"
+           "        if (d > 1e-12 && g > bgain) { bgain = g; bi = i; bj = j; bd = d; }\n"
+           "      }\n"
+           "    }\n"
+           "    if (bi < 0) break;\n"
+           "    w[bi] += bd; w[bj] -= bd; applyPairGroupDelta(bi, bj, bd, gs);\n"
            "  }\n"
-           "  return projectCappedSimplex(w, lo, hi);\n"
+           "  return projectTreeSimplex(w, lo, hi, grps);\n"
            "}\n"
-           "function smoMinimizeQP(mu, covRaw, gamma, lo, hi) {\n"
-           "  var cov = regularizeCov(covRaw), k = cov.length;\n"
+           "function smoMinimizeQP(mu, covRaw, gamma, lo, hi, grps) {\n"
+           "  var cov = regularizeCov(covRaw), k = cov.length, hasGrps = !!(grps && grps.length);\n"
            "  if (k <= 1) return uniformW(k);\n"
-           "  var w = projectCappedSimplex(uniformW(k), lo, hi), g = new Array(k);\n"
+           "  var w = projectTreeSimplex(uniformW(k), lo, hi, grps), gs = buildGroupState(w, grps), g = new Array(k);\n"
            "  function refreshGrad() {\n"
            "    var sw = matVecMul(cov, w);\n"
            "    for (var i = 0; i < k; i++) g[i] = sw[i] - gamma * mu[i];\n"
@@ -1909,29 +2253,47 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  refreshGrad();\n"
            "  for (var it = 0; it < 3000; it++) {\n"
            "    if (it > 0 && (it % 250) === 0) refreshGrad();\n"
-           "    var bi = -1, bj = -1, minG = 1e30, maxG = -1e30;\n"
-           "    for (var i = 0; i < k; i++) {\n"
-           "      if (w[i] < hi[i] - 1e-12 && g[i] < minG) { minG = g[i]; bi = i; }\n"
-           "      if (w[i] > lo[i] + 1e-12 && g[i] > maxG) { maxG = g[i]; bj = i; }\n"
+           "    if (!hasGrps) {\n"
+           "      var bi = -1, bj = -1, minG = 1e30, maxG = -1e30;\n"
+           "      for (var i = 0; i < k; i++) {\n"
+           "        if (w[i] < hi[i] - 1e-12 && g[i] < minG) { minG = g[i]; bi = i; }\n"
+           "        if (w[i] > lo[i] + 1e-12 && g[i] > maxG) { maxG = g[i]; bj = i; }\n"
+           "      }\n"
+           "      if (bi < 0 || bj < 0 || bi === bj || (maxG - minG) <= tol) break;\n"
+           "      var denom = Math.max(1e-18, cov[bi][bi] + cov[bj][bj] - 2.0 * cov[bi][bj]);\n"
+           "      var dMax = Math.min(hi[bi] - w[bi], w[bj] - lo[bj]);\n"
+           "      var d = clampVal((maxG - minG) / denom, 0.0, dMax);\n"
+           "      if (d <= 1e-15) break;\n"
+           "      w[bi] += d; w[bj] -= d;\n"
+           "      for (var m = 0; m < k; m++) g[m] += d * (cov[m][bi] - cov[m][bj]);\n"
+           "    } else {\n"
+           "      var bi = -1, bj = -1, bd = 0.0, bgain = 0.0;\n"
+           "      for (var i = 0; i < k; i++) {\n"
+           "        var hiR = hi[i] - w[i]; if (hiR <= 1e-12) continue;\n"
+           "        for (var j = 0; j < k; j++) {\n"
+           "          var gd = g[j] - g[i]; if (i === j || gd <= tol) continue;\n"
+           "          var dMax = pairTransferCap(i, j, Math.min(hiR, w[j] - lo[j]), gs);\n"
+           "          if (dMax <= 1e-12) continue;\n"
+           "          var denom = Math.max(1e-18, cov[i][i] + cov[j][j] - 2.0 * cov[i][j]);\n"
+           "          var d = clampVal(gd / denom, 0.0, dMax), gain = d * gd - 0.5 * d * d * denom;\n"
+           "          if (d > 1e-15 && gain > bgain) { bgain = gain; bi = i; bj = j; bd = d; }\n"
+           "        }\n"
+           "      }\n"
+           "      if (bi < 0 || bd <= 1e-15) break;\n"
+           "      w[bi] += bd; w[bj] -= bd; applyPairGroupDelta(bi, bj, bd, gs);\n"
+           "      for (var m = 0; m < k; m++) g[m] += bd * (cov[m][bi] - cov[m][bj]);\n"
            "    }\n"
-           "    if (bi < 0 || bj < 0 || bi === bj || (maxG - minG) <= tol) break;\n"
-           "    var denom = Math.max(1e-18, cov[bi][bi] + cov[bj][bj] - 2.0 * cov[bi][bj]);\n"
-           "    var dMax = Math.min(hi[bi] - w[bi], w[bj] - lo[bj]);\n"
-           "    var d = clampVal((maxG - minG) / denom, 0.0, dMax);\n"
-           "    if (d <= 1e-15) break;\n"
-           "    w[bi] += d; w[bj] -= d;\n"
-           "    for (var m = 0; m < k; m++) g[m] += d * (cov[m][bi] - cov[m][bj]);\n"
            "  }\n"
-           "  return projectCappedSimplex(w, lo, hi);\n"
+           "  return projectTreeSimplex(w, lo, hi, grps);\n"
            "}\n"
-           "function optMinVariance(covRaw, lo, hi) {\n"
+           "function optMinVariance(covRaw, lo, hi, grps) {\n"
            "  var k = covRaw.length, z = new Array(k); for (var i = 0; i < k; i++) z[i] = 0.0;\n"
-           "  return smoMinimizeQP(z, covRaw, 0.0, lo, hi);\n"
+           "  return smoMinimizeQP(z, covRaw, 0.0, lo, hi, grps);\n"
            "}\n"
-           "function optGamma(mu, covRaw, gamma, lo, hi) {\n"
-           "  return smoMinimizeQP(mu, covRaw, gamma, lo, hi);\n"
+           "function optGamma(mu, covRaw, gamma, lo, hi, grps) {\n"
+           "  return smoMinimizeQP(mu, covRaw, gamma, lo, hi, grps);\n"
            "}\n"
-           "function optRatioMax(a, covRaw, lo, hi) {\n"
+           "function optRatioMax(a, covRaw, lo, hi, grps) {\n"
            "  var cov = regularizeCov(covRaw), k = cov.length;\n"
            "  function evalR(w) { return vecDot(a, w) / Math.sqrt(Math.max(1e-18, quadForm(cov, w))); }\n"
            "  function negGrad(w) {\n"
@@ -1941,14 +2303,14 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "    return { f: -e / s, grad: g };\n"
            "  }\n"
            "  function runFrom(w0) {\n"
-           "    var w = projectCappedSimplex(w0, lo, hi), alpha = 0.5;\n"
+           "    var w = projectTreeSimplex(w0, lo, hi, grps), alpha = 0.5;\n"
            "    for (var it = 0; it < 800; it++) {\n"
            "      var res = negGrad(w), f = res.f, grad = res.grad, gn = vecL2(grad);\n"
            "      if (gn < 1e-15) break;\n"
            "      var dir = new Array(k); for (var i = 0; i < k; i++) dir[i] = grad[i] / gn;\n"
            "      var aStep = alpha, accepted = false;\n"
            "      for (var bt = 0; bt < 35; bt++) {\n"
-           "        var cand = projectCappedSimplex(vecAddScaled(w, -aStep, dir), lo, hi);\n"
+           "        var cand = projectTreeSimplex(vecAddScaled(w, -aStep, dir), lo, hi, grps);\n"
            "        var fc = negGrad(cand).f;\n"
            "        if (fc < f - 1e-15 || fc - f <= 1e-5 * vecDot(grad, vecAddScaled(cand, -1.0, w))) {\n"
            "          var diff = vecLinfDiff(cand, w); w = cand; accepted = true;\n"
@@ -1961,10 +2323,10 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "    }\n"
            "    return w;\n"
            "  }\n"
-           "  var wMV = optMinVariance(cov, lo, hi), mx = Math.max(1e-12, vecL2(a)), sc = new Array(k);\n"
+           "  var wMV = optMinVariance(cov, lo, hi, grps), mx = Math.max(1e-12, vecL2(a)), sc = new Array(k);\n"
            "  for (var i = 0; i < k; i++) sc[i] = 1000.0 * a[i] / mx;\n"
-           "  var cands = [projectCappedSimplex(sc, lo, hi), projectCappedSimplex(uniformW(k), lo, hi), wMV];\n"
-           "  for (var i = 0; i < k; i++) { var u = new Array(k); for (var j = 0; j < k; j++) u[j] = (i === j) ? 1000.0 : 0.0; cands.push(projectCappedSimplex(u, lo, hi)); }\n"
+           "  var cands = [projectTreeSimplex(sc, lo, hi, grps), projectTreeSimplex(uniformW(k), lo, hi, grps), wMV];\n"
+           "  for (var i = 0; i < k; i++) { var u = new Array(k); for (var j = 0; j < k; j++) u[j] = (i === j) ? 1000.0 : 0.0; cands.push(projectTreeSimplex(u, lo, hi, grps)); }\n"
            "  var pos = []; for (var i = 0; i < cands.length; i++) if (vecDot(a, cands[i]) > 1e-12) pos.push(cands[i]);\n"
            "  var starts = pos.length ? pos : cands, best = cands[0], bestR = evalR(best);\n"
            "  var allCands = cands.slice(0);\n"
@@ -1972,12 +2334,12 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  for (var i = 0; i < allCands.length; i++) { var r = evalR(allCands[i]); if (r > bestR) { bestR = r; best = allCands[i]; } }\n"
            "  return best;\n"
            "}\n"
-           "function optMaxSharpe(mu, rf, covRaw, lo, hi) {\n"
+           "function optMaxSharpe(mu, rf, covRaw, lo, hi, grps) {\n"
            "  var cov = regularizeCov(covRaw), k = cov.length;\n"
            "  if (k <= 1) return uniformW(k);\n"
            "  var exc = new Array(k); for (var i = 0; i < k; i++) exc[i] = mu[i] - rf;\n"
-           "  var wRatio = optRatioMax(exc, cov, lo, hi);\n"
-           "  var wMaxRet = maximizeLinearBox(mu, lo, hi);\n"
+           "  var wRatio = optRatioMax(exc, cov, lo, hi, grps);\n"
+           "  var wMaxRet = maximizeLinearBox(mu, lo, hi, grps);\n"
            "  function evalSh(w) { return (vecDot(w, mu) - rf) / Math.sqrt(Math.max(1e-18, quadForm(cov, w))); }\n"
            "  if (vecDot(wMaxRet, mu) - rf <= 1e-12) return wRatio;\n"
            "  var eRat = vecDot(wRatio, mu) - rf;\n"
@@ -1985,7 +2347,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  for (var it = 0; it < 25; it++) {\n"
            "    var e = vecDot(w, mu) - rf, v = Math.max(1e-18, quadForm(cov, w));\n"
            "    if (e <= 1e-12) break;\n"
-           "    var wNext = smoMinimizeQP(mu, cov, v / e, lo, hi);\n"
+           "    var wNext = smoMinimizeQP(mu, cov, v / e, lo, hi, grps);\n"
            "    if (vecLinfDiff(wNext, w) < 1e-10) { w = wNext; break; }\n"
            "    w = wNext;\n"
            "  }\n"
@@ -1994,12 +2356,12 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  if (evalSh(w) > evalSh(best)) best = w;\n"
            "  return best;\n"
            "}\n"
-           "function optMaxDiv(covRaw, lo, hi) {\n"
+           "function optMaxDiv(covRaw, lo, hi, grps) {\n"
            "  var cov = regularizeCov(covRaw), k = cov.length, vols = new Array(k);\n"
            "  for (var i = 0; i < k; i++) vols[i] = Math.sqrt(Math.max(1e-14, cov[i][i]));\n"
-           "  return optRatioMax(vols, cov, lo, hi);\n"
+           "  return optRatioMax(vols, cov, lo, hi, grps);\n"
            "}\n"
-           "function optRiskParity(covRaw, lo, hi) {\n"
+           "function optRiskParity(covRaw, lo, hi, grps) {\n"
            "  var cov = regularizeCov(covRaw), k = cov.length, trc = 1.0 / k;\n"
            "  var y = new Array(k), initY = 1.0 / Math.sqrt(Math.max(1e-12, matTrace(cov)));\n"
            "  for (var i = 0; i < k; i++) y[i] = initY;\n"
@@ -2016,7 +2378,13 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  var ysum = 0.0; for (var i = 0; i < k; i++) ysum += y[i];\n"
            "  var wErc = new Array(k), inB = true;\n"
            "  for (var i = 0; i < k; i++) { wErc[i] = y[i] / ysum; if (wErc[i] < lo[i] - 1e-9 || wErc[i] > hi[i] + 1e-9) inB = false; }\n"
-           "  if (inB) return projectCappedSimplex(wErc, lo, hi);\n"
+           "  if (inB && grps && grps.length) {\n"
+           "    for (var gi = 0; gi < grps.length; gi++) {\n"
+           "      var gs = 0.0; for (var p = 0; p < grps[gi].indices.length; p++) gs += wErc[grps[gi].indices[p]];\n"
+           "      if (gs < grps[gi].minWeight - 1e-9 || gs > grps[gi].maxWeight + 1e-9) { inB = false; break; }\n"
+           "    }\n"
+           "  }\n"
+           "  if (inB) return projectTreeSimplex(wErc, lo, hi, grps);\n"
            "  function rcGrad(w) {\n"
            "    var sw = matVecMul(cov, w), v = Math.max(1e-18, vecDot(w, sw)), rcD = new Array(k), obj = 0.0, sRW = 0.0;\n"
            "    for (var i = 0; i < k; i++) { var wgi = w[i] * sw[i], ri = wgi / v - trc; rcD[i] = ri; obj += ri * ri; sRW += ri * wgi; }\n"
@@ -2028,14 +2396,14 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "    }\n"
            "    return { f: obj, grad: grad };\n"
            "  }\n"
-           "  var w = projectCappedSimplex(wErc, lo, hi), alpha = 0.25;\n"
+           "  var w = projectTreeSimplex(wErc, lo, hi, grps), alpha = 0.25;\n"
            "  for (var it = 0; it < 500; it++) {\n"
            "    var res = rcGrad(w), f = res.f, grad = res.grad, gn = vecL2(grad);\n"
            "    if (gn < 1e-15) break;\n"
            "    var dir = new Array(k); for (var i = 0; i < k; i++) dir[i] = grad[i] / gn;\n"
            "    var aStep = alpha, accepted = false;\n"
            "    for (var bt = 0; bt < 35; bt++) {\n"
-           "      var cand = projectCappedSimplex(vecAddScaled(w, -aStep, dir), lo, hi);\n"
+           "      var cand = projectTreeSimplex(vecAddScaled(w, -aStep, dir), lo, hi, grps);\n"
            "      var fc = rcGrad(cand).f;\n"
            "      if (fc < f - 1e-15 || fc - f <= 1e-5 * vecDot(grad, vecAddScaled(cand, -1.0, w))) {\n"
            "        var diff = vecLinfDiff(cand, w); w = cand; accepted = true;\n"
@@ -2048,7 +2416,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  }\n"
            "  return w;\n"
            "}\n"
-           "function optHRP(covRaw, lo, hi) {\n"
+           "function optHRP(covRaw, lo, hi, grps) {\n"
            "  var cov = regularizeCov(covRaw), k = cov.length;\n"
            "  if (k <= 1) return k <= 0 ? [] : [1.0];\n"
            "  var sd = new Array(k);\n"
@@ -2122,7 +2490,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "    bisect(right, budget - wL);\n"
            "  }\n"
            "  bisect(quasiDiag(totalNodes - 1), 1.0);\n"
-           "  return weights;\n"
+           "  return (grps && grps.length) ? projectTreeSimplex(weights, lo, hi, grps) : weights;\n"
            "}\n"
            "function metricsFor(w, mu, rfP, cov, P) {\n"
            "  var annRet = P * vecDot(w, mu), rfAnn = P * rfP, sw = matVecMul(cov, w);\n"
@@ -2136,22 +2504,22 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  var divRatio = annVol > 1e-9 ? wSig / annVol : 1.0;\n"
            "  return { weights: w, riskContrib: rc, annReturn: annRet, annVol: annVol, sharpe: sharpe, divRatio: divRatio };\n"
            "}\n"
-           "function computeFrontierJS(mu, covRaw, lo, hi, P, rfP, wSharpeOpt) {\n"
+           "function computeFrontierJS(mu, covRaw, lo, hi, P, rfP, wSharpeOpt, grps) {\n"
            "  var cov = regularizeCov(covRaw);\n"
-           "  var wMin = optMinVariance(cov, lo, hi), mMin = metricsFor(wMin, mu, rfP, cov, P);\n"
-           "  var wMax = maximizeLinearBox(mu, lo, hi), mMax = metricsFor(wMax, mu, rfP, cov, P);\n"
+           "  var wMin = optMinVariance(cov, lo, hi, grps), mMin = metricsFor(wMin, mu, rfP, cov, P);\n"
+           "  var wMax = maximizeLinearBox(mu, lo, hi, grps), mMax = metricsFor(wMax, mu, rfP, cov, P);\n"
            "  var spread = vecDot(wMax, mu) - vecDot(wMin, mu);\n"
            "  if (spread <= 1e-10) return [{ annVol: mMin.annVol, annReturn: mMin.annReturn, sharpe: mMin.sharpe, weights: mMin.weights }];\n"
            "  var varMin = Math.max(1e-14, quadForm(cov, wMin)), varMax = Math.max(varMin, quadForm(cov, wMax));\n"
            "  var gLo = 0.01 * varMin / spread, gHi = 50.0 * Math.max(varMax, 10.0 * varMin) / spread;\n"
            "  var numGrid = 24, logR = gLo > 0.0 ? Math.log(gHi / gLo) : 0.0;\n"
-           "  var wSh = wSharpeOpt || optMaxSharpe(mu, rfP, cov, lo, hi), mSh = metricsFor(wSh, mu, rfP, cov, P);\n"
+           "  var wSh = wSharpeOpt || optMaxSharpe(mu, rfP, cov, lo, hi, grps), mSh = metricsFor(wSh, mu, rfP, cov, P);\n"
            "  var shExc = vecDot(wSh, mu) - rfP;\n"
            "  var plist = [{ g: 0.0, keep: true, m: mMin }];\n"
            "  if (shExc > 1e-12) plist.push({ g: Math.max(1e-18, quadForm(cov, wSh)) / shExc, keep: true, m: mSh });\n"
            "  for (var k = 0; k < numGrid; k++) {\n"
            "    var gk = gLo * Math.exp(logR * (k / (numGrid - 1)));\n"
-           "    plist.push({ g: gk, keep: false, m: metricsFor(smoMinimizeQP(mu, cov, gk, lo, hi), mu, rfP, cov, P) });\n"
+           "    plist.push({ g: gk, keep: false, m: metricsFor(smoMinimizeQP(mu, cov, gk, lo, hi, grps), mu, rfP, cov, P) });\n"
            "  }\n"
            "  plist.sort(function(a, b) { return a.g - b.g; });\n"
            "  plist.push({ g: null, keep: true, m: mMax });\n"
@@ -2171,7 +2539,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "      if (gMid !== null && gap > bestGap) { bestGap = gap; bestPos = i; bestG = gMid; }\n"
            "    }\n"
            "    if (bestG === null || bestGap <= 0.035) break;\n"
-           "    var nEntry = { g: bestG, keep: false, m: metricsFor(smoMinimizeQP(mu, cov, bestG, lo, hi), mu, rfP, cov, P) };\n"
+           "    var nEntry = { g: bestG, keep: false, m: metricsFor(smoMinimizeQP(mu, cov, bestG, lo, hi, grps), mu, rfP, cov, P) };\n"
            "    plist.splice(bestPos + 1, 0, nEntry);\n"
            "  }\n"
            "  plist.sort(function(a, b) {\n"
@@ -2426,18 +2794,54 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "    }\n"
            "  }\n"
            "}\n"
+           "var parentGroups = D.parentGroups || [];\n"
            "function readBounds() {\n"
            "  var card = document.getElementById(wid + '-card');\n"
            "  var lo = new Array(n), hi = new Array(n);\n"
            "  var minInputs = card.querySelectorAll(\"[data-bound='min']\");\n"
            "  var maxInputs = card.querySelectorAll(\"[data-bound='max']\");\n"
-           "  for (var i = 0; i < n; i++) {\n"
-           "    lo[i] = parseFloat(minInputs[i].value);\n"
-           "    hi[i] = parseFloat(maxInputs[i].value);\n"
+           "  for (var i = 0; i < minInputs.length; i++) {\n"
+           "    var idx = parseInt(minInputs[i].getAttribute('data-idx'), 10);\n"
+           "    if (!isNaN(idx) && idx >= 0 && idx < n) lo[idx] = parseFloat(minInputs[i].value);\n"
            "  }\n"
-           "  return { loPct: lo, hiPct: hi };\n"
+           "  for (var i = 0; i < maxInputs.length; i++) {\n"
+           "    var idx = parseInt(maxInputs[i].getAttribute('data-idx'), 10);\n"
+           "    if (!isNaN(idx) && idx >= 0 && idx < n) hi[idx] = parseFloat(maxInputs[i].value);\n"
+           "  }\n"
+           "  var gLo = new Array(parentGroups.length), gHi = new Array(parentGroups.length);\n"
+           "  var gMinInputs = card.querySelectorAll(\"[data-group-bound='min']\");\n"
+           "  var gMaxInputs = card.querySelectorAll(\"[data-group-bound='max']\");\n"
+           "  for (var i = 0; i < gMinInputs.length; i++) {\n"
+           "    var gi = parseInt(gMinInputs[i].getAttribute('data-gidx'), 10);\n"
+           "    if (!isNaN(gi) && gi >= 0 && gi < parentGroups.length) {\n"
+           "      var sv = String(gMinInputs[i].value || '').trim();\n"
+           "      gLo[gi] = sv === '' ? null : parseFloat(sv);\n"
+           "    }\n"
+           "  }\n"
+           "  for (var i = 0; i < gMaxInputs.length; i++) {\n"
+           "    var gi = parseInt(gMaxInputs[i].getAttribute('data-gidx'), 10);\n"
+           "    if (!isNaN(gi) && gi >= 0 && gi < parentGroups.length) {\n"
+           "      var sv = String(gMaxInputs[i].value || '').trim();\n"
+           "      gHi[gi] = sv === '' ? null : parseFloat(sv);\n"
+           "    }\n"
+           "  }\n"
+           "  return { loPct: lo, hiPct: hi, gLoPct: gLo, gHiPct: gHi };\n"
            "}\n"
-           "function validateBounds(loPct, hiPct) {\n"
+           "function buildActiveGroups(gLoPct, gHiPct) {\n"
+           "  var out = [];\n"
+           "  for (var gi = 0; gi < parentGroups.length; gi++) {\n"
+           "    var pg = parentGroups[gi], minV = gLoPct ? gLoPct[gi] : null, maxV = gHiPct ? gHiPct[gi] : null;\n"
+           "    if ((minV !== null && !isNaN(minV)) || (maxV !== null && !isNaN(maxV))) {\n"
+           "      out.push({\n"
+           "        indices: pg.indices,\n"
+           "        minWeight: (minV !== null && !isNaN(minV)) ? (minV / 100.0) : 0.0,\n"
+           "        maxWeight: (maxV !== null && !isNaN(maxV)) ? (maxV / 100.0) : 1.0\n"
+           "      });\n"
+           "    }\n"
+           "  }\n"
+           "  return out;\n"
+           "}\n"
+           "function validateBounds(loPct, hiPct, gLoPct, gHiPct) {\n"
            "  var sumLo = 0.0, sumHi = 0.0;\n"
            "  for (var i = 0; i < n; i++) {\n"
            "    if (isNaN(loPct[i]) || isNaN(hiPct[i]) || loPct[i] < 0 || hiPct[i] > 100) return { ok: false, msg: D.labels.errRange };\n"
@@ -2446,10 +2850,20 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  }\n"
            "  if (sumLo > 100.01) return { ok: false, msg: D.labels.errSumMin };\n"
            "  if (sumHi < 99.99) return { ok: false, msg: D.labels.errSumMax };\n"
+           "  for (var gi = 0; gi < parentGroups.length; gi++) {\n"
+           "    var pg = parentGroups[gi], gmin = gLoPct ? gLoPct[gi] : null, gmax = gHiPct ? gHiPct[gi] : null;\n"
+           "    if (gmin !== null && (isNaN(gmin) || gmin < 0 || gmin > 100)) return { ok: false, msg: D.labels.errRange };\n"
+           "    if (gmax !== null && (isNaN(gmax) || gmax < 0 || gmax > 100)) return { ok: false, msg: D.labels.errRange };\n"
+           "    if (gmin !== null && gmax !== null && gmin > gmax + 1e-6) return { ok: false, msg: D.labels.errMinGtMax };\n"
+           "    var cLo = 0.0, cHi = 0.0;\n"
+           "    for (var p = 0; p < pg.indices.length; p++) { var li = pg.indices[p]; cLo += loPct[li]; cHi += hiPct[li]; }\n"
+           "    if (gmax !== null && cLo > gmax + 0.01) return { ok: false, msg: D.labels.errChildMinGtGroupMax || D.labels.errMinGtMax };\n"
+           "    if (gmin !== null && cHi < gmin - 0.01) return { ok: false, msg: D.labels.errChildMaxLtGroupMin || D.labels.errMinGtMax };\n"
+           "  }\n"
            "  return { ok: true, msg: D.labels.sumLabel + ': ' + sumLo.toFixed(1) + '% / ' + sumHi.toFixed(1) + '%' };\n"
            "}\n"
            "function showStatus() {\n"
-           "  var b = readBounds(), v = validateBounds(b.loPct, b.hiPct);\n"
+           "  var b = readBounds(), v = validateBounds(b.loPct, b.hiPct, b.gLoPct, b.gHiPct);\n"
            "  var stEl = document.getElementById(wid + '-bounds-status');\n"
            "  var btn = document.getElementById(wid + '-recalc');\n"
            "  if (stEl) { stEl.textContent = v.msg; stEl.className = v.ok ? 'aa-b-ok' : 'aa-b-err'; }\n"
@@ -2460,27 +2874,30 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "function escapeMacroToken(s) {\n"
            "  return String(s || '').replace(/%/g, '%25').replace(/;/g, '%3b').replace(/=/g, '%3d').replace(/\\|/g, '%7c');\n"
            "}\n"
-           "function serializeMacroSpecs(loPct, hiPct) {\n"
+           "function serializeMacroSpecs(loPct, hiPct, gLoPct, gHiPct) {\n"
            "  if (!D.macroSpecs || !D.macroSpecs.length) return null;\n"
-           "  var idxByName = {};\n"
+           "  var idxByName = {}, gByName = {};\n"
            "  for (var i = 0; i < D.names.length; i++) idxByName[D.names[i]] = i;\n"
+           "  for (var gi = 0; gi < parentGroups.length; gi++) gByName[parentGroups[gi].name] = gi;\n"
            "  var tokens = [];\n"
            "  for (var j = 0; j < D.macroSpecs.length; j++) {\n"
            "    var ms = D.macroSpecs[j];\n"
            "    var idx = idxByName.hasOwnProperty(ms.name) ? idxByName[ms.name] : -1;\n"
-           "    var minV = idx >= 0 ? loPct[idx] : ms.optMin;\n"
-           "    var maxV = idx >= 0 ? hiPct[idx] : ms.optMax;\n"
+           "    var gidx = gByName.hasOwnProperty(ms.name) ? gByName[ms.name] : -1;\n"
+           "    var minV = idx >= 0 ? loPct[idx] : (gidx >= 0 && gLoPct ? gLoPct[gidx] : ms.optMin);\n"
+           "    var maxV = idx >= 0 ? hiPct[idx] : (gidx >= 0 && gHiPct ? gHiPct[gidx] : ms.optMax);\n"
            "    var minOk = typeof minV === 'number' && !isNaN(minV) && minV >= 0 && minV <= 100;\n"
            "    var maxOk = typeof maxV === 'number' && !isNaN(maxV) && maxV >= 0 && maxV <= 100;\n"
+           "    var hasPar = typeof ms.parent === 'string' && ms.parent.length > 0;\n"
            "    var tgtStr = (typeof ms.targetPct === 'number' && !isNaN(ms.targetPct) && ms.targetPct >= 0) ? Number(ms.targetPct).toFixed(2) : '';\n"
-           "    var rhs = (minOk || maxOk) ? (tgtStr + '|' + (minOk ? minV.toFixed(1) : '') + '|' + (maxOk ? maxV.toFixed(1) : '')) : tgtStr;\n"
+           "    var rhs = (minOk || maxOk || hasPar) ? (tgtStr + '|' + (minOk ? minV.toFixed(1) : '') + '|' + (maxOk ? maxV.toFixed(1) : '') + (hasPar ? ('|' + escapeMacroToken(ms.parent)) : '')) : tgtStr;\n"
            "    tokens.push(escapeMacroToken(ms.name) + '=' + rhs);\n"
            "  }\n"
            "  return tokens.join(';');\n"
            "}\n"
            "function syncMacroBounds() {\n"
            "  var b = showStatus(); if (!b) return;\n"
-           "  var serialized = serializeMacroSpecs(b.loPct, b.hiPct);\n"
+           "  var serialized = serializeMacroSpecs(b.loPct, b.hiPct, b.gLoPct, b.gHiPct);\n"
            "  if (typeof serialized === 'string') {\n"
            "    syncReportOptions(D.reportId, [{ section: D.macroOptionSection, name: D.macroOptionName, value: serialized }]);\n"
            "  }\n"
@@ -2596,22 +3013,23 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  var b = showStatus(); if (!b) return;\n"
            "  var lo = new Array(n), hi = new Array(n);\n"
            "  for (var i = 0; i < n; i++) { lo[i] = b.loPct[i] / 100.0; hi[i] = b.hiPct[i] / 100.0; }\n"
+           "  var grps = buildActiveGroups(b.gLoPct, b.gHiPct);\n"
            "  var mu = D.muPeriod, rf = D.rfPeriod, cov = D.covMatrix, P = D.periodsPerYear;\n"
            "  var wrap = function(orig, w) { var m = metricsFor(w, mu, rf, cov, P); m.key = orig.key; m.label = orig.label; return m; };\n"
            "  var strats = [], wSh = null;\n"
            "  for (var s = 0; s < baseStrategies.length; s++) {\n"
            "    var orig = baseStrategies[s];\n"
-           "    if (orig.key === 'min-variance') strats.push(wrap(orig, optMinVariance(cov, lo, hi)));\n"
-           "    else if (orig.key === 'max-sharpe') { wSh = optMaxSharpe(mu, rf, cov, lo, hi); strats.push(wrap(orig, wSh)); }\n"
-           "    else if (orig.key === 'risk-parity') strats.push(wrap(orig, optRiskParity(cov, lo, hi)));\n"
-           "    else if (orig.key === 'hrp') strats.push(wrap(orig, optHRP(cov, lo, hi)));\n"
-           "    else if (orig.key === 'max-div') strats.push(wrap(orig, optMaxDiv(cov, lo, hi)));\n"
-           "    else if (orig.key === 'black-litterman') strats.push(wrap(orig, optMaxSharpe(D.muBLPeriod || mu, rf, cov, lo, hi)));\n"
-           "    else if (orig.key === 'brazil-tail-hedge') strats.push(wrap(orig, projectCappedSimplex(orig.weights, lo, hi)));\n"
+           "    if (orig.key === 'min-variance') strats.push(wrap(orig, optMinVariance(cov, lo, hi, grps)));\n"
+           "    else if (orig.key === 'max-sharpe') { wSh = optMaxSharpe(mu, rf, cov, lo, hi, grps); strats.push(wrap(orig, wSh)); }\n"
+           "    else if (orig.key === 'risk-parity') strats.push(wrap(orig, optRiskParity(cov, lo, hi, grps)));\n"
+           "    else if (orig.key === 'hrp') strats.push(wrap(orig, optHRP(cov, lo, hi, grps)));\n"
+           "    else if (orig.key === 'max-div') strats.push(wrap(orig, optMaxDiv(cov, lo, hi, grps)));\n"
+           "    else if (orig.key === 'black-litterman') strats.push(wrap(orig, optMaxSharpe(D.muBLPeriod || mu, rf, cov, lo, hi, grps)));\n"
+           "    else if (orig.key === 'brazil-tail-hedge') strats.push(wrap(orig, projectTreeSimplex(orig.weights, lo, hi, grps)));\n"
            "    else strats.push(orig);\n"
            "  }\n"
            "  baseStrats = strats;\n"
-           "  var frontier = computeFrontierJS(mu, cov, lo, hi, P, rf, wSh);\n"
+           "  var frontier = computeFrontierJS(mu, cov, lo, hi, P, rf, wSh, grps);\n"
            "  if (selectedFrontier && frontier && frontier.length > 0) {\n"
            "    var targetVol = selectedFrontier.annVol, bestPt = frontier[0], bestDist = Math.abs(frontier[0].annVol - targetVol);\n"
            "    for (var fi = 1; fi < frontier.length; fi++) {\n"
@@ -2632,13 +3050,29 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  updateFrontierSelectionBar();\n"
            "  broadcastStrategies(currentStrats);\n"
            "}\n"
-           "function setBoundsInputs(loArr, hiArr) {\n"
+           "function setBoundsInputs(loArr, hiArr, gReset) {\n"
            "  var card = document.getElementById(wid + '-card');\n"
            "  var minInputs = card.querySelectorAll(\"[data-bound='min']\");\n"
            "  var maxInputs = card.querySelectorAll(\"[data-bound='max']\");\n"
-           "  for (var i = 0; i < n; i++) {\n"
-           "    minInputs[i].value = (loArr[i] * 100.0).toFixed(1);\n"
-           "    maxInputs[i].value = (hiArr[i] * 100.0).toFixed(1);\n"
+           "  for (var i = 0; i < minInputs.length; i++) {\n"
+           "    var idx = parseInt(minInputs[i].getAttribute('data-idx'), 10);\n"
+           "    if (!isNaN(idx) && idx >= 0 && idx < n) minInputs[i].value = (loArr[idx] * 100.0).toFixed(1);\n"
+           "  }\n"
+           "  for (var i = 0; i < maxInputs.length; i++) {\n"
+           "    var idx = parseInt(maxInputs[i].getAttribute('data-idx'), 10);\n"
+           "    if (!isNaN(idx) && idx >= 0 && idx < n) maxInputs[i].value = (hiArr[idx] * 100.0).toFixed(1);\n"
+           "  }\n"
+           "  var gMinInputs = card.querySelectorAll(\"[data-group-bound='min']\");\n"
+           "  var gMaxInputs = card.querySelectorAll(\"[data-group-bound='max']\");\n"
+           "  for (var i = 0; i < gMinInputs.length; i++) {\n"
+           "    var gi = parseInt(gMinInputs[i].getAttribute('data-gidx'), 10);\n"
+           "    var pg = (!isNaN(gi) && gi >= 0 && gi < parentGroups.length) ? parentGroups[gi] : null;\n"
+           "    gMinInputs[i].value = (gReset === 'clear' || !pg || pg.explicitMin === null || pg.explicitMin === false || typeof pg.explicitMin !== 'number') ? '' : pg.explicitMin.toFixed(1);\n"
+           "  }\n"
+           "  for (var i = 0; i < gMaxInputs.length; i++) {\n"
+           "    var gi = parseInt(gMaxInputs[i].getAttribute('data-gidx'), 10);\n"
+           "    var pg = (!isNaN(gi) && gi >= 0 && gi < parentGroups.length) ? parentGroups[gi] : null;\n"
+           "    gMaxInputs[i].value = (gReset === 'clear' || !pg || pg.explicitMax === null || pg.explicitMax === false || typeof pg.explicitMax !== 'number') ? '' : pg.explicitMax.toFixed(1);\n"
            "  }\n"
            "}\n"
            "var card = document.getElementById(wid + '-card');\n"
@@ -2652,11 +3086,11 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  var rcBtn = document.getElementById(wid + '-recalc');\n"
            "  if (rcBtn) rcBtn.onclick = function() { recalculate(); syncMacroBounds(); };\n"
            "  var rstBtn = document.getElementById(wid + '-reset');\n"
-           "  if (rstBtn) rstBtn.onclick = function() { setBoundsInputs(D.minWeights, D.maxWeights); recalculate(); syncMacroBounds(); };\n"
+           "  if (rstBtn) rstBtn.onclick = function() { setBoundsInputs(D.minWeights, D.maxWeights, 'reset'); recalculate(); syncMacroBounds(); };\n"
            "  var unBtn = document.getElementById(wid + '-unconstr');\n"
            "  if (unBtn) unBtn.onclick = function() {\n"
            "    var z = new Array(n), o = new Array(n); for (var i = 0; i < n; i++) { z[i] = 0.0; o[i] = 1.0; }\n"
-           "    setBoundsInputs(z, o); recalculate(); syncMacroBounds();\n"
+           "    setBoundsInputs(z, o, 'clear'); recalculate(); syncMacroBounds();\n"
            "  };\n"
            "  var visChks = card.querySelectorAll('.aa-macro-vis-chk');\n"
            "  for (var v = 0; v < visChks.length; v++) {\n"
@@ -2781,6 +3215,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
       ".aa-bounds-tbl { width:auto; border-collapse:collapse; font-size:0.86em; }\n"
       ".aa-bounds-tbl th { text-align:left; padding:3px 10px 3px 4px; color:#475569; border-bottom:1px solid #e2e8f0; }\n"
       ".aa-bounds-tbl td { padding:3px 10px 3px 4px; }\n"
+      ".aa-b-group td { font-weight:600; background:#f8fafc; }\n"
       ".aa-bound-input { width:72px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:3px; text-align:right; }\n"
       ".aa-b-ok { color:#15803d; font-size:0.92em; }\n"
       ".aa-b-err { color:#b91c1c; font-weight:600; font-size:0.92em; }\n"
@@ -2858,6 +3293,17 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
       (walk (or (assoc-ref macro-row 'children) '()))
       '()))
 
+(define (find-tree-row-by-macro-name rows mname)
+  (let loop ((rest rows))
+    (if (null? rest)
+        #f
+        (let ((r (car rest)))
+          (if (and (eq? (assoc-ref r 'rowType) 'macro)
+                   (equal? (assoc-ref r 'macroName) mname))
+              r
+              (or (find-tree-row-by-macro-name (or (assoc-ref r 'children) '()) mname)
+                  (loop (cdr rest))))))))
+
 (define (build-contribution-context active-macro-nodes outside-macros-direct
                                     total-end-val contrib-cash contrib-min-order
                                     contrib-strategy contrib-target-source opt-res macro-tree-data)
@@ -2916,10 +3362,9 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
          (sub-accounts-by-macro
           (list->vector
            (map
-            (lambda (idx _name)
-              (let* ((mrow (and (< idx (length macro-tree-data))
-                                (list-ref macro-tree-data idx)))
-                     (leaves (extract-targeted-leaf-accounts mrow))
+            (lambda (idx mname)
+              (let* ((mrow (find-tree-row-by-macro-name macro-tree-data mname))
+                     (leaves (if mrow (extract-targeted-leaf-accounts mrow) '()))
                      (sub-tgts (map (lambda (r) (/ (assoc-ref r 'targetPct) 100.0))
                                     leaves))
                      (t-sum (fold + 0.0 sub-tgts)))
@@ -3792,13 +4237,14 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
             dates-list
             with-end))))
 
-(define (compute-macro-optimization-context root active-macro-nodes dates-list
+(define* (compute-macro-optimization-context root active-macro-nodes dates-list
                                             report-currency exchange-fn
                                             opt-min-w-pct opt-max-w-pct
                                             opt-fallback-rf-pct
                                             opt-cov-estimator opt-bl-view-pct
                                             opt-history-lookback opt-proxy-brl-cdi?
-                                            interval acct-end-val acct->direct)
+                                            interval acct-end-val acct->direct
+                                            #:optional (parent-group-specs '()))
   (if (< (length active-macro-nodes) 2)
       `((result . ((ok . #f)
                    (reason . insufficient-macros)
@@ -3976,20 +4422,52 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                   (map (lambda (m)
                          (/ (or (macro-opt-max m) opt-max-w-pct) 100.0))
                        inc-macros))
-                 (res (gnc:portfolio-optimize-macro-classes
-                       (map macro-name inc-macros)
-                       (map cadr included)
-                       (map caddr included)
-                       opt-dates-list
-                       cdi-series
-                       (/ opt-fallback-rf-pct 100.0)
-                       min-w-list
-                       max-w-list
-                       cur-tgt-norm
-                       cur-act-norm
-                       #:cov-estimator opt-cov-estimator
-                       #:bl-view-weight (/ opt-bl-view-pct 100.0))))
+                 (leaf-idx-tbl
+                  (let ((h (make-hash-table)))
+                    (for-each (lambda (m i) (hash-set! h (macro-name m) i))
+                              inc-macros (iota n-inc))
+                    h))
+                 (all-parent-groups-list
+                  (filter-map
+                   (lambda (pg)
+                     (let* ((idxs (filter-map (lambda (ln) (hash-ref leaf-idx-tbl ln))
+                                              (or (assoc-ref pg 'leafNames) '())))
+                            (omin (assoc-ref pg 'optMin))
+                            (omax (assoc-ref pg 'optMax)))
+                       (and (pair? idxs)
+                            `((name . ,(assoc-ref pg 'name))
+                              (parent . ,(or (assoc-ref pg 'parent) #f))
+                              (indices . ,(list->vector idxs))
+                              (leafNames . ,(list->vector (or (assoc-ref pg 'leafNames) '())))
+                              (explicitMin . ,(or omin #f))
+                              (explicitMax . ,(or omax #f))
+                              (minWeight . ,(if (number? omin) (/ omin 100.0) 0.0))
+                              (maxWeight . ,(if (number? omax) (/ omax 100.0) 1.0))
+                              (hasExplicitBound . ,(if (or (number? omin) (number? omax)) #t #f))))))
+                   (or parent-group-specs '())))
+                 (active-group-bounds
+                  (filter (lambda (g) (assoc-ref g 'hasExplicitBound))
+                          all-parent-groups-list))
+                 (res-raw (gnc:portfolio-optimize-macro-classes
+                           (map macro-name inc-macros)
+                           (map cadr included)
+                           (map caddr included)
+                           opt-dates-list
+                           cdi-series
+                           (/ opt-fallback-rf-pct 100.0)
+                           min-w-list
+                           max-w-list
+                           cur-tgt-norm
+                           cur-act-norm
+                           #:cov-estimator opt-cov-estimator
+                           #:bl-view-weight (/ opt-bl-view-pct 100.0)
+                           #:group-bounds active-group-bounds))
+                 (res (if (and res-raw (assoc-ref res-raw 'ok))
+                          (cons (cons 'allParentGroups (list->vector all-parent-groups-list))
+                                res-raw)
+                          res-raw)))
             `((result . ,res)
+              (activeGroupBounds . ,active-group-bounds)
               (excludedMacros . ,excluded)
               (cdiNeedsFetch . ,cdi-needs-fetch?)
               (historyNeedsFetch . ,history-needs-fetch?)
@@ -4063,10 +4541,11 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
               (macro-specs (parse-macro-classes-string macro-classes-str)))
           (call-with-values
               (lambda () (build-macro-nodes root macro-specs acct->direct acct->macro))
-            (lambda (all-macro-nodes outside-macros-direct outside-macros-has-target? acct->eff-macro)
+            (lambda (all-macro-nodes root-macro-nodes outside-macros-direct
+                                     outside-macros-has-target? acct->eff-macro hierarchy-errors)
               (let* ((total-allocation
                       (+ outside-macros-direct
-                         (fold + 0.0 (map macro-effective all-macro-nodes))))
+                         (fold + 0.0 (map macro-effective root-macro-nodes))))
                      (exceeded-macros
                       (filter (lambda (m)
                                 (let ((exp (macro-explicit-target m)))
@@ -4075,6 +4554,14 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                           (+ exp 0.01)))))
                               all-macro-nodes)))
                 (cond
+                 ((pair? hierarchy-errors)
+                  (gnc:html-document-add-object!
+                   document
+                   (gnc:html-make-generic-warning
+                    report-title (gnc:report-id report-obj)
+                    (G_ "Invalid Macro Class hierarchy")
+                    (string-join hierarchy-errors "; "))))
+
                  ((> missing-count 0)
                   (gnc:html-document-add-object!
                    document
@@ -4121,7 +4608,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                   (let ((details
                          (string-join
                           (map (lambda (m)
-                                 (format #f (G_ "~a: accounts sum ~,2f% exceeds target ~,2f%")
+                                 (format #f (G_ "~a: sub-items (child macro classes and direct accounts) sum ~,2f% exceeds target ~,2f%")
                                          (macro-name m)
                                          (macro-accounts-sum m)
                                          (macro-explicit-target m)))
@@ -4133,7 +4620,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                       report-title (gnc:report-id report-obj)
                       (G_ "Macro class target exceeded")
                       (format #f
-                              (G_ "The sum of direct account targets inside a macro class must not exceed the macro class target (~a). Please adjust the percentages in Report Options.")
+                              (G_ "The sum of child macro classes and direct account targets inside a macro class must not exceed its target (~a). Please adjust the percentages in Report Options.")
                               details)))))
 
                  ((> (abs (- total-allocation 100.0)) 0.01)
@@ -4158,29 +4645,31 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
 
                  (else
                   (let* ((table-nodes all-nodes)
-                         (active-macro-nodes
-                          (filter (lambda (m)
-                                    (or (macro-has-target? m)
-                                        (pair? (macro-assigned-accts m))))
-                                  all-macro-nodes))
-                         (any-macro-assigned?
-                          (any (lambda (n) (hash-ref acct->macro (node-acct n)))
-                               table-nodes))
-                         (all-universe-accts
-                          (delete-duplicates
-                           (append
-                            (append-map node-universe-accts all-nodes)
-                            (append-map macro-universe-accts
-                                        (filter macro-has-target?
-                                                active-macro-nodes)))
-                           (lambda (a b)
-                             (string=? (gncAccountGetGUID a) (gncAccountGetGUID b)))))
-                         (all-valuation-accts
-                          (delete-duplicates
-                           (append all-universe-accts
-                                   (append-map macro-universe-accts active-macro-nodes))
-                           (lambda (a b)
-                             (string=? (gncAccountGetGUID a) (gncAccountGetGUID b)))))
+                         (active-root-nodes (filter macro-active? root-macro-nodes))
+                         (active-macro-nodes (filter macro-active? all-macro-nodes)))
+                    (call-with-values
+                        (lambda () (build-opt-leaves-and-groups active-root-nodes))
+                      (lambda (opt-leaf-nodes parent-group-specs leaf-names-of)
+                        (let* ((all-valuation-nodes
+                                (delete-duplicates (append active-macro-nodes opt-leaf-nodes) eq?))
+                               (any-macro-assigned?
+                                (any (lambda (n) (hash-ref acct->macro (node-acct n)))
+                                     table-nodes))
+                               (all-universe-accts
+                                (delete-duplicates
+                                 (append
+                                  (append-map node-universe-accts all-nodes)
+                                  (append-map macro-universe-accts
+                                              (filter macro-has-target?
+                                                      active-root-nodes)))
+                                 (lambda (a b)
+                                   (string=? (gncAccountGetGUID a) (gncAccountGetGUID b)))))
+                               (all-valuation-accts
+                                (delete-duplicates
+                                 (append all-universe-accts
+                                         (append-map macro-universe-accts all-valuation-nodes))
+                                 (lambda (a b)
+                                   (string=? (gncAccountGetGUID a) (gncAccountGetGUID b)))))
                  (raw-dates (dedupe-sorted-numbers
                              (map gnc:time64-end-day-time
                                   (gnc:make-date-list
@@ -4274,7 +4763,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                    (set-macro-actual-pct! m actual-pct)
                    (set-macro-diff-pct-pts! m diff-pct-pts)
                    (set-macro-rel-diff-pct! m rel-diff-pct)))
-               active-macro-nodes)
+               all-valuation-nodes)
 
               (gnc:report-percent-done 80)
 
@@ -4293,29 +4782,30 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                        (opt-ctx
                         (and (or show-optimization? show-contribution?
                                  (and show-table? (not (eq? alloc-target-source 'configured))))
-                             (pair? active-macro-nodes)
+                             (pair? opt-leaf-nodes)
                              (compute-macro-optimization-context
-                              root active-macro-nodes dates-list
+                              root opt-leaf-nodes dates-list
                               report-currency exchange-fn
                               opt-min-w-pct opt-max-w-pct opt-fallback-rf-pct
                               opt-cov-estimator opt-bl-view-pct
                               opt-history-lookback opt-proxy-brl-cdi?
-                              interval acct-end-val acct->direct)))
+                              interval acct-end-val acct->direct parent-group-specs)))
                        (opt-res (and opt-ctx
                                      (augment-opt-result-with-selected-frontier
                                       (augment-opt-result-with-brazil-hedge
                                        (assoc-ref opt-ctx 'result)
-                                       root active-macro-nodes acct-end-val report-currency)
+                                       root opt-leaf-nodes acct-end-val report-currency
+                                       (or (assoc-ref opt-ctx 'activeGroupBounds) '()))
                                       opt-selected-frontier)))
                        (macro-tree-data
                         (build-macro-alloc-tree-data
-                         active-macro-nodes acct->direct acct->eff-macro
-                         acct-end-val total-end-val acct->name))
+                         active-root-nodes acct->direct acct->eff-macro
+                         acct-end-val total-end-val acct->name leaf-names-of))
                        (contrib-ctx
                         (and show-contribution?
-                             (pair? active-macro-nodes)
+                             (pair? opt-leaf-nodes)
                              (build-contribution-context
-                              active-macro-nodes outside-macros-direct
+                              opt-leaf-nodes outside-macros-direct
                               total-end-val contrib-cash contrib-min-order
                               contrib-strategy contrib-target-source opt-res macro-tree-data))))
 
@@ -4372,7 +4862,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                            (macros-tgt-sum (assoc-ref opt-ctx 'macrosTargetSum))
                            (macros-act-sum (assoc-ref opt-ctx 'macrosActualSum)))
                       (when (and (not (eq? export-type 'csv))
-                                 (>= (length active-macro-nodes) 2))
+                                 (>= (length opt-leaf-nodes) 2))
                         (let* ((fetch-url
                                 (gnc:make-report-action-anchor
                                  report-obj
@@ -4684,10 +5174,12 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                  (append
                                   (map (lambda (row)
                                          (let* ((rtype (assoc-ref row 'rowType))
-                                                (lvl (case rtype
-                                                       ((macro) (G_ "Macro"))
-                                                       ((flexible) (G_ "Flexible"))
-                                                       (else (G_ "Account"))))
+                                                (lvl (cond ((and (eq? rtype 'macro)
+                                                                 (eq? (assoc-ref row 'isSubMacro) #t))
+                                                            (G_ "Sub-Macro"))
+                                                           ((eq? rtype 'macro) (G_ "Macro"))
+                                                           ((eq? rtype 'flexible) (G_ "Flexible"))
+                                                           (else (G_ "Account"))))
                                                 (mname (assoc-ref row 'macroName))
                                                 (aname (if (eq? rtype 'macro)
                                                            ""
@@ -4851,7 +5343,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                           (map (lambda (_) 100.0) all-cols))))))))
                       (gnc:html-document-set-export-string
                        document
-                       (gnc:lists->csv (append alloc-csv-rows contrib-csv-rows opt-csv-rows))))))))))))))))))
+                       (gnc:lists->csv (append alloc-csv-rows contrib-csv-rows opt-csv-rows)))))))))))))))))))))
 
     (unless (gnc:html-document-export-string document)
       (gnc:html-document-set-export-error document (G_ "No exportable data")))

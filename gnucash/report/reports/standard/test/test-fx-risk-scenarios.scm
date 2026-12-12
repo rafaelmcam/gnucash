@@ -667,6 +667,8 @@
            (BRL (gnc-commodity-table-lookup comm-table "CURRENCY" "BRL"))
            (USD (gnc-commodity-table-lookup comm-table "CURRENCY" "USD"))
            (IVVB (gnc-commodity-new book "iShares SP500 B3" "B3" "IVVB11" "" 1))
+           (USDB (gnc-commodity-new book "Investo US Treasury B3" "B3" "USDB11" "" 1))
+           (BSHV (gnc-commodity-new book "iShares Short Treasury BDR" "BDR" "BSHV39" "" 1))
            (VWRA (gnc-commodity-new book "Vanguard FTSE All-World" "LSE" "VWRA" "" 1))
            (IB01 (gnc-commodity-new book "iShares Treasury Bond 0-1yr" "LSE" "IB01" "" 1))
            (BTC  (gnc-commodity-new book "Bitcoin" "CRYPTO" "BTC" "" 1))
@@ -679,6 +681,8 @@
                             (list "Tesouro IPCA 2055 Longo" (list (cons 'type ACCT-TYPE-ASSET)))
                             (list "Tesouro IPCA 2028 Curto" (list (cons 'type ACCT-TYPE-ASSET)))
                             (list "IVVB11" (list (cons 'type ACCT-TYPE-STOCK)))
+                            (list "USDB11" (list (cons 'type ACCT-TYPE-STOCK)))
+                            (list "BSHV39" (list (cons 'type ACCT-TYPE-STOCK)))
                             (list "VWRA" (list (cons 'type ACCT-TYPE-STOCK)))
                             (list "IB01" (list (cons 'type ACCT-TYPE-STOCK)))
                             (list "BTC Cold Wallet" (list (cons 'type ACCT-TYPE-ASSET)))
@@ -689,6 +693,8 @@
            (ipca-long (cdr (assoc "Tesouro IPCA 2055 Longo" accounts)))
            (ipca-short (cdr (assoc "Tesouro IPCA 2028 Curto" accounts)))
            (ivvb (cdr (assoc "IVVB11" accounts)))
+           (usdb (cdr (assoc "USDB11" accounts)))
+           (bshv (cdr (assoc "BSHV39" accounts)))
            (vwra (cdr (assoc "VWRA" accounts)))
            (ib01 (cdr (assoc "IB01" accounts)))
            (btc  (cdr (assoc "BTC Cold Wallet" accounts)))
@@ -697,20 +703,26 @@
       (for-each (cut xaccAccountSetCommodity <> BRL)
                 (list bank-brl ipca-long ipca-short eq-brl))
       (for-each (cut xaccAccountSetCommodity <> USD) (list bank-usd eq-usd))
-      (for-each (cut gnc-commodity-table-insert comm-table <>) (list IVVB VWRA IB01 BTC))
+      (for-each (cut gnc-commodity-table-insert comm-table <>) (list IVVB USDB BSHV VWRA IB01 BTC))
       (xaccAccountSetCommodity ivvb IVVB)
+      (xaccAccountSetCommodity usdb USDB)
+      (xaccAccountSetCommodity bshv BSHV)
       (xaccAccountSetCommodity vwra VWRA)
       (xaccAccountSetCommodity ib01 IB01)
       (xaccAccountSetCommodity btc BTC)
 
       (gnc-pricedb-create BRL USD (gnc-dmy2time64 31 12 2024) 5)
       (gnc-pricedb-create BRL USD (gnc-dmy2time64 31 03 2025) 5)
-      (env-transfer env 01 12 2024 eq-brl bank-brl 10000)
+      (env-transfer env 01 12 2024 eq-brl bank-brl 15000)
       (env-transfer env 01 12 2024 bank-brl ipca-long 2000)
       (env-transfer env 01 12 2024 bank-brl ipca-short 2000)
       (env-create-transaction env (gnc-dmy2time64 01 12 2024) eq-usd bank-usd 1000)
       (env-create-multisplit-transaction
        env 01 12 2024 (list (vector bank-brl -2000 -2000) (vector ivvb 2000 20)) #:currency BRL #:pricedb? #f)
+      (env-create-multisplit-transaction
+       env 01 12 2024 (list (vector bank-brl -1000 -1000) (vector usdb 1000 10)) #:currency BRL #:pricedb? #f)
+      (env-create-multisplit-transaction
+       env 01 12 2024 (list (vector bank-brl -1000 -1000) (vector bshv 1000 10)) #:currency BRL #:pricedb? #f)
       (env-create-multisplit-transaction
        env 01 12 2024 (list (vector bank-usd -200 -200) (vector vwra 200 10)) #:currency USD #:pricedb? #f)
       (env-create-multisplit-transaction
@@ -718,6 +730,8 @@
       (env-create-multisplit-transaction
        env 01 12 2024 (list (vector bank-usd -100 -100) (vector btc 100 1)) #:currency USD #:pricedb? #f)
       (gnc-pricedb-create BRL IVVB (gnc-dmy2time64 31 03 2025) 100)
+      (gnc-pricedb-create BRL USDB (gnc-dmy2time64 31 03 2025) 100)
+      (gnc-pricedb-create BRL BSHV (gnc-dmy2time64 31 03 2025) 100)
       (gnc-pricedb-create USD VWRA (gnc-dmy2time64 31 03 2025) 20)
       (gnc-pricedb-create USD IB01 (gnc-dmy2time64 31 03 2025) 20)
       (gnc-pricedb-create USD BTC  (gnc-dmy2time64 31 03 2025) 100)
@@ -728,7 +742,7 @@
         (set-option! opts "General" "Report's currency" BRL)
         (set-option! opts "General" "Price Source" 'pricedb-before)
         (set-option! opts "Accounts" "Investment & Cash Accounts"
-                     (list ipca-long ipca-short ivvb vwra ib01 btc))
+                     (list ipca-long ipca-short ivvb usdb bshv vwra ib01 btc))
         (set-option! opts "FX & Risk" "Use 10Y Ticker/CDI Backfill for Stress & VaR" #f)
 
         (let* ((sxml (gnc:options->sxml fx-risk-scenarios-uuid opts
@@ -739,21 +753,35 @@
                (data (extract-fxr-data-json html))
                (pos (vector->list (assoc-ref (assoc-ref data "fxAttribution") "positions")))
                (find-p (lambda (nm) (find (lambda (p) (string-contains (assoc-ref p "fullName") nm)) pos)))
+               (lt (assoc-ref data "lookthrough"))
                (bt (assoc-ref data "brazilTailRisk"))
                (sc-list (vector->list (assoc-ref bt "scenarios")))
-               (ext-before (find (lambda (s) (equal? (assoc-ref s "id") "br-sovereign-confiscation")) sc-list)))
+               (ext-before (find (lambda (s) (equal? (assoc-ref s "id") "br-sovereign-confiscation")) sc-list))
+               (bkt-contribs (assoc-ref ext-before "bucketContributions")))
           (test-assert "Brazil Tail E2E XHTML parses cleanly" sxml)
-          (test-assert "Auto-detection classifies custody (br-local, br-b3-fx, offshore, self-custody), usd-rf, and duration (long/short)"
+          (test-assert "Auto-detection differentiates 4 foreign asset classes (B3 RF, B3 RV, Offshore RF, Offshore RV) plus local/self-custody"
             (and (equal? "long" (assoc-ref (find-p "2055 Longo") "durationBucket"))
                  (equal? "br-local" (assoc-ref (find-p "2055 Longo") "custody"))
                  (equal? "short" (assoc-ref (find-p "2028 Curto") "durationBucket"))
+                 (equal? "usd-global" (assoc-ref (find-p "IVVB11") "factor"))
                  (equal? "br-b3-fx" (assoc-ref (find-p "IVVB11") "custody"))
+                 (equal? "usd-rf" (assoc-ref (find-p "USDB11") "factor"))
+                 (equal? "br-b3-fx" (assoc-ref (find-p "USDB11") "custody"))
+                 (equal? "usd-rf" (assoc-ref (find-p "BSHV39") "factor"))
+                 (equal? "br-b3-fx" (assoc-ref (find-p "BSHV39") "custody"))
+                 (equal? "usd-global" (assoc-ref (find-p "VWRA") "factor"))
                  (equal? "offshore" (assoc-ref (find-p "VWRA") "custody"))
                  (equal? "usd-rf" (assoc-ref (find-p "IB01") "factor"))
                  (equal? "offshore" (assoc-ref (find-p "IB01") "custody"))
-                 (equal? "self-custody" (assoc-ref (find-p "BTC") "custody"))))
+                 (equal? "self-custody" (assoc-ref (find-p "BTC") "custody"))
+                 (> (assoc-ref lt "b3FxRfPct") 0.0)
+                 (> (assoc-ref lt "b3FxRvPct") 0.0)
+                 (> (assoc-ref lt "offshoreRfPct") 0.0)
+                 (> (assoc-ref lt "offshoreRvPct") 0.0)
+                 (number? (assoc-ref bkt-contribs "br-b3-fx-rf"))
+                 (number? (assoc-ref bkt-contribs "br-b3-fx-rv"))))
 
-          ;; 4-part override: move IVVB11 from br-b3-fx -> offshore -> eliminates B3 FX exposure & improves Sovereign Confiscation
+          ;; 4-part override: move IVVB11 from br-b3-fx -> offshore -> drops b3FxRvPct to 0 while keeping b3FxRfPct (USDB11+BSHV39) & improving Sovereign Confiscation
           (set-option! opts "FX & Risk" "Account Factor / FX Overrides"
                        (format #f "~a=usd-global|USD|offshore|na" (gncAccountGetGUID ivvb)))
           (let* ((html-ov (gnc:options->render fx-risk-scenarios-uuid opts
@@ -762,8 +790,10 @@
                  (bt-ov (assoc-ref data-ov "brazilTailRisk"))
                  (ext-after (find (lambda (s) (equal? (assoc-ref s "id") "br-sovereign-confiscation"))
                                   (vector->list (assoc-ref bt-ov "scenarios")))))
-            (test-assert "4-part override moves IVVB11 to offshore and improves Sovereign Confiscation return"
-              (and (near? (assoc-ref bt-ov "b3DollarizedPct") 0.0 1e-4)
+            (test-assert "4-part override moves IVVB11 to offshore, drops b3FxRvPct to 0 keeping b3FxRfPct, and improves Sovereign Confiscation"
+              (and (near? (assoc-ref bt-ov "b3FxRvPct") 0.0 1e-4)
+                   (> (assoc-ref bt-ov "b3FxRfPct") 0.0)
+                   (< (assoc-ref bt-ov "b3DollarizedPct") (assoc-ref bt "b3DollarizedPct"))
                    (> (assoc-ref bt-ov "offshoreProtectedPct") (assoc-ref bt "offshoreProtectedPct"))
                    (> (assoc-ref ext-after "nominalReturnPct") (assoc-ref ext-before "nominalReturnPct"))))))))
       (teardown)))
@@ -803,9 +833,9 @@
       (let* ((sc-bad (gnc:compute-brazil-resilience-score -32.0 -38.0 -55.0 0.0))
              (sc-good (gnc:compute-brazil-resilience-score -4.0 -10.0 -15.0 45.0))
              (mvecs (vector
-                     #(0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0)   ;; BR RV
-                     #(0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0)   ;; BR IPCA Long
-                     #(0.0 0.0 0.0 0.0 0.0 0.0 0.5 0.5 0.0))) ;; Offshore USD 50/50 RF+Eq
+                     #(0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0)   ;; BR RV (idx 4)
+                     #(0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)   ;; BR IPCA Long (idx 2)
+                     #(0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.5 0.5 0.0))) ;; Offshore USD 50/50 RF+Eq (idx 7,8)
              (cur-w #(0.5 0.5 0.0))
              (lo-w  #(0.05 0.05 0.05))
              (hi-w  #(0.80 0.80 0.70))
@@ -827,6 +857,49 @@
                (>= (vector-ref w-sol 2) 0.249)
                (> (assoc-ref (assoc-ref sol 'recommendedResilience) 'score)
                   (assoc-ref (assoc-ref sol 'currentResilience) 'score)))))
+
+      ;; 1c. 4 foreign asset classes unit tests (effective exposure + 10-sleeve hedge + 4-foreign macro solver)
+      (let* ((pos4
+              (list
+               '((fullName . "Selic") (marketValue . 5000.0) (factor . brl-cdi) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "na"))
+               '((fullName . "USDB11") (marketValue . 1000.0) (factor . usd-rf) (exposureCurrency . "USD") (custody . "br-b3-fx") (durationBucket . "na"))
+               '((fullName . "IVVB11") (marketValue . 1500.0) (factor . usd-global) (exposureCurrency . "USD") (custody . "br-b3-fx") (durationBucket . "na"))
+               '((fullName . "IB01") (marketValue . 1250.0) (factor . usd-rf) (exposureCurrency . "USD") (custody . "offshore") (durationBucket . "na"))
+               '((fullName . "VWRA") (marketValue . 1250.0) (factor . usd-global) (exposureCurrency . "USD") (custody . "offshore") (durationBucket . "na"))))
+             (lt4 (gnc:compute-effective-exposure pos4 "BRL"))
+             (fb4 (assoc-ref lt4 'foreignBreakdown))
+             (fb-pct (lambda (bk)
+                       (let ((r (find (lambda (x) (equal? (assoc-ref x 'bucket) bk)) fb4)))
+                         (and r (assoc-ref r 'weightPct)))))
+             (plan4 (gnc:compute-brazil-hedge-plan pos4 "BRL" '()))
+             (p4-cur (find-p plan4 "current"))
+             (mvecs4 (vector
+                      #(1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)  ;; BR CDI
+                      #(0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0)  ;; Ext B3 RF (USDB11)
+                      #(0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0)  ;; Ext B3 RV (IVVB11)
+                      #(0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0)  ;; Ext Offsh RF (IB01)
+                      #(0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0)));; Ext Offsh RV (VWRA)
+             (sol4 (gnc:compute-macro-brazil-hedge-weights
+                    mvecs4 #(0.6 0.1 0.1 0.1 0.1) #(0.0 0.0 0.0 0.0 0.0) #(1.0 0.5 0.5 0.5 0.5)
+                    '((selectedProfile . "extreme") (lens . "usd")
+                      (maxLossPct . -20.0) (minOffshorePct . 45.0) (maxDefensivePct . 70.0))))
+             (w4 (assoc-ref sol4 'weights)))
+        (test-assert "Effective exposure, 10-sleeve planner, and macro solver separate all 4 foreign asset classes"
+          (and (near? (fb-pct "br-b3-fx-rf") 10.0 1e-4)
+               (near? (fb-pct "br-b3-fx-rv") 15.0 1e-4)
+               (near? (fb-pct "offshore-usd-rf") 12.5 1e-4)
+               (near? (fb-pct "offshore-eq") 12.5 1e-4)
+               (near? (assoc-ref lt4 'b3FxRfPct) 10.0 1e-4)
+               (near? (assoc-ref lt4 'b3FxRvPct) 15.0 1e-4)
+               (near? (assoc-ref lt4 'offshoreRfPct) 12.5 1e-4)
+               (near? (assoc-ref lt4 'offshoreRvPct) 12.5 1e-4)
+               (= 10 (length (assoc-ref plan4 'sleeves)))
+               (near? (assoc-ref p4-cur 'b3FxRfPct) 10.0 1e-4)
+               (near? (assoc-ref p4-cur 'b3FxRvPct) 15.0 1e-4)
+               (near? (assoc-ref p4-cur 'offshoreRfPct) 12.5 1e-4)
+               (near? (assoc-ref p4-cur 'offshoreRvPct) 12.5 1e-4)
+               (= 5 (vector-length w4))
+               (>= (+ (vector-ref w4 3) (vector-ref w4 4)) 0.449))))
 
       ;; 2. Extreme shield distinguishes B3-FX (WRLD11) from true Offshore and rotates B3-FX -> Offshore
       (let* ((b3-heavy

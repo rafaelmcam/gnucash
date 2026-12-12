@@ -55,6 +55,7 @@
   (ticker-backfill-and-fx-optimization-test)
   (csv-export-test)
   (zero-vs-null-targets-test)
+  (hierarchical-macro-classes-test)
   (test-end "test-asset-allocation"))
 
 (define (set-option! options section name value)
@@ -2374,4 +2375,381 @@
           (test-assert "Contribution Planner does not assign sub-orders to explicit 0% leaf"
             (and stk-idx
                  (= 0 (vector-length (list-ref contrib-subs stk-idx))))))))
+    (teardown)))
+
+(define (hierarchical-macro-classes-test)
+  (test-group-with-cleanup "hierarchical-macro-classes-and-tree-opt"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (comm-table (gnc-commodity-table-get-table book))
+           (brl-comm (gnc-commodity-table-lookup comm-table "CURRENCY" "BRL"))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "Ext B3 RV")
+                            (list "Ext Offsh RF")
+                            (list "Ext Offsh Empty" (list (cons 'commodity brl-comm)))
+                            (list "IPCA Curto")
+                            (list "IPCA Longo")
+                            (list "Selic CDI")
+                            (list "Income" (list (cons 'type ACCT-TYPE-INCOME)))
+                            (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (b3-acct (cdr (assoc "Ext B3 RV" accounts)))
+           (off-acct (cdr (assoc "Ext Offsh RF" accounts)))
+           (empty-acct (cdr (assoc "Ext Offsh Empty" accounts)))
+           (ipca-s (cdr (assoc "IPCA Curto" accounts)))
+           (ipca-l (cdr (assoc "IPCA Longo" accounts)))
+           (cdi-acct (cdr (assoc "Selic CDI" accounts)))
+           (inc-acct (cdr (assoc "Income" accounts)))
+           (equity (cdr (assoc "Equity" accounts))))
+      (for-each (lambda (a v) (env-transfer env 02 01 2025 equity a v))
+                (list b3-acct off-acct ipca-s ipca-l cdi-acct)
+                (list 1500 1500 2500 1500 2000))
+      ;; Monthly varying returns (Jan..Jun 2025) so covariance/Sharpe optimization is non-trivial
+      (for-each
+       (lambda (m d-b3 d-off d-is d-il d-cdi)
+         (env-transfer env 15 m 2025 inc-acct b3-acct d-b3)
+         (env-transfer env 15 m 2025 inc-acct off-acct d-off)
+         (env-transfer env 15 m 2025 inc-acct ipca-s d-is)
+         (env-transfer env 15 m 2025 inc-acct ipca-l d-il)
+         (env-transfer env 15 m 2025 inc-acct cdi-acct d-cdi))
+       '(2 3 4 5)
+       '(40 -20 55 25)
+       '(10 25 8 15)
+       '(20 18 22 19)
+       '(35 -10 45 12)
+       '(18 19 20 19))
+
+      ;; 1. Tree roll-up & inheritance:
+      ;; Exterior=40 (children 15 + 15 => 10% Flexible inside Exterior)
+      ;; Inflacao= (blank => inherits 25 + 15 = 40 from children)
+      ;; CDI=20 => total across roots = 100%
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 05 2025)))
+        (set-option! options "General" "Step Size" 'MonthDelta)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec
+                      (alloc-macro-pair b3-acct 15.0 "Ext B3 RV")
+                      (alloc-macro-pair off-acct 15.0 "Ext Offsh RF")
+                      (alloc-macro-pair ipca-s 25.0 "IPCA Curto")
+                      (alloc-macro-pair ipca-l 15.0 "IPCA Longo")
+                      (alloc-macro-pair cdi-acct 20.0 "CDI")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Exterior=40.00;Ext B3 RV=15.00|||Exterior;Ext Offsh RF=15.00|||Exterior;Inflacao=;IPCA Curto=25.00|||Inflacao;IPCA Longo=15.00|||Inflacao;CDI=20.00")
+        (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "hier-rollup"
+                                        #:strip-tag "script"))
+               (html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "hier-rollup"))
+               (tbl-data (extract-alloc-table-data-json html))
+               (template (gnc:find-report-template asset-allocation-uuid))
+               (rid (gnc:make-report asset-allocation-uuid options))
+               (robj (gnc-report-find rid))
+               (csv-doc ((gnc:report-template-export-thunk template) robj 'csv))
+               (csv (gnc:html-document-export-string csv-doc))
+               (ext-row (find-table-row sxml "Exterior"))
+               (inf-row (find-table-row sxml "Inflacao"))
+               (sub-row (find-table-row sxml "Ext B3 RV"))
+               (tot-row (find-table-row sxml "Total Portfolio")))
+          (test-assert "Hierarchical macro classes XHTML renders cleanly" sxml)
+          (test-assert "Parent rows roll up target 40% / 40%, Total = 100%, Sub-Macro badge & Flexible slack present"
+            (and tbl-data
+                 (< (abs (- (assoc-ref tbl-data "totalAllocation") 100.0)) 1e-4)
+                 ext-row inf-row sub-row tot-row
+                 (string-contains (sxml->text ext-row) "40.00%")
+                 (string-contains (sxml->text inf-row) "40.00%")
+                 (string-contains (sxml->text sub-row) "Sub-Macro")
+                 (string-contains (sxml->text sub-row) "15.00%")
+                 (string-contains (sxml->text tot-row) "100.00%")
+                 (string-contains (sxml->text sxml) "Unassigned Target (Flexible)")))
+          (test-assert "CSV export includes Macro, Sub-Macro, and Flexible rows"
+            (and (string? csv)
+                 (string-contains csv "Sub-Macro")
+                 (string-contains csv "Exterior")
+                 (string-contains csv "Inflacao")))
+          (let ((resolved (gnc:resolve-macro-class-account-groups
+                           (gnc-get-current-root-account)
+                           "Exterior=40.00;Ext B3 RV=15.00|||Exterior;Ext Offsh RF=15.00|||Exterior;Inflacao=;IPCA Curto=25.00|||Inflacao;IPCA Longo=15.00|||Inflacao;CDI=20.00"
+                           (alloc-spec
+                            (alloc-macro-pair b3-acct 15.0 "Ext B3 RV")
+                            (alloc-macro-pair off-acct 15.0 "Ext Offsh RF")
+                            (alloc-macro-pair ipca-s 25.0 "IPCA Curto")
+                            (alloc-macro-pair ipca-l 15.0 "IPCA Longo")
+                            (alloc-macro-pair cdi-acct 20.0 "CDI"))
+                           (list ACCT-TYPE-ASSET))))
+            (test-assert "gnc:resolve-macro-class-account-groups still resolves leaf account groups cleanly with 4th parent field"
+              (and (assoc-ref resolved "Ext B3 RV")
+                   (assoc-ref resolved "IPCA Curto"))))))
+
+      ;; 2. Logical validation warnings (child sum > parent cap, cycle, missing parent)
+      (for-each
+       (lambda (tc-name mc-str expected-err)
+         (let ((options (gnc:make-report-options asset-allocation-uuid)))
+           (set-option! options "General" "Start Date"
+                        (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+           (set-option! options "General" "End Date"
+                        (cons 'absolute (gnc-dmy2time64 31 05 2025)))
+           (set-option! options "Allocation" "Target Allocations"
+                        (alloc-spec
+                         (alloc-macro-pair b3-acct 20.0 "Ext B3 RV")
+                         (alloc-macro-pair off-acct 20.0 "Ext Offsh RF")))
+           (set-option! options "Macro Classes" "Macro Classes" mc-str)
+           (let ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                           "test-asset-allocation" tc-name
+                                           #:strip-tag "script")))
+             (test-assert (format #f "Hierarchy constraint check: ~a" tc-name)
+               (string-contains (sxml->text sxml) expected-err)))))
+       '("hier-exceeded" "hier-cycle" "hier-missing-parent")
+       '("Exterior=30.00;Ext B3 RV=20.00|||Exterior;Ext Offsh RF=20.00|||Exterior;Rest=70.00"
+         "A=50.00|||B;B=50.00|||A"
+         "Ext B3 RV=100.00|||NoSuchParent")
+       '("Macro class target exceeded"
+         "Invalid Macro Class hierarchy"
+         "Invalid Macro Class hierarchy"))
+
+      ;; 3. Unit tests: project-tree-simplex, group-bounds-feasible?, multi-strategy opt & Brazil Hedge
+      (let* ((lo #(0.05 0.05 0.05 0.05))
+             (hi #(0.50 0.50 0.50 0.50))
+             (grps '((#(0 1) 0.25 0.45) (#(2 3) 0.30 0.60)))
+             (bad-min-gt-max '((#(0 1) 0.25 0.45)))
+             (proj (gnc:project-tree-simplex #(0.60 0.20 0.15 0.05) lo hi grps))
+             (g0 (+ (vector-ref proj 0) (vector-ref proj 1)))
+             (g1 (+ (vector-ref proj 2) (vector-ref proj 3))))
+        (test-assert "gnc:project-tree-simplex satisfies simplex, box, and group constraints"
+          (and (gnc:group-bounds-feasible? lo hi grps)
+               (not (gnc:group-bounds-feasible? #(0.30 0.25 0.05 0.05) hi bad-min-gt-max))
+               (not (gnc:group-bounds-feasible? lo #(0.10 0.10 0.50 0.50) bad-min-gt-max))
+               (< (abs (- (+ g0 g1) 1.0)) 1e-6)
+               (>= g0 (- 0.25 1e-5)) (<= g0 (+ 0.45 1e-5))
+               (>= g1 (- 0.30 1e-5)) (<= g1 (+ 0.60 1e-5))))
+
+        (let* ((twrs (list '(0.0 0.03 -0.01 0.04 0.06)
+                           '(0.0 0.01 0.025 0.03 0.04)
+                           '(0.0 0.012 0.022 0.034 0.045)
+                           '(0.0 0.02 -0.005 0.025 0.035)))
+               (acts (make-list 4 '(#t #t #t #t #t)))
+               (dates '(1738281600 1740700800 1743379200 1745971200 1748649600))
+               (cdi '(0.0 0.01 0.02 0.03 0.04))
+               (res (gnc:portfolio-optimize-macro-classes
+                     '("Ext B3 RV" "Ext Offsh RF" "IPCA Curto" "IPCA Longo")
+                     twrs acts dates cdi 0.12 lo hi
+                     #(0.15 0.15 0.40 0.30) #(0.15 0.15 0.40 0.30)
+                     #:group-bounds grps))
+               (strats (vector->list (assoc-ref res 'strategies)))
+               (fr (vector->list (assoc-ref res 'frontier)))
+               (check-w?
+                (lambda (w)
+                  (let ((s (+ (vector-ref w 0) (vector-ref w 1)))
+                        (t (+ (vector-ref w 2) (vector-ref w 3))))
+                    (and (< (abs (- (+ s t) 1.0)) 1e-4)
+                         (>= s (- 0.25 1e-4)) (<= s (+ 0.45 1e-4))
+                         (>= t (- 0.30 1e-4)) (<= t (+ 0.60 1e-4))
+                         (every (lambda (i)
+                                  (and (>= (vector-ref w i) (- (vector-ref lo i) 1e-4))
+                                       (<= (vector-ref w i) (+ (vector-ref hi i) 1e-4))))
+                                '(0 1 2 3))))))
+               (mvecs (vector
+                       #(0 0 0 0 0 0 1 0 0 0)
+                       #(0 0 0 0 0 0 0 1 0 0)
+                       #(0 1 0 0 0 0 0 0 0 0)
+                       #(0 0 1 0 0 0 0 0 0 0)))
+               (hsol (gnc:compute-macro-brazil-hedge-weights
+                      mvecs #(0.15 0.15 0.40 0.30) lo hi
+                      '((selectedProfile . "strong") (lens . "real")
+                        (maxLossPct . -5.0) (minOffshorePct . 25.0) (maxDefensivePct . 55.0))
+                      grps)))
+          (test-assert "All 6 constrained strategies and frontier points obey leaf + parent group bounds"
+            (and (assoc-ref res 'ok)
+                 (not (assoc-ref res 'boundsAdjusted))
+                 (every (lambda (st)
+                          (or (equal? (assoc-ref st 'key) "equal-weight")
+                              (check-w? (assoc-ref st 'weights))))
+                        strats)
+                 (every (lambda (pt) (check-w? (assoc-ref pt 'weights))) fr)
+                 (check-w? (assoc-ref hsol 'weights))))))
+
+      ;; 4. E2E report optimization with parent Opt Min/Max + rolled-up target source + Contribution Planner
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 05 2025)))
+        (set-option! options "General" "Step Size" 'MonthDelta)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec
+                      (alloc-macro-pair b3-acct 15.0 "Ext B3 RV")
+                      (alloc-macro-pair off-acct 25.0 "Ext Offsh RF")
+                      (alloc-macro-pair ipca-s 25.0 "IPCA Curto")
+                      (alloc-macro-pair ipca-l 15.0 "IPCA Longo")
+                      (alloc-macro-pair cdi-acct 20.0 "CDI")))
+        ;; Parent constraints: Exterior in [25%, 45%], Inflacao in [20%, 50%]
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Exterior=|25|45;Ext B3 RV=15.00|5|35|Exterior;Ext Offsh RF=25.00|10|35|Exterior;Inflacao=|20|50;IPCA Curto=25.00|10|40|Inflacao;IPCA Longo=15.00|5|35|Inflacao;CDI=20.00|10|40")
+        (set-option! options "Allocation" "Allocation Table Target Source" 'max-sharpe)
+        (set-option! options "Allocation" "Contribution Cash Amount" 1000.0)
+        (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "hier-opt-e2e"
+                                        #:strip-tag "script"))
+               (html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "hier-opt-e2e"))
+               (opt-data (extract-opt-data-json html))
+               (pgroups (vector->list (assoc-ref opt-data "parentGroups")))
+               (strats (vector->list (assoc-ref opt-data "strategies")))
+               (msh (find (lambda (s) (equal? (assoc-ref s "key") "max-sharpe")) strats))
+               (msh-w (assoc-ref msh "weights"))
+               (contrib (extract-contrib-data-json html))
+               (cnames (vector->list (assoc-ref contrib "names")))
+               (ext-grp-w (+ (vector-ref msh-w 0) (vector-ref msh-w 1)))
+               (inf-grp-w (+ (vector-ref msh-w 2) (vector-ref msh-w 3)))
+               (ext-row (find-table-row sxml "Exterior"))
+               (ext-tgt-expected (format #f "~,2f%" (* 100.0 ext-grp-w))))
+          (test-assert "E2E hierarchical optimization renders cleanly with parentGroups, rolled-up parent target, and leaf Contribution Planner"
+            (and sxml opt-data msh
+                 (= 2 (length pgroups))
+                 (>= ext-grp-w 0.2499) (<= ext-grp-w 0.4501)
+                 (>= inf-grp-w 0.1999) (<= inf-grp-w 0.5001)
+                 ext-row
+                 (string-contains (sxml->text ext-row) ext-tgt-expected)
+                 (= 5 (length cnames))
+                 (member "Ext B3 RV" cnames)
+                 (member "IPCA Curto" cnames)
+                 (not (member "Exterior" cnames))))))
+
+      ;; 5. Regression tests for gnc:stitch-macro-twr-with-backfill with #f/short GNC series
+      ;;    (previously triggered Guile 3.0.11 CPS LICM SIGSEGV on #f vector-length hoisting)
+      (call-with-values
+          (lambda ()
+            (gnc:stitch-macro-twr-with-backfill
+             #f #f '() '("2024-01-01" "2024-02-01" "2024-03-01") "/nonexistent" "BRL" '() #t))
+        (lambda (st-twr st-act prov)
+          (test-assert "gnc:stitch-macro-twr-with-backfill handles #f #f with empty constituents without crashing"
+            (and (not st-twr)
+                 (not st-act)
+                 (= 0 (assoc-ref prov 'gncPeriods))
+                 (= 0 (assoc-ref prov 'backfillPeriods))))))
+
+      (call-with-values
+          (lambda ()
+            (gnc:stitch-macro-twr-with-backfill
+             #f #f '((brl-cash . 1.0))
+             '("2024-01-01" "2024-02-01" "2024-03-01")
+             "/nonexistent" "BRL"
+             '(("2024-01-01" . 0.05) ("2024-02-01" . 0.05) ("2024-03-01" . 0.05))
+             #t))
+        (lambda (st-twr st-act prov)
+          (test-assert "gnc:stitch-macro-twr-with-backfill backfills #f #f with CDI proxy cleanly"
+            (and (list? st-twr)
+                 (= 3 (length st-twr))
+                 (equal? st-act '(#t #t #t))
+                 (= 0 (assoc-ref prov 'gncPeriods))
+                 (= 2 (assoc-ref prov 'backfillPeriods))))))
+
+      (call-with-values
+          (lambda ()
+            (gnc:stitch-macro-twr-with-backfill
+             '(0.0) '(#t) '((brl-cash . 1.0))
+             '("2024-01-01" "2024-02-01" "2024-03-01")
+             "/nonexistent" "BRL"
+             '(("2024-01-01" . 0.05) ("2024-02-01" . 0.05) ("2024-03-01" . 0.05))
+             #t))
+        (lambda (st-twr st-act prov)
+          (test-assert "gnc:stitch-macro-twr-with-backfill guards short GNC lists cleanly"
+            (and (list? st-twr)
+                 (= 3 (length st-twr))
+                 (= 0 (assoc-ref prov 'gncPeriods))
+                 (= 2 (assoc-ref prov 'backfillPeriods))))))
+
+      ;; E2E asset-allocation test: zero-balance foreign account mapped to a new leaf under Exterior
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 31 05 2025)))
+        (set-option! options "General" "Step Size" 'MonthDelta)
+        (set-option! options "Optimization" "History Lookback" '10y)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec
+                      (alloc-macro-pair b3-acct 15.0 "Ext B3 RV")
+                      (alloc-macro-pair off-acct 25.0 "Ext Offsh RF")
+                      (alloc-macro-pair empty-acct 0.0 "Ext Offsh Empty")
+                      (alloc-macro-pair ipca-s 25.0 "IPCA Curto")
+                      (alloc-macro-pair ipca-l 15.0 "IPCA Longo")
+                      (alloc-macro-pair cdi-acct 20.0 "CDI")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "Exterior=;Ext B3 RV=15.00|||Exterior;Ext Offsh RF=25.00|||Exterior;Ext Offsh Empty=0.00|||Exterior;Inflacao=;IPCA Curto=25.00|||Inflacao;IPCA Longo=15.00|||Inflacao;CDI=20.00")
+        (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "hier-empty-leaf"
+                                        #:strip-tag "script"))
+               (html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "hier-empty-leaf"))
+               (opt-data (extract-opt-data-json html)))
+          (test-assert "E2E report with zero-balance lookback leaf sub-macro renders cleanly without crash"
+            (and sxml opt-data
+                 (string-contains (sxml->text sxml) "Ext Offsh Empty")
+                 (string-contains html "Excluded macro classes without historical returns:")))))
+
+      ;; 6. 3-level hierarchy (depth-2 grandchild macro class) + defensive "↳ " prefix healing
+      (for-each
+       (lambda (tc-name mc-tag)
+         (let ((options (gnc:make-report-options asset-allocation-uuid)))
+           (set-option! options "General" "Start Date"
+                        (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+           (set-option! options "General" "End Date"
+                        (cons 'absolute (gnc-dmy2time64 31 05 2025)))
+           (set-option! options "General" "Step Size" 'MonthDelta)
+           (set-option! options "Allocation" "Contribution Cash Amount" 1000.0)
+           (set-option! options "Allocation" "Target Allocations"
+                        (alloc-spec
+                         (alloc-macro-pair b3-acct 15.0 "Ext B3 RV")
+                         (alloc-macro-pair off-acct 25.0 mc-tag)
+                         (alloc-macro-pair ipca-s 25.0 "IPCA Curto")
+                         (alloc-macro-pair ipca-l 15.0 "IPCA Longo")
+                         (alloc-macro-pair cdi-acct 20.0 "CDI")))
+           (set-option! options "Macro Classes" "Macro Classes"
+                        "Grandparent=;Ext B3 RV=15.00|||Grandparent;Parent=|||Grandparent;Grandchild=25.00|||Parent;Inflacao=;IPCA Curto=25.00|||Inflacao;IPCA Longo=15.00|||Inflacao;CDI=20.00")
+           (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                           "test-asset-allocation" tc-name
+                                           #:strip-tag "script"))
+                  (html (gnc:options->render asset-allocation-uuid options
+                                             "test-asset-allocation" tc-name))
+                  (tbl-data (extract-alloc-table-data-json html))
+                  (trows (if tbl-data (vector->list (assoc-ref tbl-data "rows")) '()))
+                  (macro-rows (filter-map (lambda (r) (and (equal? #t (assoc-ref r "isMacro")) r)) trows))
+                  (gc-rows (filter-map (lambda (r) (and (equal? (assoc-ref r "macroName") "Grandchild") r)) macro-rows))
+                  (gc-row (and (= 1 (length gc-rows)) (car gc-rows)))
+                  (par-row (find (lambda (r) (equal? (assoc-ref r "macroName") "Parent")) macro-rows))
+                  (gp-row (find (lambda (r) (equal? (assoc-ref r "macroName") "Grandparent")) macro-rows))
+                  (dup-arrow-rows (filter-map (lambda (r)
+                                                (and (string-contains (or (assoc-ref r "macroName") "") "↳") r))
+                                              macro-rows))
+                  (gc-tr-rows
+                   (filter-map (lambda (tr) (and (string-contains (sxml->text tr) "Grandchild") tr))
+                               ((sxpath '(// (table (@ (equal? (class "aa-alloc-tbl")))) tbody tr)) sxml)))
+                  (opt-data (extract-opt-data-json html))
+                  (pg-names (if opt-data
+                                (map (lambda (g) (assoc-ref g "name"))
+                                     (vector->list (assoc-ref opt-data "parentGroups")))
+                                '()))
+                  (contrib (extract-contrib-data-json html))
+                  (cnames (if contrib (vector->list (assoc-ref contrib "names")) '())))
+             (test-assert (format #f "~a: depth-2 Grandchild renders once with non-zero rollup, parentGroups, and contrib" tc-name)
+               (and sxml tbl-data opt-data contrib
+                    (= 1 (length gc-rows))
+                    (= 1 (length gc-tr-rows))
+                    (null? dup-arrow-rows)
+                    (equal? #t (assoc-ref gc-row "isSubMacro"))
+                    (> (assoc-ref gc-row "actualVal") 1000.0)
+                    par-row gp-row
+                    (< (abs (- (assoc-ref par-row "actualVal") (assoc-ref gc-row "actualVal"))) 1e-4)
+                    (> (assoc-ref gp-row "actualVal") (assoc-ref par-row "actualVal"))
+                    (string-contains (sxml->text (car gc-tr-rows)) "Sub-Macro")
+                    (member "Grandparent" pg-names)
+                    (member "Parent" pg-names)
+                    (member "Grandchild" cnames))))))
+       '("depth2-clean" "depth2-arrow-healed")
+       '("Grandchild" "↳ Grandchild")))
     (teardown)))

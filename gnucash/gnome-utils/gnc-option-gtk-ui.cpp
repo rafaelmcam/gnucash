@@ -27,10 +27,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iomanip>
 #include <locale>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1961,6 +1963,7 @@ enum AllocationColumns
 enum MacroClassColumns
 {
     MACRO_COL_NAME = 0,
+    MACRO_COL_PARENT,
     MACRO_COL_EXPLICIT_VAL,
     MACRO_COL_EXPLICIT_TEXT,
     MACRO_COL_ACCTS_SUM_VAL,
@@ -1970,15 +1973,17 @@ enum MacroClassColumns
     MACRO_COL_OPT_MIN_TEXT,
     MACRO_COL_OPT_MAX_TEXT,
     MACRO_COL_ACCOUNTS_DESC,
+    MACRO_COL_WEIGHT,
     NUM_MACRO_COLS
 };
 
 struct MacroClassEntry
 {
     std::string name;
-    double explicit_target = -1.0; // < 0 means null/unset (inherit accounts sum)
+    double explicit_target = -1.0; // < 0 means null/unset (inherit sub-items sum)
     double opt_min = -1.0; // < 0 means inherit default from Optimization tab
     double opt_max = -1.0; // < 0 means inherit default from Optimization tab
+    std::string parent;    // empty means top-level root macro class
 };
 
 std::string
@@ -1997,6 +2002,16 @@ trim_ws(const std::string& s)
         return {};
     auto last = s.find_last_not_of(" \t\r\n");
     return s.substr(first, last - first + 1);
+}
+
+std::string
+strip_macro_combo_prefix(const std::string& s)
+{
+    std::string out = trim_ws(s);
+    static const std::string arrow = "\xE2\x86\xB3"; // UTF-8 "↳"
+    while (out.size() >= arrow.size() && out.compare(0, arrow.size(), arrow) == 0)
+        out = trim_ws(out.substr(arrow.size()));
+    return out;
 }
 
 std::string
@@ -2216,6 +2231,8 @@ parse_macro_classes_string(const std::string& raw)
                 if (parse_optional_percentage(parts[2].c_str(), mv))
                     entry.opt_max = mv;
             }
+            if (parts.size() >= 4)
+                entry.parent = trim_ws(unescape_alloc_token(parts[3]));
         }
         bool dup = std::any_of(result.begin(), result.end(),
                                [&entry](const auto& p) { return p.name == entry.name; });
@@ -2241,7 +2258,7 @@ serialize_macro_classes(const std::vector<MacroClassEntry>& list)
         oss << escape_alloc_token(entry.name) << '=';
         if (entry.explicit_target >= 0.0)
             oss << format_allocation_number(entry.explicit_target);
-        if (entry.opt_min >= 0.0 || entry.opt_max >= 0.0)
+        if (!entry.parent.empty() || entry.opt_min >= 0.0 || entry.opt_max >= 0.0)
         {
             oss << '|';
             if (entry.opt_min >= 0.0)
@@ -2249,6 +2266,8 @@ serialize_macro_classes(const std::vector<MacroClassEntry>& list)
             oss << '|';
             if (entry.opt_max >= 0.0)
                 oss << format_allocation_number(entry.opt_max);
+            if (!entry.parent.empty())
+                oss << '|' << escape_alloc_token(entry.parent);
         }
     }
     return oss.str();
@@ -2364,6 +2383,218 @@ struct AllocationTotalsSnapshot
     std::map<std::string, MacroAccountSummary> summaries;
 };
 
+struct MacroEvalNode
+{
+    double sub_items_sum = 0.0;
+    bool has_sub_targets = false;
+    bool has_children = false;
+    double effective = -1.0;
+    double eff_opt_min = 0.0;
+    double eff_opt_max = 100.0;
+};
+
+struct MacroTreeEval
+{
+    std::map<std::string, MacroEvalNode> nodes;
+    std::vector<size_t> root_indices;
+    std::map<size_t, std::vector<size_t>> children_by_idx;
+    double root_effective_sum = 0.0;
+    double root_opt_min_sum = 0.0;
+    double root_opt_max_sum = 0.0;
+    bool has_any_opt_max = false;
+    std::string hierarchy_err;
+    std::string violated_name;
+    double violated_sum = 0.0;
+    double violated_cap = 0.0;
+    std::string bounds_violated_msg;
+};
+
+bool
+is_macro_descendant_or_self(const std::vector<MacroClassEntry>& macros,
+                            const std::string& candidate_parent,
+                            const std::string& child_name)
+{
+    if (candidate_parent.empty() || candidate_parent == child_name)
+        return candidate_parent == child_name;
+    std::map<std::string, std::string> parent_of;
+    for (const auto& m : macros)
+        parent_of[m.name] = m.parent;
+    std::string cur = candidate_parent;
+    std::set<std::string> visited;
+    while (!cur.empty())
+    {
+        if (cur == child_name)
+            return true;
+        if (!visited.insert(cur).second)
+            return true;
+        auto it = parent_of.find(cur);
+        if (it == parent_of.end())
+            break;
+        cur = it->second;
+    }
+    return false;
+}
+
+MacroTreeEval
+compute_macro_tree_eval(const std::vector<MacroClassEntry>& macros,
+                        const std::map<std::string, MacroAccountSummary>& summaries)
+{
+    MacroTreeEval res;
+    std::map<std::string, size_t> name_to_idx;
+    for (size_t i = 0; i < macros.size(); ++i)
+        name_to_idx[macros[i].name] = i;
+
+    std::vector<bool> treated_root(macros.size(), false);
+    for (size_t i = 0; i < macros.size(); ++i)
+    {
+        const auto& m = macros[i];
+        if (m.opt_max >= 0.0)
+            res.has_any_opt_max = true;
+        if (m.parent.empty())
+        {
+            treated_root[i] = true;
+            res.root_indices.push_back(i);
+            continue;
+        }
+        auto pit = name_to_idx.find(m.parent);
+        if (pit == name_to_idx.end())
+        {
+            if (res.hierarchy_err.empty())
+                res.hierarchy_err = m.name + " -> " + m.parent;
+            treated_root[i] = true;
+            res.root_indices.push_back(i);
+            continue;
+        }
+        if (pit->second == i || is_macro_descendant_or_self(macros, m.parent, m.name))
+        {
+            // Cycle check: walk upwards from parent to see if we hit m.name
+            std::set<std::string> vis;
+            std::string cur = m.parent;
+            bool cyc = false;
+            while (!cur.empty())
+            {
+                if (cur == m.name) { cyc = true; break; }
+                if (!vis.insert(cur).second) { cyc = true; break; }
+                auto mit = name_to_idx.find(cur);
+                if (mit == name_to_idx.end()) break;
+                cur = macros[mit->second].parent;
+            }
+            if (cyc)
+            {
+                if (res.hierarchy_err.empty())
+                    res.hierarchy_err = m.name + " <-> " + m.parent;
+                treated_root[i] = true;
+                res.root_indices.push_back(i);
+                continue;
+            }
+        }
+        res.children_by_idx[pit->second].push_back(i);
+    }
+
+    std::set<size_t> visiting;
+    std::function<MacroEvalNode(size_t)> eval_node = [&](size_t idx) -> MacroEvalNode {
+        const auto& m = macros[idx];
+        auto it_existing = res.nodes.find(m.name);
+        if (it_existing != res.nodes.end())
+            return it_existing->second;
+        if (!visiting.insert(idx).second)
+            return MacroEvalNode{};
+
+        MacroEvalNode ev;
+        const auto& cidxs = res.children_by_idx[idx];
+        ev.has_children = !cidxs.empty();
+
+        double children_eff_sum = 0.0;
+        bool any_child_tgt = false;
+        double child_min_sum = 0.0;
+        double child_max_sum = 0.0;
+        for (size_t cidx : cidxs)
+        {
+            MacroEvalNode cev = eval_node(cidx);
+            if (cev.effective >= 0.0)
+            {
+                children_eff_sum += cev.effective;
+                any_child_tgt = true;
+            }
+            child_min_sum += cev.eff_opt_min;
+            child_max_sum += cev.eff_opt_max;
+        }
+
+        double direct_accts_sum = 0.0;
+        bool has_direct_targeted = false;
+        bool has_direct_assigned = false;
+        if (auto sit = summaries.find(m.name); sit != summaries.end())
+        {
+            direct_accts_sum = sit->second.accounts_sum;
+            has_direct_targeted = sit->second.has_targeted_accounts;
+            has_direct_assigned = !sit->second.account_names.empty() || has_direct_targeted;
+        }
+
+        ev.sub_items_sum = children_eff_sum + direct_accts_sum;
+        ev.has_sub_targets = any_child_tgt || has_direct_targeted;
+        ev.effective = (m.explicit_target >= 0.0)
+                           ? m.explicit_target
+                           : (ev.has_sub_targets ? ev.sub_items_sum : -1.0);
+
+        if (m.explicit_target >= 0.0 && ev.sub_items_sum > m.explicit_target + 0.01 &&
+            res.violated_name.empty())
+        {
+            res.violated_name = m.name;
+            res.violated_sum = ev.sub_items_sum;
+            res.violated_cap = m.explicit_target;
+        }
+
+        if (m.opt_min >= 0.0 && m.opt_max >= 0.0 && m.opt_min > m.opt_max + 0.01 &&
+            res.bounds_violated_msg.empty())
+        {
+            res.bounds_violated_msg = m.name + ": Opt Min (" +
+                format_allocation_number(m.opt_min) + "%) > Opt Max (" +
+                format_allocation_number(m.opt_max) + "%)";
+        }
+
+        double own_lo = (m.opt_min >= 0.0) ? m.opt_min : 0.0;
+        double own_hi = (m.opt_max >= 0.0) ? m.opt_max : 100.0;
+        if (ev.has_children)
+        {
+            if (m.opt_max >= 0.0 && child_min_sum > m.opt_max + 0.01 &&
+                res.bounds_violated_msg.empty())
+            {
+                res.bounds_violated_msg = m.name + ": children Min sum (" +
+                    format_allocation_number(child_min_sum) + "%) > Opt Max (" +
+                    format_allocation_number(m.opt_max) + "%)";
+            }
+            if (!has_direct_assigned && m.opt_min >= 0.0 &&
+                child_max_sum < m.opt_min - 0.01 && res.bounds_violated_msg.empty())
+            {
+                res.bounds_violated_msg = m.name + ": children Max sum (" +
+                    format_allocation_number(child_max_sum) + "%) < Opt Min (" +
+                    format_allocation_number(m.opt_min) + "%)";
+            }
+            ev.eff_opt_min = std::max(own_lo, child_min_sum);
+            ev.eff_opt_max = has_direct_assigned ? own_hi : std::min(own_hi, child_max_sum);
+        }
+        else
+        {
+            ev.eff_opt_min = own_lo;
+            ev.eff_opt_max = own_hi;
+        }
+
+        visiting.erase(idx);
+        res.nodes[m.name] = ev;
+        return ev;
+    };
+
+    for (size_t ridx : res.root_indices)
+    {
+        MacroEvalNode rev = eval_node(ridx);
+        if (rev.effective >= 0.0)
+            res.root_effective_sum += rev.effective;
+        res.root_opt_min_sum += rev.eff_opt_min;
+        res.root_opt_max_sum += rev.eff_opt_max;
+    }
+    return res;
+}
+
 } // namespace
 
 class GncGtkAccountAllocationUIItem;
@@ -2386,7 +2617,8 @@ widget_toplevel_window(GtkWidget* w)
 class GncGtkMacroClassesUIItem : public GncOptionGtkUIItem
 {
 public:
-    GncGtkMacroClassesUIItem(GtkWidget* tree_view, GtkListStore* store,
+    GncGtkMacroClassesUIItem(GtkWidget* tree_view, GtkTreeStore* store,
+                             GtkListStore* parent_combo_store,
                              GtkLabel* status_label,
                              GtkTreeViewColumn* name_col,
                              GncOption* option);
@@ -2406,6 +2638,8 @@ public:
         bool outside_macros_has_target);
     void on_name_cell_edited(const gchar* path_str, const gchar* new_text,
                              GncOption* option);
+    void on_parent_cell_edited(const gchar* path_str, const gchar* new_text,
+                               GncOption* option);
     void on_explicit_cell_edited(const gchar* path_str, const gchar* new_text,
                                  GncOption* option);
     void on_opt_min_cell_edited(const gchar* path_str, const gchar* new_text,
@@ -2413,18 +2647,28 @@ public:
     void on_opt_max_cell_edited(const gchar* path_str, const gchar* new_text,
                                 GncOption* option);
     void on_add_clicked(GncOption* option);
+    void on_add_child_clicked(GncOption* option);
     void on_remove_clicked(GncOption* option);
     void on_clear_targets_clicked(GncOption* option);
     void on_hierarchy_changed();
 
 private:
+    int find_macro_idx_by_path(const gchar* path_str) const;
+    int find_macro_idx_by_name(const std::string& name) const;
+    bool find_tree_path_by_name(GtkTreeIter* parent_iter,
+                                const std::string& name,
+                                GtkTreePath** out_path) const;
+    void append_macro_tree_node(const MacroClassEntry& entry,
+                                GtkTreeIter* parent_iter,
+                                const MacroTreeEval& eval);
     void populate_list();
-    void update_status_label();
+    void update_status_label(const MacroTreeEval* precomputed = nullptr);
     std::string make_unique_macro_name() const;
     void notify_alloc_peer(const std::string& renamed_from = "",
                            const std::string& renamed_to = "");
 
-    GtkListStore* m_store;
+    GtkTreeStore* m_store;
+    GtkListStore* m_parent_combo_store;
     GtkLabel* m_status_label;
     GtkTreeViewColumn* m_name_col;
     GncOption* m_option;
@@ -2520,9 +2764,25 @@ public:
         if (!gtk_tree_model_get_iter_from_string(model, &iter, path_str))
             return;
 
-        std::string selected = new_text ? trim_ws(new_text) : std::string{};
+        std::string raw_text = new_text ? std::string{new_text} : std::string{};
+        std::string selected = trim_ws(raw_text);
         if (selected == _("(None)") || selected == "(None)")
             selected.clear();
+        else if (auto dit = m_combo_display_to_name.find(raw_text);
+                 dit != m_combo_display_to_name.end())
+            selected = dit->second;
+        else if (auto dit = m_combo_display_to_name.find(selected);
+                 dit != m_combo_display_to_name.end())
+            selected = dit->second;
+        else
+        {
+            std::string stripped = strip_macro_combo_prefix(selected);
+            if (auto dit = m_combo_display_to_name.find(stripped);
+                dit != m_combo_display_to_name.end())
+                selected = dit->second;
+            else
+                selected = stripped;
+        }
 
         gchar* guid = nullptr;
         gtk_tree_model_get(model, &iter, ALLOC_COL_GUID, &guid, -1);
@@ -2614,49 +2874,77 @@ public:
             }
         }
 
-        /* Rebuild dropdown list model */
+        /* Rebuild dropdown list model in hierarchical DFS order */
         gtk_list_store_clear(m_combo_store);
+        m_combo_display_to_name.clear();
         GtkTreeIter combo_iter;
         gtk_list_store_append(m_combo_store, &combo_iter);
         gtk_list_store_set(m_combo_store, &combo_iter, 0, _("(None)"), -1);
-        for (const auto& entry : macro_list)
-        {
+        auto pre_eval = compute_macro_tree_eval(macro_list, {});
+        std::function<void(size_t, int)> append_combo_dfs = [&](size_t idx, int depth) {
+            const auto& entry = macro_list[idx];
+            std::string display;
+            if (depth > 0)
+            {
+                for (int d = 1; d < depth; ++d)
+                    display += "  ";
+                display += "↳ ";
+            }
+            display += entry.name;
+            m_combo_display_to_name[display] = entry.name;
+            m_combo_display_to_name[trim_ws(display)] = entry.name;
+            m_combo_display_to_name[entry.name] = entry.name;
             gtk_list_store_append(m_combo_store, &combo_iter);
-            gtk_list_store_set(m_combo_store, &combo_iter, 0, entry.name.c_str(), -1);
-        }
+            gtk_list_store_set(m_combo_store, &combo_iter, 0, display.c_str(), -1);
+            if (auto cit = pre_eval.children_by_idx.find(idx);
+                cit != pre_eval.children_by_idx.end())
+            {
+                for (size_t cidx : cit->second)
+                    append_combo_dfs(cidx, depth + 1);
+            }
+        };
+        for (size_t ridx : pre_eval.root_indices)
+            append_combo_dfs(ridx, 0);
 
-        /* Remove assignments pointing to deleted macro classes */
+        /* Heal corrupted "↳ Name" assignments or remove ones pointing to deleted macro classes */
         for (auto it = m_account_macros.begin(); it != m_account_macros.end();)
         {
             bool exists = std::any_of(macro_list.begin(), macro_list.end(),
                                       [&](const auto& p) { return p.name == it->second; });
-            if (!exists)
+            if (exists)
+            {
+                ++it;
+                continue;
+            }
+            std::string healed = strip_macro_combo_prefix(it->second);
+            bool healed_exists =
+                !healed.empty() &&
+                std::any_of(macro_list.begin(), macro_list.end(),
+                            [&](const auto& p) { return p.name == healed; });
+            if (healed_exists)
+            {
+                it->second = std::move(healed);
+                changed = true;
+                ++it;
+            }
+            else
             {
                 it = m_account_macros.erase(it);
                 changed = true;
             }
-            else
-                ++it;
         }
 
         update_tree_macro_names_from_map();
         auto snapshot = compute_allocation_snapshot();
-        m_macro_explicit_cache.clear();
+        m_macro_entries_cache = macro_list;
+        auto tree_eval = compute_macro_tree_eval(macro_list, snapshot.summaries);
         m_macro_effective_cache.clear();
         for (const auto& entry : macro_list)
         {
-            m_macro_explicit_cache[entry.name] = entry.explicit_target;
-            double acct_sum = 0.0;
-            bool has_targeted = false;
-            if (auto sit = snapshot.summaries.find(entry.name); sit != snapshot.summaries.end())
-            {
-                acct_sum = sit->second.accounts_sum;
-                has_targeted = sit->second.has_targeted_accounts;
-            }
-            m_macro_effective_cache[entry.name] =
-                (entry.explicit_target >= 0.0)
-                    ? entry.explicit_target
-                    : (has_targeted ? acct_sum : -1.0);
+            double eff = -1.0;
+            if (auto eit = tree_eval.nodes.find(entry.name); eit != tree_eval.nodes.end())
+                eff = eit->second.effective;
+            m_macro_effective_cache[entry.name] = eff;
         }
         recompute_totals();
         refresh_macro_effective_cells();
@@ -2715,23 +3003,15 @@ private:
             return;
         m_syncing = true;
         auto snapshot = compute_allocation_snapshot();
-        const auto& macro_list = peer->get_macro_list();
-        m_macro_explicit_cache.clear();
+        m_macro_entries_cache = peer->get_macro_list();
+        auto tree_eval = compute_macro_tree_eval(m_macro_entries_cache, snapshot.summaries);
         m_macro_effective_cache.clear();
-        for (const auto& entry : macro_list)
+        for (const auto& entry : m_macro_entries_cache)
         {
-            m_macro_explicit_cache[entry.name] = entry.explicit_target;
-            double acct_sum = 0.0;
-            bool has_targeted = false;
-            if (auto sit = snapshot.summaries.find(entry.name); sit != snapshot.summaries.end())
-            {
-                acct_sum = sit->second.accounts_sum;
-                has_targeted = sit->second.has_targeted_accounts;
-            }
-            m_macro_effective_cache[entry.name] =
-                (entry.explicit_target >= 0.0)
-                    ? entry.explicit_target
-                    : (has_targeted ? acct_sum : -1.0);
+            double eff = -1.0;
+            if (auto eit = tree_eval.nodes.find(entry.name); eit != tree_eval.nodes.end())
+                eff = eit->second.effective;
+            m_macro_effective_cache[entry.name] = eff;
         }
         recompute_totals();
         refresh_macro_effective_cells();
@@ -2934,34 +3214,15 @@ private:
         }
 
         auto snapshot = compute_allocation_snapshot();
-        double macro_effective_sum = 0.0;
-        std::string violated_name;
-        double violated_sum = 0.0;
-        double violated_cap = 0.0;
+        auto tree_eval = compute_macro_tree_eval(m_macro_entries_cache, snapshot.summaries);
+        double macro_effective_sum = tree_eval.root_effective_sum;
+        std::string violated_name = tree_eval.violated_name;
+        double violated_sum = tree_eval.violated_sum;
+        double violated_cap = tree_eval.violated_cap;
 
-        for (const auto& [name, explicit_val] : m_macro_explicit_cache)
-        {
-            double acct_sum = 0.0;
-            bool has_targeted = false;
-            if (auto sit = snapshot.summaries.find(name); sit != snapshot.summaries.end())
-            {
-                acct_sum = sit->second.accounts_sum;
-                has_targeted = sit->second.has_targeted_accounts;
-            }
-            if (explicit_val >= 0.0 && acct_sum > explicit_val + 0.01 && violated_name.empty())
-            {
-                violated_name = name;
-                violated_sum = acct_sum;
-                violated_cap = explicit_val;
-            }
-            if (explicit_val >= 0.0)
-                macro_effective_sum += explicit_val;
-            else if (has_targeted)
-                macro_effective_sum += acct_sum;
-        }
         for (const auto& [name, summary] : snapshot.summaries)
         {
-            if (m_macro_explicit_cache.find(name) == m_macro_explicit_cache.end() &&
+            if (tree_eval.nodes.find(name) == tree_eval.nodes.end() &&
                 summary.has_targeted_accounts)
                 macro_effective_sum += summary.accounts_sum;
         }
@@ -2969,14 +3230,22 @@ private:
         double total = snapshot.outside_macros_direct + macro_effective_sum;
         std::string total_str = format_allocation_number(total);
         gchar* markup = nullptr;
-        if (!violated_name.empty())
+        if (!tree_eval.hierarchy_err.empty())
+        {
+            gchar* esc = g_markup_escape_text(tree_eval.hierarchy_err.c_str(), -1);
+            markup = g_strdup_printf(
+                "<span foreground='#c0392b'><b>%s (%s)</b></span>",
+                _("Invalid Macro Class hierarchy"), esc);
+            g_free(esc);
+        }
+        else if (!violated_name.empty())
         {
             std::string sum_str = format_allocation_number(violated_sum);
             std::string cap_str = format_allocation_number(violated_cap);
             gchar* esc = g_markup_escape_text(violated_name.c_str(), -1);
             markup = g_strdup_printf(
                 "<span foreground='#c0392b'><b>%s \"%s\": %s%% &gt; %s%%</b></span>",
-                _("Macro accounts sum exceeds target"), esc,
+                _("Sub-items sum exceeds target in"), esc,
                 sum_str.c_str(), cap_str.c_str());
             g_free(esc);
         }
@@ -3082,18 +3351,21 @@ private:
     GncOption* m_option;
     std::map<std::string, double> m_allocations;
     std::map<std::string, std::string> m_account_macros;
-    std::map<std::string, double> m_macro_explicit_cache;
+    std::vector<MacroClassEntry> m_macro_entries_cache;
+    std::map<std::string, std::string> m_combo_display_to_name;
     std::map<std::string, double> m_macro_effective_cache;
     bool m_syncing{false};
 };
 
 GncGtkMacroClassesUIItem::GncGtkMacroClassesUIItem(GtkWidget* tree_view,
-                                                   GtkListStore* store,
+                                                   GtkTreeStore* store,
+                                                   GtkListStore* parent_combo_store,
                                                    GtkLabel* status_label,
                                                    GtkTreeViewColumn* name_col,
                                                    GncOption* option) :
     GncOptionGtkUIItem{tree_view, GncOptionUIType::MACRO_CLASSES},
     m_store{store},
+    m_parent_combo_store{GTK_LIST_STORE(g_object_ref(parent_combo_store))},
     m_status_label{status_label},
     m_name_col{name_col},
     m_option{option}
@@ -3106,6 +3378,8 @@ GncGtkMacroClassesUIItem::~GncGtkMacroClassesUIItem()
     s_macro_ui_items.erase(
         std::remove(s_macro_ui_items.begin(), s_macro_ui_items.end(), this),
         s_macro_ui_items.end());
+    if (m_parent_combo_store)
+        g_object_unref(m_parent_combo_store);
 }
 
 void
@@ -3134,17 +3408,67 @@ GncGtkMacroClassesUIItem::update_account_summaries(
     populate_list();
 }
 
+int
+GncGtkMacroClassesUIItem::find_macro_idx_by_name(const std::string& name) const
+{
+    for (size_t i = 0; i < m_macros.size(); ++i)
+    {
+        if (m_macros[i].name == name)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int
+GncGtkMacroClassesUIItem::find_macro_idx_by_path(const gchar* path_str) const
+{
+    if (!path_str || !m_store)
+        return -1;
+    GtkTreeIter iter;
+    auto model = GTK_TREE_MODEL(m_store);
+    if (!gtk_tree_model_get_iter_from_string(model, &iter, path_str))
+        return -1;
+    gchar* name_c = nullptr;
+    gtk_tree_model_get(model, &iter, MACRO_COL_NAME, &name_c, -1);
+    std::string name = name_c ? name_c : "";
+    g_free(name_c);
+    return find_macro_idx_by_name(name);
+}
+
+bool
+GncGtkMacroClassesUIItem::find_tree_path_by_name(GtkTreeIter* parent_iter,
+                                                 const std::string& name,
+                                                 GtkTreePath** out_path) const
+{
+    auto model = GTK_TREE_MODEL(m_store);
+    GtkTreeIter iter;
+    bool ok = parent_iter
+                  ? gtk_tree_model_iter_children(model, &iter, parent_iter)
+                  : gtk_tree_model_get_iter_first(model, &iter);
+    while (ok)
+    {
+        gchar* cur_c = nullptr;
+        gtk_tree_model_get(model, &iter, MACRO_COL_NAME, &cur_c, -1);
+        bool match = (cur_c && name == cur_c);
+        g_free(cur_c);
+        if (match)
+        {
+            *out_path = gtk_tree_model_get_path(model, &iter);
+            return true;
+        }
+        if (find_tree_path_by_name(&iter, name, out_path))
+            return true;
+        ok = gtk_tree_model_iter_next(model, &iter);
+    }
+    return false;
+}
+
 void
 GncGtkMacroClassesUIItem::on_name_cell_edited(const gchar* path_str,
                                               const gchar* new_text,
                                               GncOption* option)
 {
-    auto path = gtk_tree_path_new_from_string(path_str);
-    if (!path)
-        return;
-    int* indices = gtk_tree_path_get_indices(path);
-    int idx = indices ? indices[0] : -1;
-    gtk_tree_path_free(path);
+    int idx = find_macro_idx_by_path(path_str);
     if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
         return;
 
@@ -3163,6 +3487,11 @@ GncGtkMacroClassesUIItem::on_name_cell_edited(const gchar* path_str,
     }
 
     m_macros[idx].name = trimmed;
+    for (auto& entry : m_macros)
+    {
+        if (entry.parent == old_name)
+            entry.parent = trimmed;
+    }
     if (auto sit = m_summaries.find(old_name); sit != m_summaries.end())
     {
         m_summaries[trimmed] = std::move(sit->second);
@@ -3174,16 +3503,42 @@ GncGtkMacroClassesUIItem::on_name_cell_edited(const gchar* path_str,
 }
 
 void
+GncGtkMacroClassesUIItem::on_parent_cell_edited(const gchar* path_str,
+                                                const gchar* new_text,
+                                                GncOption* option)
+{
+    int idx = find_macro_idx_by_path(path_str);
+    if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
+        return;
+
+    std::string selected = new_text ? trim_ws(new_text) : std::string{};
+    if (selected == _("(None)") || selected == "(None)")
+        selected.clear();
+
+    auto& entry = m_macros[idx];
+    if (entry.parent == selected)
+        return;
+
+    if (!selected.empty())
+    {
+        if (find_macro_idx_by_name(selected) < 0)
+            return;
+        if (is_macro_descendant_or_self(m_macros, selected, entry.name))
+            return;
+    }
+
+    entry.parent = selected;
+    populate_list();
+    notify_alloc_peer();
+    gnc_option_changed_widget_cb(get_widget(), option);
+}
+
+void
 GncGtkMacroClassesUIItem::on_explicit_cell_edited(const gchar* path_str,
                                                   const gchar* new_text,
                                                   GncOption* option)
 {
-    auto path = gtk_tree_path_new_from_string(path_str);
-    if (!path)
-        return;
-    int* indices = gtk_tree_path_get_indices(path);
-    int idx = indices ? indices[0] : -1;
-    gtk_tree_path_free(path);
+    int idx = find_macro_idx_by_path(path_str);
     if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
         return;
 
@@ -3202,12 +3557,7 @@ GncGtkMacroClassesUIItem::on_opt_min_cell_edited(const gchar* path_str,
                                                  const gchar* new_text,
                                                  GncOption* option)
 {
-    auto path = gtk_tree_path_new_from_string(path_str);
-    if (!path)
-        return;
-    int* indices = gtk_tree_path_get_indices(path);
-    int idx = indices ? indices[0] : -1;
-    gtk_tree_path_free(path);
+    int idx = find_macro_idx_by_path(path_str);
     if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
         return;
 
@@ -3225,12 +3575,7 @@ GncGtkMacroClassesUIItem::on_opt_max_cell_edited(const gchar* path_str,
                                                  const gchar* new_text,
                                                  GncOption* option)
 {
-    auto path = gtk_tree_path_new_from_string(path_str);
-    if (!path)
-        return;
-    int* indices = gtk_tree_path_get_indices(path);
-    int idx = indices ? indices[0] : -1;
-    gtk_tree_path_free(path);
+    int idx = find_macro_idx_by_path(path_str);
     if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
         return;
 
@@ -3266,15 +3611,51 @@ GncGtkMacroClassesUIItem::on_add_clicked(GncOption* option)
 {
     MacroClassEntry entry;
     entry.name = make_unique_macro_name();
+    std::string created = entry.name;
     m_macros.push_back(std::move(entry));
     populate_list();
     notify_alloc_peer();
     gnc_option_changed_widget_cb(get_widget(), option);
 
-    auto path = gtk_tree_path_new_from_indices(
-        static_cast<gint>(m_macros.size() - 1), -1);
-    gtk_tree_view_set_cursor(GTK_TREE_VIEW(get_widget()), path, m_name_col, TRUE);
-    gtk_tree_path_free(path);
+    GtkTreePath* path = nullptr;
+    if (find_tree_path_by_name(nullptr, created, &path) && path)
+    {
+        gtk_tree_view_set_cursor(GTK_TREE_VIEW(get_widget()), path, m_name_col, TRUE);
+        gtk_tree_path_free(path);
+    }
+}
+
+void
+GncGtkMacroClassesUIItem::on_add_child_clicked(GncOption* option)
+{
+    std::string parent_name;
+    auto selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(get_widget()));
+    GtkTreeModel* model = nullptr;
+    GtkTreeIter iter;
+    if (gtk_tree_selection_get_selected(selection, &model, &iter))
+    {
+        gchar* cur_c = nullptr;
+        gtk_tree_model_get(model, &iter, MACRO_COL_NAME, &cur_c, -1);
+        if (cur_c)
+            parent_name = cur_c;
+        g_free(cur_c);
+    }
+
+    MacroClassEntry entry;
+    entry.name = make_unique_macro_name();
+    entry.parent = parent_name;
+    std::string created = entry.name;
+    m_macros.push_back(std::move(entry));
+    populate_list();
+    notify_alloc_peer();
+    gnc_option_changed_widget_cb(get_widget(), option);
+
+    GtkTreePath* path = nullptr;
+    if (find_tree_path_by_name(nullptr, created, &path) && path)
+    {
+        gtk_tree_view_set_cursor(GTK_TREE_VIEW(get_widget()), path, m_name_col, TRUE);
+        gtk_tree_path_free(path);
+    }
 }
 
 void
@@ -3285,17 +3666,22 @@ GncGtkMacroClassesUIItem::on_remove_clicked(GncOption* option)
     GtkTreeIter iter;
     if (!gtk_tree_selection_get_selected(selection, &model, &iter))
         return;
-    auto path = gtk_tree_model_get_path(model, &iter);
-    if (!path)
-        return;
-    int* indices = gtk_tree_path_get_indices(path);
-    int idx = indices ? indices[0] : -1;
-    gtk_tree_path_free(path);
+    gchar* name_c = nullptr;
+    gtk_tree_model_get(model, &iter, MACRO_COL_NAME, &name_c, -1);
+    std::string removed_name = name_c ? name_c : "";
+    g_free(name_c);
+    int idx = find_macro_idx_by_name(removed_name);
     if (idx < 0 || static_cast<size_t>(idx) >= m_macros.size())
         return;
 
-    m_summaries.erase(m_macros[idx].name);
+    std::string promoted_parent = m_macros[idx].parent;
+    m_summaries.erase(removed_name);
     m_macros.erase(m_macros.begin() + idx);
+    for (auto& entry : m_macros)
+    {
+        if (entry.parent == removed_name)
+            entry.parent = promoted_parent;
+    }
     populate_list();
     notify_alloc_peer();
     gnc_option_changed_widget_cb(get_widget(), option);
@@ -3340,84 +3726,63 @@ GncGtkMacroClassesUIItem::notify_alloc_peer(const std::string& renamed_from,
 }
 
 void
-GncGtkMacroClassesUIItem::update_status_label()
+GncGtkMacroClassesUIItem::update_status_label(const MacroTreeEval* precomputed)
 {
-    double eff_sum = 0.0;
-    double opt_min_sum = 0.0;
-    std::string violated_name;
-    double violated_sum = 0.0;
-    double violated_cap = 0.0;
-    std::string bounds_violated_name;
-    double bounds_min = 0.0;
-    double bounds_max = 0.0;
+    MacroTreeEval local_eval;
+    const MacroTreeEval& eval = precomputed
+                                    ? *precomputed
+                                    : (local_eval = compute_macro_tree_eval(m_macros, m_summaries), local_eval);
 
-    for (const auto& entry : m_macros)
-    {
-        const auto& name = entry.name;
-        double explicit_val = entry.explicit_target;
-        double acct_sum = 0.0;
-        bool has_targeted = false;
-        if (auto it = m_summaries.find(name); it != m_summaries.end())
-        {
-            acct_sum = it->second.accounts_sum;
-            has_targeted = it->second.has_targeted_accounts;
-        }
-        if (explicit_val >= 0.0 && acct_sum > explicit_val + 0.01 && violated_name.empty())
-        {
-            violated_name = name;
-            violated_sum = acct_sum;
-            violated_cap = explicit_val;
-        }
-        if (entry.opt_min >= 0.0)
-            opt_min_sum += entry.opt_min;
-        if (entry.opt_min >= 0.0 && entry.opt_max >= 0.0 &&
-            entry.opt_min > entry.opt_max + 0.01 && bounds_violated_name.empty())
-        {
-            bounds_violated_name = name;
-            bounds_min = entry.opt_min;
-            bounds_max = entry.opt_max;
-        }
-        if (explicit_val >= 0.0)
-            eff_sum += explicit_val;
-        else if (has_targeted)
-            eff_sum += acct_sum;
-    }
-
+    double eff_sum = eval.root_effective_sum;
     double grand_total = m_outside_macros_direct + eff_sum;
     std::string macro_str = format_allocation_number(eff_sum);
     std::string total_str = format_allocation_number(grand_total);
     gchar* markup = nullptr;
-    if (!violated_name.empty())
+    if (!eval.hierarchy_err.empty())
     {
-        std::string vsum_str = format_allocation_number(violated_sum);
-        std::string vcap_str = format_allocation_number(violated_cap);
-        gchar* esc = g_markup_escape_text(violated_name.c_str(), -1);
+        gchar* esc = g_markup_escape_text(eval.hierarchy_err.c_str(), -1);
+        markup = g_strdup_printf(
+            "<span foreground='#c0392b'><b>%s: %zu  |  %s (%s)</b></span>",
+            _("Macro Classes"), m_macros.size(),
+            _("Invalid hierarchy"), esc);
+        g_free(esc);
+    }
+    else if (!eval.violated_name.empty())
+    {
+        std::string vsum_str = format_allocation_number(eval.violated_sum);
+        std::string vcap_str = format_allocation_number(eval.violated_cap);
+        gchar* esc = g_markup_escape_text(eval.violated_name.c_str(), -1);
         markup = g_strdup_printf(
             "<span foreground='#c0392b'><b>%s: %zu  |  %s \"%s\": %s%% &gt; %s%%</b></span>",
             _("Macro Classes"), m_macros.size(),
-            _("Accounts sum exceeds target in"), esc,
+            _("Sub-items sum exceeds target in"), esc,
             vsum_str.c_str(), vcap_str.c_str());
         g_free(esc);
     }
-    else if (!bounds_violated_name.empty())
+    else if (!eval.bounds_violated_msg.empty())
     {
-        std::string bmin_str = format_allocation_number(bounds_min);
-        std::string bmax_str = format_allocation_number(bounds_max);
-        gchar* esc = g_markup_escape_text(bounds_violated_name.c_str(), -1);
+        gchar* esc = g_markup_escape_text(eval.bounds_violated_msg.c_str(), -1);
         markup = g_strdup_printf(
-            "<span foreground='#c0392b'><b>%s: %zu  |  %s \"%s\": %s%% &gt; %s%%</b></span>",
+            "<span foreground='#c0392b'><b>%s: %zu  |  %s (%s)</b></span>",
             _("Macro Classes"), m_macros.size(),
-            _("Opt Min exceeds Opt Max in"), esc,
-            bmin_str.c_str(), bmax_str.c_str());
+            _("Opt bounds conflict"), esc);
         g_free(esc);
     }
-    else if (opt_min_sum > 100.01)
+    else if (eval.root_opt_min_sum > 100.01)
     {
-        std::string msum_str = format_allocation_number(opt_min_sum);
+        std::string msum_str = format_allocation_number(eval.root_opt_min_sum);
         markup = g_strdup_printf(
             "<span foreground='#c0392b'><b>%s: %zu  |  %s: %s%% &gt; 100%%</b></span>",
             _("Macro Classes"), m_macros.size(),
             _("Sum of Opt Min bounds"), msum_str.c_str());
+    }
+    else if (eval.has_any_opt_max && !m_macros.empty() && eval.root_opt_max_sum < 99.99)
+    {
+        std::string mxsum_str = format_allocation_number(eval.root_opt_max_sum);
+        markup = g_strdup_printf(
+            "<span foreground='#c0392b'><b>%s: %zu  |  %s: %s%% &lt; 100%%</b></span>",
+            _("Macro Classes"), m_macros.size(),
+            _("Sum of Opt Max bounds"), mxsum_str.c_str());
     }
     else if (m_outside_macros_has_target || m_outside_macros_direct > 1e-6)
     {
@@ -3447,69 +3812,111 @@ GncGtkMacroClassesUIItem::update_status_label()
 }
 
 void
+GncGtkMacroClassesUIItem::append_macro_tree_node(const MacroClassEntry& entry,
+                                                 GtkTreeIter* parent_iter,
+                                                 const MacroTreeEval& eval)
+{
+    const auto& name = entry.name;
+    double explicit_val = entry.explicit_target;
+    double sub_sum = 0.0;
+    bool has_sub_targets = false;
+    bool has_children = false;
+    double effective = -1.0;
+    if (auto eit = eval.nodes.find(name); eit != eval.nodes.end())
+    {
+        sub_sum = eit->second.sub_items_sum;
+        has_sub_targets = eit->second.has_sub_targets;
+        has_children = eit->second.has_children;
+        effective = eit->second.effective;
+    }
+
+    std::string accts_desc = "—";
+    if (auto it = m_summaries.find(name); it != m_summaries.end())
+    {
+        const auto& names = it->second.account_names;
+        if (!names.empty())
+        {
+            std::ostringstream oss;
+            oss << names.size() << " (";
+            size_t show_cnt = std::min<size_t>(names.size(), 4);
+            for (size_t i = 0; i < show_cnt; ++i)
+            {
+                if (i > 0)
+                    oss << ", ";
+                oss << names[i];
+            }
+            if (names.size() > show_cnt)
+                oss << ", +" << (names.size() - show_cnt);
+            oss << ")";
+            accts_desc = oss.str();
+        }
+    }
+    if (explicit_val >= 0.0 && sub_sum > explicit_val + 0.01)
+        accts_desc += std::string{" ["} + _("EXCEEDS TARGET!") + "]";
+
+    auto explicit_text = format_pct_edit(explicit_val);
+    auto sum_text = has_sub_targets ? format_pct_display(sub_sum) : std::string{};
+    auto eff_text = format_pct_display(effective);
+    auto opt_min_text = (entry.opt_min >= 0.0)
+                            ? format_allocation_number(entry.opt_min)
+                            : std::string{};
+    auto opt_max_text = (entry.opt_max >= 0.0)
+                            ? format_allocation_number(entry.opt_max)
+                            : std::string{};
+
+    GtkTreeIter iter;
+    gtk_tree_store_append(m_store, &iter, parent_iter);
+    gtk_tree_store_set(m_store, &iter,
+                       MACRO_COL_NAME, name.c_str(),
+                       MACRO_COL_PARENT, entry.parent.c_str(),
+                       MACRO_COL_EXPLICIT_VAL, explicit_val,
+                       MACRO_COL_EXPLICIT_TEXT, explicit_text.c_str(),
+                       MACRO_COL_ACCTS_SUM_VAL, sub_sum,
+                       MACRO_COL_ACCTS_SUM_TEXT, sum_text.c_str(),
+                       MACRO_COL_EFFECTIVE_VAL, effective,
+                       MACRO_COL_EFFECTIVE_TEXT, eff_text.c_str(),
+                       MACRO_COL_OPT_MIN_TEXT, opt_min_text.c_str(),
+                       MACRO_COL_OPT_MAX_TEXT, opt_max_text.c_str(),
+                       MACRO_COL_ACCOUNTS_DESC, accts_desc.c_str(),
+                       MACRO_COL_WEIGHT, has_children ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
+                       -1);
+
+    int my_idx = find_macro_idx_by_name(name);
+    if (my_idx >= 0)
+    {
+        if (auto cit = eval.children_by_idx.find(static_cast<size_t>(my_idx));
+            cit != eval.children_by_idx.end())
+        {
+            for (size_t cidx : cit->second)
+                append_macro_tree_node(m_macros[cidx], &iter, eval);
+        }
+    }
+}
+
+void
 GncGtkMacroClassesUIItem::populate_list()
 {
-    gtk_list_store_clear(m_store);
-    for (const auto& entry : m_macros)
-    {
-        const auto& name = entry.name;
-        double explicit_val = entry.explicit_target;
-        double acct_sum = 0.0;
-        bool has_targeted = false;
-        std::string accts_desc = "—";
-        if (auto it = m_summaries.find(name); it != m_summaries.end())
-        {
-            acct_sum = it->second.accounts_sum;
-            has_targeted = it->second.has_targeted_accounts;
-            const auto& names = it->second.account_names;
-            if (!names.empty())
-            {
-                std::ostringstream oss;
-                oss << names.size() << " (";
-                size_t show_cnt = std::min<size_t>(names.size(), 4);
-                for (size_t i = 0; i < show_cnt; ++i)
-                {
-                    if (i > 0)
-                        oss << ", ";
-                    oss << names[i];
-                }
-                if (names.size() > show_cnt)
-                    oss << ", +" << (names.size() - show_cnt);
-                oss << ")";
-                accts_desc = oss.str();
-            }
-        }
-        if (explicit_val >= 0.0 && acct_sum > explicit_val + 0.01)
-            accts_desc += std::string{" ["} + _("EXCEEDS TARGET!") + "]";
-        double effective = (explicit_val >= 0.0)
-                               ? explicit_val
-                               : (has_targeted ? acct_sum : -1.0);
-        auto explicit_text = format_pct_edit(explicit_val);
-        auto sum_text = has_targeted ? format_pct_display(acct_sum) : std::string{};
-        auto eff_text = format_pct_display(effective);
-        auto opt_min_text = (entry.opt_min >= 0.0)
-                                ? format_allocation_number(entry.opt_min)
-                                : std::string{};
-        auto opt_max_text = (entry.opt_max >= 0.0)
-                                ? format_allocation_number(entry.opt_max)
-                                : std::string{};
+    auto eval = compute_macro_tree_eval(m_macros, m_summaries);
 
-        GtkTreeIter iter;
-        gtk_list_store_append(m_store, &iter);
-        gtk_list_store_set(m_store, &iter,
-                           MACRO_COL_NAME, name.c_str(),
-                           MACRO_COL_EXPLICIT_VAL, explicit_val,
-                           MACRO_COL_EXPLICIT_TEXT, explicit_text.c_str(),
-                           MACRO_COL_ACCTS_SUM_VAL, acct_sum,
-                           MACRO_COL_ACCTS_SUM_TEXT, sum_text.c_str(),
-                           MACRO_COL_EFFECTIVE_VAL, effective,
-                           MACRO_COL_EFFECTIVE_TEXT, eff_text.c_str(),
-                           MACRO_COL_OPT_MIN_TEXT, opt_min_text.c_str(),
-                           MACRO_COL_OPT_MAX_TEXT, opt_max_text.c_str(),
-                           MACRO_COL_ACCOUNTS_DESC, accts_desc.c_str(),
-                           -1);
+    if (m_parent_combo_store)
+    {
+        gtk_list_store_clear(m_parent_combo_store);
+        GtkTreeIter piter;
+        gtk_list_store_append(m_parent_combo_store, &piter);
+        gtk_list_store_set(m_parent_combo_store, &piter, 0, _("(None)"), -1);
+        for (const auto& entry : m_macros)
+        {
+            gtk_list_store_append(m_parent_combo_store, &piter);
+            gtk_list_store_set(m_parent_combo_store, &piter, 0, entry.name.c_str(), -1);
+        }
     }
-    update_status_label();
+
+    gtk_tree_store_clear(m_store);
+    for (size_t ridx : eval.root_indices)
+        append_macro_tree_node(m_macros[ridx], nullptr, eval);
+    if (auto tv = get_widget(); tv && GTK_IS_TREE_VIEW(tv))
+        gtk_tree_view_expand_all(GTK_TREE_VIEW(tv));
+    update_status_label(&eval);
 }
 
 static void
@@ -3549,6 +3956,19 @@ macro_name_cell_edited_cb(GtkCellRendererText* cell, gchar* path_str,
         dynamic_cast<GncGtkMacroClassesUIItem*>(option->get_ui_item());
     if (ui_item)
         ui_item->on_name_cell_edited(path_str, new_text, option);
+}
+
+static void
+macro_parent_cell_edited_cb(GtkCellRendererText* cell, gchar* path_str,
+                              gchar* new_text, gpointer data)
+{
+    auto option = static_cast<GncOption*>(data);
+    if (!option)
+        return;
+    auto ui_item =
+        dynamic_cast<GncGtkMacroClassesUIItem*>(option->get_ui_item());
+    if (ui_item)
+        ui_item->on_parent_cell_edited(path_str, new_text, option);
 }
 
 static void
@@ -3600,6 +4020,18 @@ macro_add_clicked_cb(GtkButton* button, gpointer data)
         dynamic_cast<GncGtkMacroClassesUIItem*>(option->get_ui_item());
     if (ui_item)
         ui_item->on_add_clicked(option);
+}
+
+static void
+macro_add_child_clicked_cb(GtkButton* button, gpointer data)
+{
+    auto option = static_cast<GncOption*>(data);
+    if (!option)
+        return;
+    auto ui_item =
+        dynamic_cast<GncGtkMacroClassesUIItem*>(option->get_ui_item());
+    if (ui_item)
+        ui_item->on_add_child_clicked(option);
 }
 
 static void
@@ -3867,7 +4299,8 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
                                                      GtkGrid *page_box,
                                                      int row)
 {
-    auto store = gtk_list_store_new(NUM_MACRO_COLS,
+    auto store = gtk_tree_store_new(NUM_MACRO_COLS,
+                                    G_TYPE_STRING,
                                     G_TYPE_STRING,
                                     G_TYPE_DOUBLE,
                                     G_TYPE_STRING,
@@ -3877,13 +4310,20 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
                                     G_TYPE_STRING,
                                     G_TYPE_STRING,
                                     G_TYPE_STRING,
-                                    G_TYPE_STRING);
+                                    G_TYPE_STRING,
+                                    G_TYPE_INT);
     auto tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
     g_object_unref(store);
 
-    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(tree_view), TRUE);
+    auto parent_combo_store = gtk_list_store_new(1, G_TYPE_STRING);
+    GtkTreeIter piter;
+    gtk_list_store_append(parent_combo_store, &piter);
+    gtk_list_store_set(parent_combo_store, &piter, 0, _("(None)"), -1);
 
-    /* Column 0: Macro Class name (editable) */
+    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(tree_view), TRUE);
+    gtk_tree_view_set_enable_tree_lines(GTK_TREE_VIEW(tree_view), TRUE);
+
+    /* Column 0: Macro Class name (editable, tree hierarchy) */
     auto name_renderer = gtk_cell_renderer_text_new();
     g_object_set(G_OBJECT(name_renderer), "editable", TRUE, nullptr);
     g_signal_connect(G_OBJECT(name_renderer), "edited",
@@ -3891,13 +4331,32 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
     auto name_col = gtk_tree_view_column_new_with_attributes(
         _("Macro Class"), name_renderer,
         "text", MACRO_COL_NAME,
+        "weight", MACRO_COL_WEIGHT,
         nullptr);
     gtk_tree_view_column_set_expand(name_col, TRUE);
     gtk_tree_view_column_set_resizable(name_col, TRUE);
     gtk_tree_view_column_set_min_width(name_col, 200);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), name_col);
 
-    /* Column 1: Explicit Target (%) (editable; empty inherits Accounts Sum, 0 = explicit 0%) */
+    /* Column 1: Parent Macro Class dropdown selector */
+    auto parent_renderer = gtk_cell_renderer_combo_new();
+    g_object_set(G_OBJECT(parent_renderer),
+                 "model", GTK_TREE_MODEL(parent_combo_store),
+                 "text-column", 0,
+                 "has-entry", FALSE,
+                 "editable", TRUE,
+                 nullptr);
+    g_signal_connect(G_OBJECT(parent_renderer), "edited",
+                     G_CALLBACK(macro_parent_cell_edited_cb), &option);
+    auto parent_col = gtk_tree_view_column_new_with_attributes(
+        _("Parent"), parent_renderer,
+        "text", MACRO_COL_PARENT,
+        nullptr);
+    gtk_tree_view_column_set_resizable(parent_col, TRUE);
+    gtk_tree_view_column_set_min_width(parent_col, 130);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), parent_col);
+
+    /* Column 2: Explicit Target (%) (editable; empty inherits Sub-Items Sum, 0 = explicit 0%) */
     auto explicit_renderer = gtk_cell_renderer_text_new();
     g_object_set(G_OBJECT(explicit_renderer),
                  "editable", TRUE,
@@ -3910,21 +4369,21 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
         "text", MACRO_COL_EXPLICIT_TEXT,
         nullptr);
     gtk_tree_view_column_set_alignment(explicit_col, 1.0);
-    gtk_tree_view_column_set_min_width(explicit_col, 100);
+    gtk_tree_view_column_set_min_width(explicit_col, 95);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), explicit_col);
 
-    /* Column 2: Sum of Assigned Account Effective Targets (%) */
+    /* Column 3: Sum of Child Macro Classes + Direct Account Targets (%) */
     auto sum_renderer = gtk_cell_renderer_text_new();
     g_object_set(G_OBJECT(sum_renderer), "xalign", 1.0, nullptr);
     auto sum_col = gtk_tree_view_column_new_with_attributes(
-        _("Accounts Sum (%)"), sum_renderer,
+        _("Sub-Items Sum (%)"), sum_renderer,
         "text", MACRO_COL_ACCTS_SUM_TEXT,
         nullptr);
     gtk_tree_view_column_set_alignment(sum_col, 1.0);
-    gtk_tree_view_column_set_min_width(sum_col, 120);
+    gtk_tree_view_column_set_min_width(sum_col, 125);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), sum_col);
 
-    /* Column 3: Effective Target (%) = Target >= 0 ? Target : Accounts Sum */
+    /* Column 4: Effective Target (%) = Target >= 0 ? Target : Sub-Items Sum */
     auto eff_renderer = gtk_cell_renderer_text_new();
     g_object_set(G_OBJECT(eff_renderer),
                  "xalign", 1.0,
@@ -3938,7 +4397,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
     gtk_tree_view_column_set_min_width(eff_col, 130);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), eff_col);
 
-    /* Column 4: Optional Optimization Minimum Weight (%) */
+    /* Column 5: Optional Optimization Minimum Weight (%) */
     auto opt_min_renderer = gtk_cell_renderer_text_new();
     g_object_set(G_OBJECT(opt_min_renderer),
                  "editable", TRUE,
@@ -3951,10 +4410,10 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
         "text", MACRO_COL_OPT_MIN_TEXT,
         nullptr);
     gtk_tree_view_column_set_alignment(opt_min_col, 1.0);
-    gtk_tree_view_column_set_min_width(opt_min_col, 95);
+    gtk_tree_view_column_set_min_width(opt_min_col, 90);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), opt_min_col);
 
-    /* Column 5: Optional Optimization Maximum Weight (%) */
+    /* Column 6: Optional Optimization Maximum Weight (%) */
     auto opt_max_renderer = gtk_cell_renderer_text_new();
     g_object_set(G_OBJECT(opt_max_renderer),
                  "editable", TRUE,
@@ -3967,10 +4426,10 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
         "text", MACRO_COL_OPT_MAX_TEXT,
         nullptr);
     gtk_tree_view_column_set_alignment(opt_max_col, 1.0);
-    gtk_tree_view_column_set_min_width(opt_max_col, 95);
+    gtk_tree_view_column_set_min_width(opt_max_col, 90);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), opt_max_col);
 
-    /* Column 6: Assigned Accounts summary */
+    /* Column 7: Assigned Accounts summary */
     auto accts_renderer = gtk_cell_renderer_text_new();
     auto accts_col = gtk_tree_view_column_new_with_attributes(
         _("Assigned Accounts"), accts_renderer,
@@ -3978,7 +4437,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
         nullptr);
     gtk_tree_view_column_set_expand(accts_col, TRUE);
     gtk_tree_view_column_set_resizable(accts_col, TRUE);
-    gtk_tree_view_column_set_min_width(accts_col, 180);
+    gtk_tree_view_column_set_min_width(accts_col, 160);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree_view), accts_col);
 
     auto frame = gtk_frame_new(_(option.get_name().c_str()));
@@ -3990,7 +4449,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
     gtk_container_add(GTK_CONTAINER(frame), vbox);
 
     auto help_label = gtk_label_new(
-        _("Define macro classes (virtual parents composing the 100% total) here, then assign accounts to them in the Allocation tab. The sum of account targets inside each macro class must be <= its Target (%), or leave Target empty to inherit the sum (enter 0 for an explicit 0% target). Optionally set Opt Min (%) / Opt Max (%) bounds per macro class for portfolio optimization (leave blank to use the Optimization tab defaults)."));
+        _("Define macro classes (and optional parent-child hierarchies composing the 100% top-level total) here, then assign accounts in the Allocation tab. For each class, the sum of its child classes plus direct account targets must be <= its Target (%), or leave Target empty to inherit the sum (enter 0 for an explicit 0% target). Optionally set Opt Min (%) / Opt Max (%) bounds on leaves or parent groups."));
     gtk_label_set_line_wrap(GTK_LABEL(help_label), TRUE);
     gtk_widget_set_halign(help_label, GTK_ALIGN_START);
     gtk_label_set_xalign(GTK_LABEL(help_label), 0.0);
@@ -4002,7 +4461,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
                                    GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll_win),
                                         GTK_SHADOW_IN);
-    gtk_widget_set_size_request(scroll_win, 780, 400);
+    gtk_widget_set_size_request(scroll_win, 820, 400);
     gtk_widget_set_hexpand(scroll_win, TRUE);
     gtk_widget_set_vexpand(scroll_win, TRUE);
     gtk_container_add(GTK_CONTAINER(scroll_win), tree_view);
@@ -4013,6 +4472,7 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
     gtk_label_set_xalign(GTK_LABEL(status_label), 0.0);
 
     auto add_btn = gtk_button_new_with_label(_("Add Macro Class"));
+    auto add_child_btn = gtk_button_new_with_label(_("Add Child Class"));
     auto remove_btn = gtk_button_new_with_label(_("Remove Selected"));
     auto clear_btn = gtk_button_new_with_label(_("Clear Targets"));
 
@@ -4020,17 +4480,21 @@ create_option_widget<GncOptionUIType::MACRO_CLASSES>(GncOption& option,
     gtk_box_pack_start(GTK_BOX(controls_box), status_label, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(controls_box), clear_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(controls_box), remove_btn, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(controls_box), add_child_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(controls_box), add_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), controls_box, FALSE, FALSE, 0);
 
     option.set_ui_item(std::make_unique<GncGtkMacroClassesUIItem>(
-        tree_view, store, GTK_LABEL(status_label), name_col, &option));
+        tree_view, store, parent_combo_store, GTK_LABEL(status_label), name_col, &option));
+    g_object_unref(parent_combo_store);
     option.set_ui_item_from_option();
 
     g_signal_connect(G_OBJECT(tree_view), "hierarchy-changed",
                      G_CALLBACK(macro_hierarchy_changed_cb), &option);
     g_signal_connect(G_OBJECT(add_btn), "clicked",
                      G_CALLBACK(macro_add_clicked_cb), &option);
+    g_signal_connect(G_OBJECT(add_child_btn), "clicked",
+                     G_CALLBACK(macro_add_child_clicked_cb), &option);
     g_signal_connect(G_OBJECT(remove_btn), "clicked",
                      G_CALLBACK(macro_remove_clicked_cb), &option);
     g_signal_connect(G_OBJECT(clear_btn), "clicked",

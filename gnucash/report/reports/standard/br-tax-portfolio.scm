@@ -226,7 +226,7 @@
 
 (define *br-etf-rf-prefixes*
   '("IMAB" "IRFM" "FIXA" "B5P2" "IB5M" "B5MB" "DEBB" "LFTS" "LFTB"
-    "NTNS" "IDKA" "CDBR" "PACB"))
+    "NTNS" "IDKA" "CDBR" "PACB" "USDB"))
 
 (define *br-etf-rv-prefixes*
   '("BOVA" "IVVB" "SMAL" "IBOV" "XBOV" "DIVO" "FIND" "MATB" "SPXI"
@@ -289,7 +289,7 @@
            ;; 4. BDRs
            ((or (string=? ns "bdr")
                 (string-contains blob "bdr")
-                (any (cut symbol-digits-suffix? sym-base <>) '("32" "33" "34" "35")))
+                (any (cut symbol-digits-suffix? sym-base <>) '("32" "33" "34" "35" "39")))
             'br-bdr)
            ;; 5. BR Variable Income ETFs (15% DARF)
            ((and (or (string=? ns "b3") (string=? ns "bvmf") (string=? ns "bovespa")
