@@ -62,6 +62,7 @@
 (define optname-show-fx (N_ "Show FX Attribution"))
 (define optname-show-lookthrough (N_ "Show Effective Look-Through Exposure"))
 (define optname-show-stress (N_ "Show Stress Tests & Tail Risk"))
+(define optname-show-br-tail (N_ "Show Brazil Tail Risk & Sovereign Stress"))
 (define optname-show-zero (N_ "Show Zero-Balance Accounts"))
 (define optname-plot-width (N_ "Plot Width"))
 (define optname-plot-height (N_ "Plot Height"))
@@ -76,11 +77,20 @@
         ACCT-TYPE-MUTUAL))
 
 (define valid-factors
-  '(brl-cdi brl-ipca brl-pre brl-rv usd-global eur-other-fx crypto-gold))
+  '(brl-cdi brl-ipca brl-pre brl-rv usd-rf usd-global eur-other-fx crypto-gold))
+
+(define valid-custodies
+  '(br-local br-b3-fx offshore self-custody))
+
+(define valid-durations
+  '(na short medium long))
+
+(define *usd-rf-syms*
+  '("SGOV" "BIL" "SHV" "IB01" "IBTA" "TFLO" "USFR" "BOXX" "VGSH" "SHY" "IEF" "TLT" "USDB"))
 
 (define *usd-etf-prefixes*
   '("IVVB" "WRLD" "SPXI" "NASD" "USAL" "ACWI" "TECK" "UTEC"
-    "SPXB" "USTK" "BNDX" "USDB" "DOLA" "B500" "CHIP"))
+    "SPXB" "USTK" "BNDX" "DOLA" "B500" "CHIP"))
 
 (define *eur-etf-prefixes*
   '("EURP" "EURA"))
@@ -141,7 +151,7 @@
 
     (gnc-register-string-option options
       pagename-risk optname-factor-overrides "c"
-      (N_ "Semicolon-separated GUID=factor|currency overrides (factors: brl-cdi, brl-ipca, brl-pre, brl-rv, usd-global, eur-other-fx, crypto-gold).")
+      (N_ "Semicolon-separated GUID=factor|currency|custody|duration overrides (factors: brl-cdi, brl-ipca, brl-pre, brl-rv, usd-rf, usd-global, eur-other-fx, crypto-gold; custody: br-local, br-b3-fx, offshore, self-custody; duration: na, short, medium, long).")
       "")
 
     (gnc-register-number-range-option options
@@ -186,12 +196,17 @@
       #t)
 
     (gnc-register-simple-boolean-option options
-      gnc:pagename-display optname-show-zero "d"
+      gnc:pagename-display optname-show-br-tail "d"
+      (N_ "Display the Brazil Systemic Tail Risk, Sovereign Stress & Jurisdiction Breakdown panel?")
+      #t)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-zero "e"
       (N_ "Include zero-balance accounts with no period activity?")
       #f)
 
     (gnc:options-add-plot-size!
-     options gnc:pagename-display optname-plot-width optname-plot-height "e"
+     options gnc:pagename-display optname-plot-width optname-plot-height "f"
      (cons 'percent 100.0) (cons 'pixels 340.0))
 
     (gnc:options-set-default-section options gnc:pagename-general)
@@ -208,17 +223,26 @@
                (when (and eq-idx (> eq-idx 0))
                  (let* ((guid (string-trim-both (substring trimmed 0 eq-idx)))
                         (rhs (string-trim-both (substring trimmed (1+ eq-idx))))
-                        (pipe-idx (string-index rhs #\|))
-                        (fac-str (string-downcase
-                                  (string-trim-both
-                                   (if pipe-idx (substring rhs 0 pipe-idx) rhs))))
-                        (curr-str (if pipe-idx
-                                      (string-upcase (string-trim-both (substring rhs (1+ pipe-idx))))
-                                      ""))
-                        (fac-sym (string->symbol fac-str)))
+                        (parts (string-split rhs #\|))
+                        (clean (lambda (idx)
+                                 (if (< idx (length parts))
+                                     (string-trim-both (list-ref parts idx))
+                                     "")))
+                        (fac-str (string-downcase (clean 0)))
+                        (curr-str (string-upcase (clean 1)))
+                        (cust-str (string-downcase (clean 2)))
+                        (dur-str (string-downcase (clean 3)))
+                        (fac-sym (and (not (string-null? fac-str)) (string->symbol fac-str)))
+                        (cust-sym (and (not (string-null? cust-str)) (string->symbol cust-str)))
+                        (dur-sym (and (not (string-null? dur-str)) (string->symbol dur-str))))
                    (when (and (not (string-null? guid))
+                              fac-sym
                               (memq fac-sym valid-factors))
-                     (hash-set! tbl guid (cons fac-sym (if (string-null? curr-str) #f curr-str))))))))))
+                     (hash-set! tbl guid
+                                (list fac-sym
+                                      (if (string-null? curr-str) #f curr-str)
+                                      (if (and cust-sym (memq cust-sym valid-custodies)) cust-sym #f)
+                                      (if (and dur-sym (memq dur-sym valid-durations)) dur-sym #f))))))))))
        (string-split raw-str #\;)))
     tbl))
 
@@ -226,7 +250,7 @@
   (and (>= (string-length sym) (+ 4 (string-length suffix)))
        (string-suffix? suffix sym)))
 
-(define (classify-factor-and-currency acct report-currency override-tbl)
+(define (classify-account-risk-profile acct report-currency override-tbl)
   (let* ((guid (gncAccountGetGUID acct))
          (ovr (hash-ref override-tbl guid))
          (comm (xaccAccountGetCommodity acct))
@@ -249,7 +273,14 @@
                 (and (string-contains blob "ouro")
                      (not (string-contains blob "tesouro"))))
             (cons 'crypto-gold "USD"))
-           ;; 2. B3-listed European or USD/Global dollarized ETFs & BDRs (Look-Through)
+           ;; 2. USD Fixed Income / Cash / T-Bills
+           ((or (any (cut string-prefix? <> sym-base) *usd-rf-syms*)
+                (any (cut string-contains blob <>)
+                     '("t-bill" "tbill" "treasury" "renda fixa usd" "usd rf" "usd cash"
+                       "dolar caixa" "dólar caixa"))
+                (and is-curr? (string=? sym "USD")))
+            (cons 'usd-rf "USD"))
+           ;; 3. B3-listed European or USD/Global dollarized ETFs & BDRs (Look-Through)
            ((any (cut string-prefix? <> sym-base) *eur-etf-prefixes*)
             (cons 'eur-other-fx "EUR"))
            ((or (any (cut string-prefix? <> sym-base) *usd-etf-prefixes*)
@@ -257,41 +288,91 @@
                 (string-contains blob "bdr")
                 (any (cut symbol-digits-suffix? sym-base <>) '("32" "33" "34" "35")))
             (cons 'usd-global "USD"))
-           ;; 3. BRL Inflation (IPCA+ / IMA-B)
+           ;; 4. BRL Inflation (IPCA+ / IMA-B)
            ((any (cut string-contains blob <>)
                  '("ipca" "ntn-b" "ntnb" "imab" "ima-b" "b5p2" "ib5m" "b5mb"
                    "ntns" "idka" "inflac" "inflaç"))
             (cons 'brl-ipca "BRL"))
-           ;; 4. BRL Prefixado
+           ;; 5. BRL Prefixado
            ((any (cut string-contains blob <>)
                  '("prefix" "pre-fix" "pré-fix" "ltn" "ntn-f" "ntnf" "irfm" "irf-m" "fixa"))
             (cons 'brl-pre "BRL"))
-           ;; 5. BRL Pos-fixado (CDI / Selic / Reserva / LCI / LCA / Caixa)
+           ;; 6. BRL Pos-fixado (CDI / Selic / Reserva / LCI / LCA / Caixa)
            ((or (string=? ns "tesouro direto")
                 (any (cut string-contains blob <>)
                      '("selic" "cdi" "lft" "cdb" "rdb" "lci" "lca" "reserva"
                        "poupanca" "poupança" "caixa" "pos-fix" "pós-fix")))
             (cons 'brl-cdi "BRL"))
-           ;; 6. Foreign currency or foreign exchange listing
+           ;; 7. Foreign currency or foreign exchange listing
            ((and is-curr? (not (string=? sym rep-iso)) (not (string-null? sym)))
-            (if (string=? sym "USD")
-                (cons 'usd-global "USD")
-                (cons 'eur-other-fx sym)))
-           ((or (member ns '("nasdaq" "nyse" "amex" "arca" "nyse arca" "us" "usa" "lse" "irish"))
+            (cons 'eur-other-fx sym))
+           ((or (member ns '("nasdaq" "nyse" "amex" "arca" "nyse arca" "us" "usa" "lse" "irish" "ucits"))
                 (any (cut string-contains blob <>) '("exterior" "offshore" "global" "sp500"))
                 (and (not is-curr?) (not (member ns '("b3" "bvmf" "bovespa" "bmf" "fii" "tesouro direto")))
                      (not (string-suffix? ".SA" sym))
                      (not (string=? rep-iso "BRL"))))
             (cons 'usd-global "USD"))
-           ;; 7. Cash / Bank in report currency
+           ;; 8. Cash / Bank in report currency
            (is-curr?
             (cons 'brl-cdi rep-iso))
-           ;; 8. Default BR Equities / FIIs / BR ETFs
+           ;; 9. Default BR Equities / FIIs / BR ETFs
            (else
-            (cons 'brl-rv "BRL")))))
-    (if ovr
-        (cons (car ovr) (or (cdr ovr) (cdr auto-pair)))
-        auto-pair)))
+            (cons 'brl-rv "BRL"))))
+         (eff-fac (if ovr (list-ref ovr 0) (car auto-pair)))
+         (eff-curr (if (and ovr (list-ref ovr 1)) (list-ref ovr 1) (cdr auto-pair)))
+         (b3-domiciled?
+          (or (member ns '("b3" "bvmf" "bovespa" "bmf" "fii" "tesouro direto" "bdr"))
+              (string-suffix? ".SA" sym)
+              (any (cut string-prefix? <> sym-base) *usd-etf-prefixes*)
+              (any (cut string-prefix? <> sym-base) *eur-etf-prefixes*)
+              (any (cut symbol-digits-suffix? sym-base <>) '("32" "33" "34" "35"))
+              (and (not is-curr?) (string-suffix? "11" sym-base))))
+         (auto-custody
+          (cond
+           ((or (any (cut string-contains blob <>)
+                     '("cold wallet" "hardware wallet" "ledger" "trezor" "autocust"
+                       "self-cust" "self cust" "fisico" "físico" "vault"))
+                (and (member sym-base '("BTC" "ETH" "SOL" "LTC" "ADA" "XRP"))
+                     (not b3-domiciled?)
+                     (not (string-contains blob "etf"))))
+            'self-custody)
+           ((or (member ns '("nasdaq" "nyse" "amex" "arca" "nyse arca" "us" "usa" "lse"
+                             "irish" "ucits" "offshore" "ibkr" "avenue" "nomad" "wise" "schwab"))
+                (any (cut string-contains blob <>)
+                     '("offshore" "exterior" "ibkr" "interactive brokers" "avenue"
+                       "nomad" "wise" "schwab" "ireland" "irlanda" "ucits"
+                       "bank usd" "conta usd" "conta exterior"))
+                (and is-curr?
+                     (not (string=? sym rep-iso))
+                     (not (string-null? sym))
+                     (not (any (cut string-contains blob <>) '("b3" "brasil" "corretora br"))))
+                (and (not is-curr?)
+                     (not b3-domiciled?)
+                     (memq eff-fac '(usd-rf usd-global eur-other-fx crypto-gold))))
+            'offshore)
+           ((not (string=? eff-curr rep-iso))
+            'br-b3-fx)
+           (else
+            'br-local)))
+         (eff-cust (if (and ovr (list-ref ovr 2)) (list-ref ovr 2) auto-custody))
+         (auto-duration
+          (if (memq eff-fac '(brl-ipca brl-pre))
+              (cond
+               ((any (cut string-contains blob <>)
+                     '("curto" "short" "b5p2" "ima-b 5 " "imab5 " "2026" "2027" "2028" "2029"))
+                'short)
+               ((any (cut string-contains blob <>)
+                     '("longo" "long" "ib5m" "b5mb" "ima-b 5+" "imab5+" "renda+" "educa+"
+                       "2035" "2038" "2040" "2045" "2050" "2055" "2060" "2065"))
+                'long)
+               (else 'medium))
+              'na))
+         (eff-dur
+          (cond
+           ((not (memq eff-fac '(brl-ipca brl-pre))) 'na)
+           ((and ovr (list-ref ovr 3) (not (eq? (list-ref ovr 3) 'na))) (list-ref ovr 3))
+           (else auto-duration))))
+    (list eff-fac eff-curr eff-cust eff-dur)))
 
 (define (subtract-years-midday t years)
   (let ((tm (gnc-localtime t)))
@@ -659,13 +740,14 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "// END_FX_RISK_SCENARIOS_DATA\n"
            "var D = fxRiskScenariosData;\n"
            "var wid = '" wid "';\n"
-           "var fChart = null, cChart = null, fxChart = null, sChart = null;\n"
+           "var fChart = null, cChart = null, fxChart = null, sChart = null, brChart = null;\n"
            "var latestRows = [], latestTotEnd = 0;\n"
+           "var brLens = 'real';\n"
            "var overrides = {};\n"
            "if (Array.isArray(D.initialOverrides)) {\n"
            "  for (var i = 0; i < D.initialOverrides.length; i++) {\n"
            "    var o = D.initialOverrides[i];\n"
-           "    if (o && o.guid && o.factor) overrides[o.guid] = { factor: o.factor, currency: o.currency || 'BRL' };\n"
+           "    if (o && o.guid && o.factor) overrides[o.guid] = { factor: o.factor, currency: o.currency || 'BRL', custody: o.custody || '', durationBucket: o.duration || '' };\n"
            "  }\n"
            "}\n"
            "var customShocks = { brRv: D.customShocks.brRv, usdGlobal: D.customShocks.usdGlobal, fxUsd: D.customShocks.fxUsd, brRf: D.customShocks.brRf, cryptoGold: D.customShocks.cryptoGold };\n"
@@ -692,7 +774,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  var parts = [];\n"
            "  for (var g in overrides) {\n"
            "    if (Object.prototype.hasOwnProperty.call(overrides, g) && overrides[g] && overrides[g].factor) {\n"
-           "      parts.push(g + '=' + overrides[g].factor + '|' + (overrides[g].currency || D.currencyIso));\n"
+           "      var og = overrides[g];\n"
+           "      parts.push(g + '=' + og.factor + '|' + (og.currency || D.currencyIso) + '|' + (og.custody || 'br-local') + '|' + (og.durationBucket || 'na'));\n"
            "    }\n"
            "  }\n"
            "  return parts.join(';');\n"
@@ -701,6 +784,10 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  var o = overrides[p.guid];\n"
            "  var fac = o ? o.factor : p.factor;\n"
            "  var curr = o ? o.currency : p.exposureCurrency;\n"
+           "  var cust = (o && o.custody) ? o.custody : (p.custody || 'br-local');\n"
+           "  var dur = (o && o.durationBucket) ? o.durationBucket : (p.durationBucket || 'na');\n"
+           "  if (fac !== 'brl-ipca' && fac !== 'brl-pre') dur = 'na';\n"
+           "  else if (dur === 'na') dur = 'medium';\n"
            "  var rTot = p.totalReturn, rFx = p.fxReturn, rLoc = p.localReturn, rCross = p.crossReturn;\n"
            "  var locPnl = p.localPnl, fxPnl = p.fxPnl, crossPnl = p.crossPnl;\n"
            "  if (o && o.currency && o.currency !== p.exposureCurrency) {\n"
@@ -714,7 +801,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  }\n"
            "  return {\n"
            "    guid: p.guid, fullName: p.fullName, ticker: p.ticker,\n"
-           "    factor: fac, exposureCurrency: curr,\n"
+           "    factor: fac, exposureCurrency: curr, custody: cust, durationBucket: dur,\n"
            "    startValue: p.startValue, endValue: p.endValue, netFlow: p.netFlow,\n"
            "    totalPnl: p.totalPnl, localPnl: locPnl, fxPnl: fxPnl, crossPnl: crossPnl,\n"
            "    totalReturn: rTot, localReturn: rLoc, fxReturn: rFx, crossReturn: rCross\n"
@@ -732,10 +819,10 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    }\n"
            "    return { id: id, label: lbl, category: 'parametric', portfolioImpact: imp, portfolioReturnPct: Math.abs(tot) > 1e-6 ? 100 * imp / tot : 0, postShockValue: tot + imp, topDriver: bAbs > 1e-6 ? bName : '—' };\n"
            "  }\n"
-           "  var eqMap = { 'brl-rv': -0.30, 'usd-global': -0.30, 'eur-other-fx': -0.30, 'crypto-gold': -0.40, 'brl-ipca': -0.05, 'brl-pre': -0.03, 'brl-cdi': 0 };\n"
-           "  var brMap = { 'brl-rv': -0.35, 'brl-ipca': -0.12, 'brl-pre': -0.10, 'brl-cdi': 0.01, 'usd-global': 0.20, 'eur-other-fx': 0.20, 'crypto-gold': 0.15 };\n"
-           "  var rtMap = { 'brl-pre': -0.12, 'brl-ipca': -0.08, 'brl-rv': -0.18, 'usd-global': -0.20, 'eur-other-fx': -0.18, 'crypto-gold': -0.50, 'brl-cdi': 0.02 };\n"
-           "  var cvMap = { 'brl-rv': -0.38, 'usd-global': -0.15, 'eur-other-fx': -0.15, 'brl-ipca': -0.08, 'brl-pre': -0.04, 'brl-cdi': 0, 'crypto-gold': -0.25 };\n"
+           "  var eqMap = { 'brl-rv': -0.30, 'usd-rf': 0.0, 'usd-global': -0.30, 'eur-other-fx': -0.30, 'crypto-gold': -0.40, 'brl-ipca': -0.05, 'brl-pre': -0.03, 'brl-cdi': 0 };\n"
+           "  var brMap = { 'brl-rv': -0.35, 'brl-ipca': -0.12, 'brl-pre': -0.10, 'brl-cdi': 0.01, 'usd-rf': 0.25, 'usd-global': 0.20, 'eur-other-fx': 0.20, 'crypto-gold': 0.15 };\n"
+           "  var rtMap = { 'brl-pre': -0.12, 'brl-ipca': -0.08, 'brl-rv': -0.18, 'usd-rf': -0.02, 'usd-global': -0.20, 'eur-other-fx': -0.18, 'crypto-gold': -0.50, 'brl-cdi': 0.02 };\n"
+           "  var cvMap = { 'brl-rv': -0.38, 'usd-rf': 0.15, 'usd-global': -0.15, 'eur-other-fx': -0.15, 'brl-ipca': -0.08, 'brl-pre': -0.04, 'brl-cdi': 0, 'crypto-gold': -0.25 };\n"
            "  return [\n"
            "    evalScen('custom', D.scenLabels['custom'], function(f, c) {\n"
            "      var ra = 0;\n"
@@ -754,10 +841,118 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    evalScen('covid-2020-param', D.scenLabels['covid-2020-param'], function(f) { return cvMap[f] || 0; })\n"
            "  ];\n"
            "}\n"
+           "function computeBrazilTailRisk(rows) {\n"
+           "  function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }\n"
+           "  function effDur(f, d) {\n"
+           "    if (f !== 'brl-ipca' && f !== 'brl-pre') return 0;\n"
+           "    if (d === 'short') return 2.0; if (d === 'long') return 11.0; return 5.0;\n"
+           "  }\n"
+           "  function hmBucket(f, cust) {\n"
+           "    if (cust === 'br-b3-fx') return 'br-b3-fx';\n"
+           "    if (f === 'usd-rf') return 'offshore-usd-rf';\n"
+           "    if (f === 'usd-global' || f === 'eur-other-fx') return 'offshore-eq';\n"
+           "    if (f === 'crypto-gold') return 'offshore-crypto-gold';\n"
+           "    if (f === 'brl-ipca') return 'br-local-ipca';\n"
+           "    if (f === 'brl-pre') return 'br-local-pre';\n"
+           "    if (f === 'brl-rv') return 'br-local-rv';\n"
+           "    return 'br-local-cdi';\n"
+           "  }\n"
+           "  var tot = 0, brlVal = 0, sovVal = 0, b3FxVal = 0, offVal = 0, selfVal = 0, longDurVal = 0;\n"
+           "  for (var i = 0; i < rows.length; i++) {\n"
+           "    var p = rows[i], v = p.endValue;\n"
+           "    tot += v;\n"
+           "    if (p.exposureCurrency === D.currencyIso) brlVal += v;\n"
+           "    if (p.custody === 'br-b3-fx') b3FxVal += v;\n"
+           "    else if (p.custody === 'offshore') offVal += v;\n"
+           "    else if (p.custody === 'self-custody') selfVal += v;\n"
+           "    else sovVal += v;\n"
+           "    if ((p.factor === 'brl-ipca' || p.factor === 'brl-pre') && p.durationBucket === 'long') longDurVal += v;\n"
+           "  }\n"
+           "  function pct(x) { return Math.abs(tot) > 1e-6 ? 100 * x / tot : 0; }\n"
+           "  var brlPct = pct(brlVal), sovPct = pct(sovVal), b3Pct = pct(b3FxVal);\n"
+           "  var jurBrPct = sovPct + b3Pct, offPct = pct(offVal + selfVal), longPct = pct(longDurVal);\n"
+           "  var score = clamp(0.35 * brlPct + 0.30 * sovPct + 0.25 * jurBrPct + 0.10 * longPct, 0, 100);\n"
+           "  var buckets = ['br-local-cdi','br-local-ipca','br-local-pre','br-local-rv','br-b3-fx','offshore-usd-rf','offshore-eq','offshore-crypto-gold'];\n"
+           "  function evalBr(id, fxUsd, ipca, yBps, b3Hc, fn) {\n"
+           "    var imp = 0, gGain = 0, gLoss = 0, bAbs = -1, bName = '—', bktMap = {};\n"
+           "    for (var i = 0; i < rows.length; i++) {\n"
+           "      var p = rows[i], r = fn(p.factor, p.exposureCurrency, p.custody, effDur(p.factor, p.durationBucket));\n"
+           "      var x = p.endValue * r, bk = hmBucket(p.factor, p.custody);\n"
+           "      imp += x;\n"
+           "      if (x >= 0) gGain += x; else gLoss += x;\n"
+           "      bktMap[bk] = (bktMap[bk] || 0) + x;\n"
+           "      if (Math.abs(x) > bAbs) { bAbs = Math.abs(x); bName = p.fullName; }\n"
+           "    }\n"
+           "    var postNom = tot + imp, nomPct = pct(imp);\n"
+           "    var realPost = Math.abs(1 + ipca) > 1e-9 ? postNom / (1 + ipca) : postNom;\n"
+           "    var realPct = Math.abs(tot) > 1e-6 ? 100 * (realPost / tot - 1) : 0;\n"
+           "    var usdPost = Math.abs(1 + fxUsd) > 1e-9 ? postNom / (1 + fxUsd) : postNom;\n"
+           "    var usdPct = Math.abs(tot) > 1e-6 ? 100 * (usdPost / tot - 1) : 0;\n"
+           "    var hedgeOff = gLoss < -1e-6 ? Math.min(100, 100 * gGain / Math.abs(gLoss)) : 100;\n"
+           "    var bContribs = {};\n"
+           "    for (var bi = 0; bi < buckets.length; bi++) bContribs[buckets[bi]] = pct(bktMap[buckets[bi]] || 0);\n"
+           "    return { id: id, label: D.brScenLabels[id] || id, desc: D.brScenDescs[id] || '', fxUsdShock: fxUsd, ipcaShock: ipca, yieldShockBps: yBps, b3HaircutPct: b3Hc * 100, nominalImpact: imp, nominalReturnPct: nomPct, postNominalValue: postNom, realImpact: realPost - tot, realReturnPct: realPct, usdPowerReturnPct: usdPct, hedgeOffsetPct: hedgeOff, topDriver: bAbs > 1e-6 ? bName : '—', bucketContributions: bContribs };\n"
+           "  }\n"
+           "  var scs = [\n"
+           "    evalBr('br-fiscal-dominance', 0.40, 0.12, 450, 0, function(f, c, cu, ed) {\n"
+           "      if (f === 'brl-cdi') return 0.02;\n"
+           "      if (f === 'brl-ipca') return clamp(-0.045 * ed, -0.65, 0.25);\n"
+           "      if (f === 'brl-pre') return clamp(-0.055 * ed, -0.65, 0.25);\n"
+           "      if (f === 'brl-rv') return -0.40;\n"
+           "      if (f === 'usd-rf') return 1.02 * 1.40 - 1;\n"
+           "      if (f === 'usd-global' || f === 'eur-other-fx') return 0.95 * 1.40 - 1;\n"
+           "      if (f === 'crypto-gold') return 1.05 * 1.40 - 1;\n"
+           "      return 0;\n"
+           "    }),\n"
+           "    evalBr('br-stagflation', 0.25, 0.16, 250, 0, function(f, c, cu, ed) {\n"
+           "      if (f === 'brl-cdi') return 0.13;\n"
+           "      if (f === 'brl-ipca') return 1.16 * clamp(1.0 - 0.025 * ed, 0.35, 1.25) - 1;\n"
+           "      if (f === 'brl-pre') return clamp(-0.040 * ed, -0.60, 0.20);\n"
+           "      if (f === 'brl-rv') return -0.22;\n"
+           "      if (f === 'usd-rf') return 1.03 * 1.25 - 1;\n"
+           "      if (f === 'usd-global' || f === 'eur-other-fx') return 0.95 * 1.25 - 1;\n"
+           "      if (f === 'crypto-gold') return 1.10 * 1.25 - 1;\n"
+           "      return 0;\n"
+           "    }),\n"
+           "    evalBr('br-acute-political', 0.20, 0.03, 200, 0, function(f, c, cu, ed) {\n"
+           "      if (f === 'brl-cdi') return 0.005;\n"
+           "      if (f === 'brl-ipca') return clamp(-0.020 * ed, -0.50, 0.20);\n"
+           "      if (f === 'brl-pre') return clamp(-0.025 * ed, -0.55, 0.20);\n"
+           "      if (f === 'brl-rv') return -0.25;\n"
+           "      if (f === 'usd-rf') return 1.01 * 1.20 - 1;\n"
+           "      if (f === 'usd-global' || f === 'eur-other-fx') return 0.20;\n"
+           "      if (f === 'crypto-gold') return 1.02 * 1.20 - 1;\n"
+           "      return 0;\n"
+           "    }),\n"
+           "    evalBr('br-perfect-storm', 0.35, 0.10, 350, 0, function(f, c, cu, ed) {\n"
+           "      if (f === 'brl-cdi') return 0.01;\n"
+           "      if (f === 'brl-ipca') return clamp(-0.035 * ed, -0.60, 0.20);\n"
+           "      if (f === 'brl-pre') return clamp(-0.045 * ed, -0.65, 0.20);\n"
+           "      if (f === 'brl-rv') return -0.45;\n"
+           "      if (f === 'usd-rf') return 1.04 * 1.35 - 1;\n"
+           "      if (f === 'usd-global' || f === 'eur-other-fx') return 0.70 * 1.35 - 1;\n"
+           "      if (f === 'crypto-gold') return 0.90 * 1.35 - 1;\n"
+           "      return 0;\n"
+           "    }),\n"
+           "    evalBr('br-sovereign-confiscation', 0.80, 0.35, 600, 0.35, function(f, c, cu, ed) {\n"
+           "      var re = 0;\n"
+           "      if (f === 'brl-cdi') re = -0.25;\n"
+           "      else if (f === 'brl-ipca') re = clamp(-0.35 - 0.040 * ed, -0.75, 0);\n"
+           "      else if (f === 'brl-pre') re = -0.55;\n"
+           "      else if (f === 'brl-rv') re = -0.60;\n"
+           "      else if (f === 'usd-rf') re = 1.03 * 1.80 - 1;\n"
+           "      else if (f === 'usd-global' || f === 'eur-other-fx') re = 0.95 * 1.80 - 1;\n"
+           "      else if (f === 'crypto-gold') re = 1.10 * 1.80 - 1;\n"
+           "      if (cu === 'br-b3-fx' || (cu === 'br-local' && c !== D.currencyIso)) return (1 + re) * 0.65 - 1;\n"
+           "      return re;\n"
+           "    })\n"
+           "  ];\n"
+           "  return { totalValue: tot, riskScore: score, brlCurrencyPct: brlPct, sovereignBrPct: sovPct, b3DollarizedPct: b3Pct, jurisdictionBrPct: jurBrPct, offshoreProtectedPct: offPct, longDurationBrPct: longPct, fiscalHedgeOffsetPct: scs[0].hedgeOffsetPct, scenarios: scs };\n"
+           "}\n"
            "function renderAll() {\n"
            "  var rawPos = D.fxAttribution.positions || [];\n"
            "  var rows = [], visRows = [];\n"
-           "  var fMap = {}, cMap = {}, fOrder = ['brl-cdi','brl-ipca','brl-pre','brl-rv','usd-global','eur-other-fx','crypto-gold'];\n"
+           "  var fMap = {}, cMap = {}, fOrder = ['brl-cdi','brl-ipca','brl-pre','brl-rv','usd-rf','usd-global','eur-other-fx','crypto-gold'];\n"
            "  var totEnd = 0, foreignEnd = 0, usdEnd = 0;\n"
            "  var totPnl = 0, totLoc = 0, totFx = 0, totCross = 0, totStart = 0, totFlow = 0, totCap = 0;\n"
            "  for (var i = 0; i < rawPos.length; i++) {\n"
@@ -800,7 +995,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  var fcCv = el('factor-canvas');\n"
            "  if (typeof Chart === 'function' && fcCv) {\n"
            "    if (fChart) { fChart.destroy(); fChart = null; }\n"
-           "    var fLbls = [], fVals = [], fCols = ['#0f766e','#0284c7','#7c3aed','#16a34a','#2563eb','#ea580c','#ca8a04'];\n"
+           "    var fLbls = [], fVals = [], fCols = ['#0f766e','#0284c7','#7c3aed','#16a34a','#0d9488','#2563eb','#ea580c','#ca8a04'];\n"
            "    var fBg = [];\n"
            "    for (var i = 0; i < fOrder.length; i++) {\n"
            "      var fk = fOrder[i], fv = fMap[fk] || 0;\n"
@@ -829,9 +1024,9 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  if (ltHost) {\n"
            "    ltHost.innerHTML = '';\n"
            "    var tbl = document.createElement('table'); tbl.className = 'fxr-tbl';\n"
-           "    var hdrs = [D.labels.account, D.labels.tickerCol, D.labels.factorCol, D.labels.expCurrCol, D.labels.endVal, D.labels.weightCol];\n"
+           "    var hdrs = [D.labels.account, D.labels.tickerCol, D.labels.factorCol, D.labels.expCurrCol, D.labels.custodyCol, D.labels.durationCol, D.labels.endVal, D.labels.weightCol];\n"
            "    var thead = document.createElement('thead'), hr = document.createElement('tr');\n"
-           "    for (var h = 0; h < hdrs.length; h++) { var th = document.createElement('th'); if (h > 3) th.className = 'fxr-num'; th.textContent = hdrs[h]; hr.appendChild(th); }\n"
+           "    for (var h = 0; h < hdrs.length; h++) { var th = document.createElement('th'); if (h > 5) th.className = 'fxr-num'; th.textContent = hdrs[h]; hr.appendChild(th); }\n"
            "    thead.appendChild(hr); tbl.appendChild(thead);\n"
            "    var tbody = document.createElement('tbody');\n"
            "    for (var i = 0; i < visRows.length; i++) {\n"
@@ -853,13 +1048,34 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "          var cc = D.currencyChoices[ci], optC = document.createElement('option'); optC.value = cc; optC.textContent = cc;\n"
            "          if (cc === ep.exposureCurrency) optC.selected = true; selC.appendChild(optC);\n"
            "        }\n"
+           "        tdC.appendChild(selC); tr.appendChild(tdC);\n"
+           "        var tdCu = document.createElement('td');\n"
+           "        var selCu = document.createElement('select'); selCu.className = 'fxr-select';\n"
+           "        for (var ck in D.custodyLabels) {\n"
+           "          if (!Object.prototype.hasOwnProperty.call(D.custodyLabels, ck)) continue;\n"
+           "          var optCu = document.createElement('option'); optCu.value = ck; optCu.textContent = D.custodyLabels[ck];\n"
+           "          if (ck === ep.custody) optCu.selected = true; selCu.appendChild(optCu);\n"
+           "        }\n"
+           "        tdCu.appendChild(selCu); tr.appendChild(tdCu);\n"
+           "        var tdD = document.createElement('td');\n"
+           "        var selD = document.createElement('select'); selD.className = 'fxr-select';\n"
+           "        for (var dk in D.durationLabels) {\n"
+           "          if (!Object.prototype.hasOwnProperty.call(D.durationLabels, dk)) continue;\n"
+           "          var optD = document.createElement('option'); optD.value = dk; optD.textContent = D.durationLabels[dk];\n"
+           "          if (dk === ep.durationBucket) optD.selected = true; selD.appendChild(optD);\n"
+           "        }\n"
+           "        selD.disabled = (ep.factor !== 'brl-ipca' && ep.factor !== 'brl-pre');\n"
            "        function onChg() {\n"
-           "          overrides[ep.guid] = { factor: selF.value, currency: selC.value };\n"
+           "          var needsDur = (selF.value === 'brl-ipca' || selF.value === 'brl-pre');\n"
+           "          if (!needsDur) selD.value = 'na';\n"
+           "          else if (selD.value === 'na') selD.value = 'medium';\n"
+           "          selD.disabled = !needsDur;\n"
+           "          overrides[ep.guid] = { factor: selF.value, currency: selC.value, custody: selCu.value, durationBucket: selD.value };\n"
            "          syncReportOptions(D.reportId, [{ section: D.optSectionRisk, name: D.optOverridesName, value: serializeOverrides() }]);\n"
            "          renderAll();\n"
            "        }\n"
-           "        selF.onchange = onChg; selC.onchange = onChg;\n"
-           "        tdC.appendChild(selC); tr.appendChild(tdC);\n"
+           "        selF.onchange = onChg; selC.onchange = onChg; selCu.onchange = onChg; selD.onchange = onChg;\n"
+           "        tdD.appendChild(selD); tr.appendChild(tdD);\n"
            "        var w = Math.abs(totEnd) > 1e-6 ? 100 * ep.endValue / totEnd : 0;\n"
            "        var vals = [fmtCur(ep.endValue), fmtPct(w, 1)];\n"
            "        for (var c = 0; c < vals.length; c++) { var td = document.createElement('td'); td.className = 'fxr-num'; td.textContent = vals[c]; tr.appendChild(td); }\n"
@@ -927,6 +1143,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "  latestRows = rows;\n"
            "  latestTotEnd = totEnd;\n"
            "  renderStress();\n"
+           "  renderBrazilTail();\n"
            "}\n"
            "function renderStress() {\n"
            "  var scList = computeParametricShocks(latestRows).concat(D.stress.historical || []);\n"
@@ -1002,6 +1219,145 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    tbl.appendChild(tbody); stHost.appendChild(tbl);\n"
            "  }\n"
            "}\n"
+           "function renderBrazilTail() {\n"
+           "  var br = computeBrazilTailRisk(latestRows);\n"
+           "  var brScs = br.scenarios || [];\n"
+           "  var kHost = el('br-tail-kpis');\n"
+           "  if (kHost) {\n"
+           "    var scLvl = br.riskScore >= 70 ? D.labels.riskHigh : (br.riskScore >= 40 ? D.labels.riskMed : D.labels.riskLow);\n"
+           "    var scCls = br.riskScore >= 70 ? 'fxr-neg' : (br.riskScore >= 40 ? '' : 'fxr-pos');\n"
+           "    var bCards = [\n"
+           "      { lbl: D.labels.brRiskScore, val: br.riskScore.toFixed(0) + ' / 100', cls: scCls, sub: scLvl + ' | ' + D.labels.longRf + ': ' + fmtPct(br.longDurationBrPct, 1) },\n"
+           "      { lbl: D.labels.brCurrencyExp, val: fmtPct(br.brlCurrencyPct, 1), sub: D.labels.brCurrencySub },\n"
+           "      { lbl: D.labels.brJurisdiction, val: fmtPct(br.jurisdictionBrPct, 1), cls: br.jurisdictionBrPct > 75 ? 'fxr-neg' : '', sub: D.labels.brLocalShort + ': ' + fmtPct(br.sovereignBrPct, 1) + ' | B3 FX: ' + fmtPct(br.b3DollarizedPct, 1) },\n"
+           "      { lbl: D.labels.brOffshoreProt, val: fmtPct(br.offshoreProtectedPct, 1), cls: br.offshoreProtectedPct >= 20 ? 'fxr-pos' : '', sub: D.labels.brOffshoreSub },\n"
+           "      { lbl: D.labels.brHedgeOffset, val: fmtPct(br.fiscalHedgeOffsetPct, 0), sub: D.labels.brHedgeSub }\n"
+           "    ];\n"
+           "    kHost.innerHTML = '';\n"
+           "    for (var i = 0; i < bCards.length; i++) {\n"
+           "      var c = bCards[i], d = document.createElement('div'); d.className = 'fxr-kpi';\n"
+           "      var l = document.createElement('div'); l.className = 'fxr-kpi-lbl'; l.textContent = c.lbl;\n"
+           "      var v = document.createElement('div'); v.className = 'fxr-kpi-val' + (c.cls ? ' ' + c.cls : ''); v.textContent = c.val;\n"
+           "      var s = document.createElement('div'); s.className = 'fxr-kpi-sub'; s.textContent = c.sub;\n"
+           "      d.appendChild(l); d.appendChild(v); d.appendChild(s); kHost.appendChild(d);\n"
+           "    }\n"
+           "  }\n"
+           "  var lensHost = el('br-lens-bar');\n"
+           "  if (lensHost) {\n"
+           "    lensHost.innerHTML = '';\n"
+           "    var lensLbl = document.createElement('span'); lensLbl.className = 'fxr-lens-lbl'; lensLbl.textContent = D.labels.lensLabel + ':';\n"
+           "    lensHost.appendChild(lensLbl);\n"
+           "    var lenses = [\n"
+           "      { id: 'nominal', lbl: D.labels.lensNom },\n"
+           "      { id: 'real', lbl: D.labels.lensReal },\n"
+           "      { id: 'usd', lbl: D.labels.lensUsd }\n"
+           "    ];\n"
+           "    for (var li = 0; li < lenses.length; li++) {\n"
+           "      (function(ln) {\n"
+           "        var btn = document.createElement('button'); btn.type = 'button';\n"
+           "        btn.className = 'fxr-lens-btn' + (brLens === ln.id ? ' active' : '');\n"
+           "        btn.textContent = ln.lbl;\n"
+           "        btn.onclick = function() { brLens = ln.id; renderBrazilTail(); };\n"
+           "        lensHost.appendChild(btn);\n"
+           "      })(lenses[li]);\n"
+           "    }\n"
+           "  }\n"
+           "  function lensPct(sc) {\n"
+           "    if (brLens === 'nominal') return sc.nominalReturnPct;\n"
+           "    if (brLens === 'usd') return sc.usdPowerReturnPct;\n"
+           "    return sc.realReturnPct;\n"
+           "  }\n"
+           "  var brCv = el('br-tail-canvas');\n"
+           "  if (typeof Chart === 'function' && brCv) {\n"
+           "    var bLbls = [], bVals = [], bCols = [];\n"
+           "    for (var i = 0; i < brScs.length; i++) {\n"
+           "      var pv = lensPct(brScs[i]);\n"
+           "      bLbls.push(brScs[i].label);\n"
+           "      bVals.push(pv);\n"
+           "      bCols.push(pv >= 0 ? '#16a34a' : (brScs[i].id === 'br-sovereign-confiscation' ? '#7f1d1d' : '#dc2626'));\n"
+           "    }\n"
+           "    if (brChart) {\n"
+           "      brChart.data.labels = bLbls;\n"
+           "      brChart.data.datasets[0].data = bVals;\n"
+           "      brChart.data.datasets[0].backgroundColor = bCols;\n"
+           "      brChart.update(0);\n"
+           "    } else {\n"
+           "      brChart = new Chart(brCv.getContext('2d'), {\n"
+           "        type: 'horizontalBar',\n"
+           "        data: { labels: bLbls, datasets: [{ label: D.labels.retImpactCol, data: bVals, backgroundColor: bCols }] },\n"
+           "        options: { responsive: true, maintainAspectRatio: false, animation: { duration: 120 }, legend: { display: false }, tooltips: { callbacks: { label: function(it) { var curBr = computeBrazilTailRisk(latestRows).scenarios; var sc = curBr[it.index]; if (!sc) return fmtPct(it.xLabel, 2); return 'Nom: ' + fmtPct(sc.nominalReturnPct, 1) + ' (' + fmtCur(sc.nominalImpact) + ') | Real: ' + fmtPct(sc.realReturnPct, 1) + ' | USD: ' + fmtPct(sc.usdPowerReturnPct, 1); } } }, scales: { xAxes: [{ ticks: { callback: function(v) { return fmtPct(v, 0); } } }] } }\n"
+           "      });\n"
+           "    }\n"
+           "  }\n"
+           "  var btHost = el('br-tail-table');\n"
+           "  if (btHost) {\n"
+           "    btHost.innerHTML = '';\n"
+           "    var tbl = document.createElement('table'); tbl.className = 'fxr-tbl';\n"
+           "    var hdrs = [D.labels.scenarioCol, D.labels.fxIpcaCol, D.labels.nomImpactCol, D.labels.nomPctCol, D.labels.realPctCol, D.labels.usdPctCol, D.labels.hedgeCol, D.labels.driverCol];\n"
+           "    var thead = document.createElement('thead'), hr = document.createElement('tr');\n"
+           "    for (var h = 0; h < hdrs.length; h++) { var th = document.createElement('th'); if (h > 1 && h < 7) th.className = 'fxr-num'; th.textContent = hdrs[h]; hr.appendChild(th); }\n"
+           "    thead.appendChild(hr); tbl.appendChild(thead);\n"
+           "    var tbody = document.createElement('tbody');\n"
+           "    for (var i = 0; i < brScs.length; i++) {\n"
+           "      var s = brScs[i], trw = document.createElement('tr');\n"
+           "      if (s.id === 'br-sovereign-confiscation') trw.className = 'fxr-br-extreme';\n"
+           "      var fxIpca = 'FX +' + Math.round(s.fxUsdShock * 100) + '% / IPCA ' + Math.round(s.ipcaShock * 100) + '%';\n"
+           "      var cells = [s.label, fxIpca, fmtCur(s.nominalImpact), fmtPct(s.nominalReturnPct, 2), fmtPct(s.realReturnPct, 2), fmtPct(s.usdPowerReturnPct, 2), fmtPct(s.hedgeOffsetPct, 0), s.topDriver];\n"
+           "      var nums = [s.nominalImpact, s.nominalReturnPct, s.realReturnPct, s.usdPowerReturnPct];\n"
+           "      for (var c = 0; c < cells.length; c++) {\n"
+           "        var td = document.createElement('td');\n"
+           "        if (c > 1 && c < 7) {\n"
+           "          var cls = 'fxr-num';\n"
+           "          if (c >= 2 && c <= 5) cls += (nums[c - 2] >= 0 ? ' fxr-pos' : ' fxr-neg');\n"
+           "          td.className = cls;\n"
+           "        }\n"
+           "        td.textContent = cells[c]; trw.appendChild(td);\n"
+           "      }\n"
+           "      tbody.appendChild(trw);\n"
+           "    }\n"
+           "    tbl.appendChild(tbody); btHost.appendChild(tbl);\n"
+           "    var noteP = document.createElement('p'); noteP.className = 'fxr-note'; noteP.style.marginTop = '8px'; noteP.textContent = D.labels.brJurisdictionNote;\n"
+           "    btHost.appendChild(noteP);\n"
+           "  }\n"
+           "  var hmHost = el('br-tail-heatmap');\n"
+           "  if (hmHost) {\n"
+           "    hmHost.innerHTML = '';\n"
+           "    var bOrder = ['br-local-cdi','br-local-ipca','br-local-pre','br-local-rv','br-b3-fx','offshore-usd-rf','offshore-eq','offshore-crypto-gold'];\n"
+           "    var activeBkts = [];\n"
+           "    for (var bi = 0; bi < bOrder.length; bi++) {\n"
+           "      var bk = bOrder[bi], hasAny = false;\n"
+           "      for (var si = 0; si < brScs.length; si++) {\n"
+           "        if (Math.abs((brScs[si].bucketContributions && brScs[si].bucketContributions[bk]) || 0) > 1e-4) { hasAny = true; break; }\n"
+           "      }\n"
+           "      if (hasAny) activeBkts.push(bk);\n"
+           "    }\n"
+           "    if (activeBkts.length > 0) {\n"
+           "      var hmTitle = document.createElement('div'); hmTitle.className = 'fxr-hm-title'; hmTitle.textContent = D.labels.brHeatmapTitle;\n"
+           "      hmHost.appendChild(hmTitle);\n"
+           "      var tbl = document.createElement('table'); tbl.className = 'fxr-tbl';\n"
+           "      var thead = document.createElement('thead'), hr = document.createElement('tr');\n"
+           "      var th0 = document.createElement('th'); th0.textContent = D.labels.scenarioCol; hr.appendChild(th0);\n"
+           "      for (var bi = 0; bi < activeBkts.length; bi++) { var th = document.createElement('th'); th.className = 'fxr-num'; th.textContent = D.brBucketLabels[activeBkts[bi]] || activeBkts[bi]; hr.appendChild(th); }\n"
+           "      thead.appendChild(hr); tbl.appendChild(thead);\n"
+           "      var tbody = document.createElement('tbody');\n"
+           "      for (var si = 0; si < brScs.length; si++) {\n"
+           "        var sc = brScs[si], trw = document.createElement('tr');\n"
+           "        var tdN = document.createElement('td'); tdN.textContent = sc.label; trw.appendChild(tdN);\n"
+           "        for (var bi = 0; bi < activeBkts.length; bi++) {\n"
+           "          var v = (sc.bucketContributions && sc.bucketContributions[activeBkts[bi]]) || 0;\n"
+           "          var td = document.createElement('td'); td.className = 'fxr-num fxr-hm-cell';\n"
+           "          td.textContent = (v >= 0 ? '+' : '') + v.toFixed(1) + '%';\n"
+           "          if (v > 0.05) { td.style.background = v >= 5 ? '#bbf7d0' : '#dcfce7'; td.style.color = '#166534'; }\n"
+           "          else if (v < -0.05) { td.style.background = v <= -5 ? '#fecaca' : '#fee2e2'; td.style.color = '#7f1d1d'; }\n"
+           "          else { td.style.background = '#f8fafc'; td.style.color = '#64748b'; }\n"
+           "          trw.appendChild(td);\n"
+           "        }\n"
+           "        tbody.appendChild(trw);\n"
+           "      }\n"
+           "      tbl.appendChild(tbody); hmHost.appendChild(tbl);\n"
+           "    }\n"
+           "  }\n"
+           "}\n"
            "var shockHost = el('custom-controls');\n"
            "if (shockHost) {\n"
            "  var specs = [\n"
@@ -1035,7 +1391,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "})();\n"))
          (show-fx? (assoc-ref payload 'showFx))
          (show-lt? (assoc-ref payload 'showLookthrough))
-         (show-stress? (assoc-ref payload 'showStress)))
+         (show-stress? (assoc-ref payload 'showStress))
+         (show-br-tail? (assoc-ref payload 'showBrTail)))
     (gnc:make-html-text
      (string-append
       (gnc:html-js-include "chartjs-2/Chart.bundle.min.js")
@@ -1057,6 +1414,14 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
       ".fxr-ctl { flex:1 1 190px; display:flex; flex-direction:column; gap:3px; font-size:0.82em; color:#334155; font-weight:600; }\n"
       ".fxr-ctl input[type='range'] { width:100%; cursor:pointer; }\n"
       ".fxr-custom-row td { background:#eef2ff; font-weight:600; }\n"
+      ".fxr-br-card { border-top:4px solid #b45309; }\n"
+      ".fxr-lens-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:8px 0 10px 0; }\n"
+      ".fxr-lens-lbl { font-size:0.84em; font-weight:600; color:#475569; }\n"
+      ".fxr-lens-btn { border:1px solid #cbd5e1; border-radius:4px; background:#ffffff; color:#334155; padding:4px 10px; font-size:0.82em; font-weight:600; cursor:pointer; }\n"
+      ".fxr-lens-btn.active { background:#1e293b; color:#ffffff; border-color:#1e293b; }\n"
+      ".fxr-br-extreme td { background:#fef2f2; font-weight:600; }\n"
+      ".fxr-hm-title { font-weight:600; font-size:0.92em; color:#334155; margin:14px 0 4px 0; }\n"
+      ".fxr-hm-cell { font-weight:600; }\n"
       ".fxr-tbl { width:100%; border-collapse:collapse; font-size:0.84em; background:#ffffff; border:1px solid #e5e7eb; margin-top:8px; }\n"
       ".fxr-tbl th { background:#f8fafc; color:#334155; text-align:left; padding:6px 8px; border-bottom:1px solid #cbd5e1; }\n"
       ".fxr-tbl td { padding:5px 8px; border-bottom:1px solid #f1f5f9; }\n"
@@ -1101,6 +1466,17 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            "    <div style='overflow-x:auto;' id='" wid "-stress-table'></div>\n"
            "  </div>\n")
           "")
+      (if show-br-tail?
+          (string-append
+           "  <div class='fxr-card fxr-br-card'>\n"
+           "    <div class='fxr-title'>" (gnc:html-string-sanitize (G_ "Brazil Tail Risk, Sovereign Stress & Custody Exposure")) "</div>\n"
+           "    <div class='fxr-kpi-grid' id='" wid "-br-tail-kpis'></div>\n"
+           "    <div class='fxr-lens-bar' id='" wid "-br-lens-bar'></div>\n"
+           "    <div style='position:relative;height:" (number->string chart-px) "px;margin-bottom:10px;'><canvas id='" wid "-br-tail-canvas'></canvas></div>\n"
+           "    <div style='overflow-x:auto;' id='" wid "-br-tail-table'></div>\n"
+           "    <div style='overflow-x:auto;' id='" wid "-br-tail-heatmap'></div>\n"
+           "  </div>\n")
+          "")
       "</div>\n"
       "<script type='text/javascript'>\n"
       js-script
@@ -1137,6 +1513,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
          (show-fx? (get-option gnc:pagename-display optname-show-fx))
          (show-lt? (get-option gnc:pagename-display optname-show-lookthrough))
          (show-stress? (get-option gnc:pagename-display optname-show-stress))
+         (show-br-tail? (get-option gnc:pagename-display optname-show-br-tail))
          (show-zero? (get-option gnc:pagename-display optname-show-zero))
          (width (get-option gnc:pagename-display optname-plot-width))
          (height (get-option gnc:pagename-display optname-plot-height))
@@ -1184,8 +1561,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                 h))
              (acct-class-list
               (map (lambda (acc)
-                     (let ((pair (classify-factor-and-currency acc report-currency override-tbl)))
-                       (list acc (car pair) (cdr pair))))
+                     (cons acc (classify-account-risk-profile acc report-currency override-tbl)))
                    accounts))
              (fx-cache (make-hash-table))
              (iso-fmt (qof-date-format-get-string QOF-DATE-FORMAT-ISO))
@@ -1237,6 +1613,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
            (let* ((acc (list-ref item 0))
                   (fac (list-ref item 1))
                   (exp-curr (list-ref item 2))
+                  (cust (list-ref item 3))
+                  (dur (list-ref item 4))
                   (fx-r (or (hash-ref fx-cache exp-curr)
                             (let ((r (lookup-fx-return exp-curr report-currency
                                                        from-date-t64 to-date-t64
@@ -1260,6 +1638,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                        (ticker . ,ticker)
                        (exposureCurrency . ,exp-curr)
                        (factor . ,fac)
+                       (custody . ,(symbol->string cust))
+                       (durationBucket . ,(symbol->string dur))
                        (startValue . ,start-v)
                        (endValue . ,end-v)
                        (netFlow . ,net-flow)
@@ -1272,6 +1652,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                        (ticker . ,ticker)
                        (exposureCurrency . ,exp-curr)
                        (factor . ,fac)
+                       (custody . ,(symbol->string cust))
+                       (durationBucket . ,(symbol->string dur))
                        (marketValue . ,end-v))
                      stress-positions))
              (set! weight-items (cons (cons acc (cons end-v exp-curr)) weight-items))))
@@ -1297,12 +1679,16 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
               (let* ((tail-risk (gnc:compute-tail-risk-metrics hist-rets 12.0 conf-num))
                      (stress (gnc:compute-stress-scenarios
                               stress-positions rep-iso hist-dates hist-rets custom-shocks))
+                     (br-tail (gnc:compute-brazil-tail-risk stress-positions rep-iso))
                      (override-json
                       (list->vector
                        (map (lambda (kv)
-                              `((guid . ,(car kv))
-                                (factor . ,(symbol->string (cadr kv)))
-                                (currency . ,(or (cddr kv) rep-iso))))
+                              (let ((ov (cdr kv)))
+                                `((guid . ,(car kv))
+                                  (factor . ,(symbol->string (list-ref ov 0)))
+                                  (currency . ,(or (list-ref ov 1) rep-iso))
+                                  (custody . ,(if (list-ref ov 2) (symbol->string (list-ref ov 2)) ""))
+                                  (duration . ,(if (list-ref ov 3) (symbol->string (list-ref ov 3)) "")))))
                             (hash-map->list cons override-tbl))))
                      (curr-choices-list
                       (let ((cs (list rep-iso "USD" "EUR" "GBP" "CHF" "JPY")))
@@ -1331,6 +1717,7 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                         (showFx . ,(if show-fx? #t #f))
                         (showLookthrough . ,(if show-lt? #t #f))
                         (showStress . ,(if show-stress? #t #f))
+                        (showBrTail . ,(if show-br-tail? #t #f))
                         (showZero . ,(if show-zero? #t #f))
                         (optSectionRisk . ,pagename-risk)
                         (optOverridesName . ,optname-factor-overrides)
@@ -1350,6 +1737,20 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                         (foreignCurrencyPct . ,(assoc-ref lookthrough 'foreignCurrencyPct))
                                         (usdLookthroughPct . ,(assoc-ref lookthrough 'usdLookthroughPct))))
                         (tailRisk . ,tail-risk)
+                        (brazilTailRisk . ((totalValue . ,(assoc-ref br-tail 'totalValue))
+                                           (riskScore . ,(assoc-ref br-tail 'riskScore))
+                                           (brlCurrencyPct . ,(assoc-ref br-tail 'brlCurrencyPct))
+                                           (sovereignBrPct . ,(assoc-ref br-tail 'sovereignBrPct))
+                                           (b3DollarizedPct . ,(assoc-ref br-tail 'b3DollarizedPct))
+                                           (jurisdictionBrPct . ,(assoc-ref br-tail 'jurisdictionBrPct))
+                                           (offshorePct . ,(assoc-ref br-tail 'offshorePct))
+                                           (selfCustodyPct . ,(assoc-ref br-tail 'selfCustodyPct))
+                                           (offshoreProtectedPct . ,(assoc-ref br-tail 'offshoreProtectedPct))
+                                           (usdRfPct . ,(assoc-ref br-tail 'usdRfPct))
+                                           (longDurationBrPct . ,(assoc-ref br-tail 'longDurationBrPct))
+                                           (fiscalHedgeOffsetPct . ,(assoc-ref br-tail 'fiscalHedgeOffsetPct))
+                                           (custodyBreakdown . ,(list->vector (assoc-ref br-tail 'custodyBreakdown)))
+                                           (scenarios . ,(list->vector (assoc-ref br-tail 'scenarios)))))
                         (stress . ((parametric . ,(list->vector (assoc-ref stress 'parametric)))
                                    (historical . ,(list->vector (assoc-ref stress 'historical)))
                                    (totalValue . ,(assoc-ref stress 'totalValue))))
@@ -1357,9 +1758,36 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                          (brl-ipca . ,(G_ "BRL Inflation (IPCA+)"))
                                          (brl-pre . ,(G_ "BRL Fixed Rate (Pre)"))
                                          (brl-rv . ,(G_ "BRL Equities & FIIs"))
+                                         (usd-rf . ,(G_ "USD Fixed Income / T-Bills"))
                                          (usd-global . ,(G_ "USD / Global Equities"))
                                          (eur-other-fx . ,(G_ "EUR / Other FX"))
                                          (crypto-gold . ,(G_ "Crypto & Gold"))))
+                        (custodyLabels . ((br-local . ,(G_ "BR Local"))
+                                          (br-b3-fx . ,(G_ "BR-B3 (FX)"))
+                                          (offshore . ,(G_ "Offshore"))
+                                          (self-custody . ,(G_ "Self-Custody"))))
+                        (durationLabels . ((na . "—")
+                                           (short . ,(G_ "Short (<3y)"))
+                                           (medium . ,(G_ "Medium (3-7y)"))
+                                           (long . ,(G_ "Long (>7y)"))))
+                        (brScenLabels . ((br-fiscal-dominance . ,(G_ "BR Fiscal Dominance & Public Debt Stress"))
+                                         (br-stagflation . ,(G_ "BR Stagflation & IPCA Surge"))
+                                         (br-acute-political . ,(G_ "Acute Political / Fiscal Shock (Joesley Style)"))
+                                         (br-perfect-storm . ,(G_ "Perfect Storm: Global Risk-Off + BR Flight"))
+                                         (br-sovereign-confiscation . ,(G_ "Extreme Tail: Sovereign Haircut & Capital Controls"))))
+                        (brScenDescs . ((br-fiscal-dominance . ,(G_ "FX +40%, IPCA 12%, +450bps"))
+                                        (br-stagflation . ,(G_ "FX +25%, IPCA 16%, +250bps"))
+                                        (br-acute-political . ,(G_ "FX +20%, RV -25%, +200bps"))
+                                        (br-perfect-storm . ,(G_ "FX +35%, Global Eq -30%, +350bps"))
+                                        (br-sovereign-confiscation . ,(G_ "FX +80%, IPCA 35%, B3 FX -35% Haircut"))))
+                        (brBucketLabels . ((br-local-cdi . ,(G_ "BR CDI"))
+                                           (br-local-ipca . ,(G_ "BR IPCA+"))
+                                           (br-local-pre . ,(G_ "BR Pre"))
+                                           (br-local-rv . ,(G_ "BR RV"))
+                                           (br-b3-fx . ,(G_ "B3 FX"))
+                                           (offshore-usd-rf . ,(G_ "Offshore RF"))
+                                           (offshore-eq . ,(G_ "Offshore Eq"))
+                                           (offshore-crypto-gold . ,(G_ "Crypto/Gold"))))
                         (scenLabels . ((equity-crash-30 . ,(G_ "Global & BR Equities Crash (-30%)"))
                                        (br-crisis . ,(G_ "Brazil Local Crisis (RV -35%, FX +25%, Rates +300bps)"))
                                        (fx-usd-up-20 . ,(G_ "FX Shock: Foreign Currencies +20% (BRL Depreciation)"))
@@ -1383,6 +1811,8 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                    (tickerCol . ,(G_ "Ticker"))
                                    (factorCol . ,(G_ "Risk Factor"))
                                    (expCurrCol . ,(G_ "Effective Currency"))
+                                   (custodyCol . ,(G_ "Custody / Jurisd."))
+                                   (durationCol . ,(G_ "Duration"))
                                    (endVal . ,(G_ "End Value"))
                                    (startVal . ,(G_ "Start Value"))
                                    (netFlow . ,(G_ "Net Flow"))
@@ -1409,7 +1839,32 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                    (shUsdGl . ,(G_ "Global USD Eq."))
                                    (shFxUsd . ,(G_ "FX Foreign/BRL"))
                                    (shBrRf . ,(G_ "BR RF IPCA/Pre"))
-                                   (shCrypto . ,(G_ "Crypto & Gold")))))))
+                                   (shCrypto . ,(G_ "Crypto & Gold"))
+                                   (brRiskScore . ,(G_ "Brazil Risk Score"))
+                                   (riskLow . ,(G_ "Low Risk"))
+                                   (riskMed . ,(G_ "Moderate Risk"))
+                                   (riskHigh . ,(G_ "High Concentration"))
+                                   (longRf . ,(G_ "Long BR RF"))
+                                   (brCurrencyExp . ,(G_ "BRL Currency Exp."))
+                                   (brCurrencySub . ,(G_ "Direct BRL nominal & real exposure"))
+                                   (brJurisdiction . ,(G_ "BR Jurisdiction Total"))
+                                   (brLocalShort . ,(G_ "Local"))
+                                   (brOffshoreProt . ,(G_ "Offshore / Self-Custody"))
+                                   (brOffshoreSub . ,(G_ "Exempt from local capital controls"))
+                                   (brHedgeOffset . ,(G_ "Fiscal Hedge Offset"))
+                                   (brHedgeSub . ,(G_ "FX/Gold gains vs BR asset loss"))
+                                   (lensLabel . ,(G_ "Impact Lens"))
+                                   (lensNom . ,(G_ "BRL Nominal"))
+                                   (lensReal . ,(G_ "BRL Real (post-IPCA)"))
+                                   (lensUsd . ,(G_ "USD Purchasing Power"))
+                                   (fxIpcaCol . ,(G_ "FX / IPCA"))
+                                   (nomImpactCol . ,(G_ "Nominal Impact"))
+                                   (nomPctCol . ,(G_ "Nominal %"))
+                                   (realPctCol . ,(G_ "Real % (post-IPCA)"))
+                                   (usdPctCol . ,(G_ "USD Power %"))
+                                   (hedgeCol . ,(G_ "Hedge Offset"))
+                                   (brHeatmapTitle . ,(G_ "Scenario x Factor / Custody Contribution (% of Portfolio)"))
+                                   (brJurisdictionNote . ,(G_ "Note: In Extreme Tail (Sovereign Haircut & Capital Controls), dollarized assets domiciled in Brazil (BR-B3 FX, e.g. IVVB11/WRLD11) receive a -35% jurisdictional/conversion haircut relative to Offshore or Self-Custody assets.")))))))
 
                 (gnc:html-document-add-object!
                  document
@@ -1475,14 +1930,32 @@ target-t64, checking both direct exp->rep and inverse rep->exp pairs."
                                        (assoc-ref s 'postShockValue)
                                        (assoc-ref s 'topDriver)))
                                (append (assoc-ref stress 'parametric)
-                                       (assoc-ref stress 'historical)))))
+                                       (assoc-ref stress 'historical))))
+                         (bt-hdr (list '()
+                                       (list (G_ "Brazil Tail Risk Scenario") (G_ "FX Shock")
+                                             (G_ "IPCA Shock") (G_ "Nominal Impact") (G_ "Nominal (%)")
+                                             (G_ "Real (%)") (G_ "USD Power (%)") (G_ "Hedge Offset (%)")
+                                             (G_ "Top Driver"))))
+                         (bt-rows
+                          (map (lambda (s)
+                                 (list (assoc-ref s 'label)
+                                       (assoc-ref s 'fxUsdShock)
+                                       (assoc-ref s 'ipcaShock)
+                                       (assoc-ref s 'nominalImpact)
+                                       (assoc-ref s 'nominalReturnPct)
+                                       (assoc-ref s 'realReturnPct)
+                                       (assoc-ref s 'usdPowerReturnPct)
+                                       (assoc-ref s 'hedgeOffsetPct)
+                                       (assoc-ref s 'topDriver)))
+                               (assoc-ref br-tail 'scenarios))))
                     (gnc:html-document-set-export-string
                      document
                      (gnc:lists->csv
                       (append (list lt-hdr) lt-rows
                               fx-hdr fx-rows
                               tr-hdr tr-rows
-                              st-hdr st-rows))))))))))))
+                              st-hdr st-rows
+                              bt-hdr bt-rows))))))))))))
 
     (unless (gnc:html-document-export-string document)
       (gnc:html-document-set-export-error document (G_ "No exportable data")))

@@ -93,6 +93,7 @@
 (export gnc:compute-effective-exposure)
 (export gnc:compute-tail-risk-metrics)
 (export gnc:compute-stress-scenarios)
+(export gnc:compute-brazil-tail-risk)
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Shared Benchmark / CDI Helpers
@@ -4117,6 +4118,10 @@ return, FX translation return, and cross-term (r_local * r_fx), plus P&L split."
                     (fx-pnl (* base-cap r-fx))
                     (cross-pnl (- pnl local-pnl fx-pnl))
                     (exp-curr (string-upcase (or (assoc-ref pos 'exposureCurrency) "BRL")))
+                    (cust (let ((c (assoc-ref pos 'custody)))
+                            (if (symbol? c) (symbol->string c) (or c "br-local"))))
+                    (dur (let ((d (assoc-ref pos 'durationBucket)))
+                           (if (symbol? d) (symbol->string d) (or d "na"))))
                     (fac (let ((f (assoc-ref pos 'factor)))
                            (if (symbol? f) (symbol->string f) (or f "brl-rv")))))
                (set! tot-start (+ tot-start s-val))
@@ -4132,6 +4137,8 @@ return, FX translation return, and cross-term (r_local * r_fx), plus P&L split."
                  (ticker . ,(or (assoc-ref pos 'ticker) ""))
                  (exposureCurrency . ,exp-curr)
                  (factor . ,fac)
+                 (custody . ,cust)
+                 (durationBucket . ,dur)
                  (startValue . ,s-val)
                  (endValue . ,e-val)
                  (netFlow . ,flow)
@@ -4165,7 +4172,7 @@ return, FX translation return, and cross-term (r_local * r_fx), plus P&L split."
   "Consolidate effective look-through factor and currency exposure across positions."
   (let* ((rep-iso (string-upcase (or report-currency-iso "BRL")))
          (canon-factors '("brl-cdi" "brl-ipca" "brl-pre" "brl-rv"
-                          "usd-global" "eur-other-fx" "crypto-gold"))
+                          "usd-rf" "usd-global" "eur-other-fx" "crypto-gold"))
          (fac-tbl (make-hash-table))
          (curr-tbl (make-hash-table))
          (tot-val 0.0)
@@ -4358,13 +4365,13 @@ portfolio replay scenarios (COVID 2020, 2022 Rate Hike, 2024 Selloff, Worst 3M/1
              (eval-shock "equity-crash-30" "Global & BR Equities Crash (-30%)"
               (lambda (fac _curr)
                 (factor-lookup fac '(("brl-rv" . -0.30) ("usd-global" . -0.30) ("eur-other-fx" . -0.30)
-                                     ("crypto-gold" . -0.40) ("brl-ipca" . -0.05) ("brl-pre" . -0.03)
-                                     ("brl-cdi" . 0.0)))))
+                                     ("usd-rf" . 0.0) ("crypto-gold" . -0.40) ("brl-ipca" . -0.05)
+                                     ("brl-pre" . -0.03) ("brl-cdi" . 0.0)))))
              (eval-shock "br-crisis" "Brazil Local Crisis (RV -35%, FX +25%, Rates +300bps)"
               (lambda (fac _curr)
                 (factor-lookup fac '(("brl-rv" . -0.35) ("brl-ipca" . -0.12) ("brl-pre" . -0.10)
-                                     ("brl-cdi" . 0.01) ("usd-global" . 0.20) ("eur-other-fx" . 0.20)
-                                     ("crypto-gold" . 0.15)))))
+                                     ("brl-cdi" . 0.01) ("usd-rf" . 0.25) ("usd-global" . 0.20)
+                                     ("eur-other-fx" . 0.20) ("crypto-gold" . 0.15)))))
              (eval-shock "fx-usd-up-20" "FX Shock: Foreign Currencies +20% (BRL Depreciation)"
               (lambda (_fac curr)
                 (if (string=? curr rep-iso) 0.0 0.20)))
@@ -4374,17 +4381,18 @@ portfolio replay scenarios (COVID 2020, 2022 Rate Hike, 2024 Selloff, Worst 3M/1
              (eval-shock "rates-2022" "Inflation & Rate Hike Shock (2022 Style)"
               (lambda (fac _curr)
                 (factor-lookup fac '(("brl-pre" . -0.12) ("brl-ipca" . -0.08) ("brl-rv" . -0.18)
-                                     ("usd-global" . -0.20) ("eur-other-fx" . -0.18)
+                                     ("usd-rf" . -0.02) ("usd-global" . -0.20) ("eur-other-fx" . -0.18)
                                      ("crypto-gold" . -0.50) ("brl-cdi" . 0.02)))))
              (eval-shock "covid-2020-param" "Global Liquidity Crash (COVID Mar/2020 Style)"
               (lambda (fac _curr)
-                (factor-lookup fac '(("brl-rv" . -0.38) ("usd-global" . -0.15) ("eur-other-fx" . -0.15)
-                                     ("brl-ipca" . -0.08) ("brl-pre" . -0.04) ("brl-cdi" . 0.0)
-                                     ("crypto-gold" . -0.25)))))
+                (factor-lookup fac '(("brl-rv" . -0.38) ("usd-rf" . 0.15) ("usd-global" . -0.15)
+                                     ("eur-other-fx" . -0.15) ("brl-ipca" . -0.08) ("brl-pre" . -0.04)
+                                     ("brl-cdi" . 0.0) ("crypto-gold" . -0.25)))))
              (eval-shock "custom" "Custom Shock Scenario"
               (lambda (fac curr)
                 (let ((r-asset (cond
                                 ((string=? fac "brl-rv") cs-br-rv)
+                                ((string=? fac "usd-rf") 0.0)
                                 ((or (string=? fac "usd-global") (string=? fac "eur-other-fx")) cs-usd-gl)
                                 ((or (string=? fac "brl-ipca") (string=? fac "brl-pre")) cs-br-rf)
                                 ((string=? fac "crypto-gold") cs-cry)
@@ -4442,6 +4450,12 @@ portfolio replay scenarios (COVID 2020, 2022 Rate Hike, 2024 Selloff, Worst 3M/1
                       (loop (1+ i) cum i)
                       (loop (1+ i) best-r best-i)))))))
 
+      (compound-window "hist-br-2015-2016" "BR Historical: Fiscal Crisis (2015-01 to 2016-01)"
+                       "2015-01-31" "2016-01-31")
+      (compound-window "hist-br-joesley-2017" "BR Historical: Joesley Day (2017-04 to 2017-06)"
+                       "2017-04-30" "2017-06-30")
+      (compound-window "hist-br-truckers-2018" "BR Historical: Truckers Strike (2018-04 to 2018-06)"
+                       "2018-04-30" "2018-06-30")
       (compound-window "hist-covid-2020" "Historical Replay: COVID Crash (2020-01 to 2020-03)"
                        "2020-01-31" "2020-03-31")
       (compound-window "hist-2022" "Historical Replay: 2022 Global Rate Hike"
@@ -4454,3 +4468,268 @@ portfolio replay scenarios (COVID 2020, 2022 Rate Hike, 2024 Selloff, Worst 3M/1
       `((parametric . ,parametric)
         (historical . ,(reverse hist-list))
         (totalValue . ,tot-val)))))
+
+(define (gnc:compute-brazil-tail-risk positions report-currency-iso)
+  "Evaluate Brazil-specific systemic tail-risk scenarios, multi-lens purchasing power
+impacts (BRL nominal, BRL real post-IPCA, USD), custody/jurisdiction concentrations,
+and scenario x factor/custody heatmap contributions."
+  (define (clamp x lo hi)
+    (max lo (min hi x)))
+
+  (define (str-field alist key def)
+    (let ((v (assoc-ref alist key)))
+      (cond
+       ((symbol? v) (symbol->string v))
+       ((and (string? v) (not (string-null? v))) v)
+       (else def))))
+
+  (define (eff-duration fac dur-bucket)
+    (if (or (string=? fac "brl-ipca") (string=? fac "brl-pre"))
+        (cond
+         ((string=? dur-bucket "short") 2.0)
+         ((string=? dur-bucket "long") 11.0)
+         ((string=? dur-bucket "medium") 5.0)
+         (else 5.0))
+        0.0))
+
+  (define (heatmap-bucket fac cust)
+    (cond
+     ((string=? cust "br-b3-fx") "br-b3-fx")
+     ((string=? fac "usd-rf") "offshore-usd-rf")
+     ((or (string=? fac "usd-global") (string=? fac "eur-other-fx")) "offshore-eq")
+     ((string=? fac "crypto-gold") "offshore-crypto-gold")
+     ((string=? fac "brl-ipca") "br-local-ipca")
+     ((string=? fac "brl-pre") "br-local-pre")
+     ((string=? fac "brl-rv") "br-local-rv")
+     (else "br-local-cdi")))
+
+  (let* ((rep-iso (string-upcase (or report-currency-iso "BRL")))
+         (canon-custodies '("br-local" "br-b3-fx" "offshore" "self-custody"))
+         (canon-buckets '("br-local-cdi" "br-local-ipca" "br-local-pre" "br-local-rv"
+                          "br-b3-fx" "offshore-usd-rf" "offshore-eq" "offshore-crypto-gold"))
+         (tot-val 0.0)
+         (brl-curr-val 0.0)
+         (sov-br-val 0.0)
+         (b3-fx-val 0.0)
+         (offshore-val 0.0)
+         (self-cust-val 0.0)
+         (usd-rf-val 0.0)
+         (long-dur-val 0.0)
+         (cust-tbl (make-hash-table)))
+
+    (for-each
+     (lambda (pos)
+       (let* ((mkt-raw (exact->inexact (or (assoc-ref pos 'marketValue) 0.0)))
+              (mkt (if (fx-finite? mkt-raw) mkt-raw 0.0))
+              (fac (string-downcase (str-field pos 'factor "brl-rv")))
+              (curr (string-upcase (str-field pos 'exposureCurrency rep-iso)))
+              (cust (string-downcase (str-field pos 'custody "br-local")))
+              (dur (string-downcase (str-field pos 'durationBucket "na"))))
+         (set! tot-val (+ tot-val mkt))
+         (when (string=? curr rep-iso)
+           (set! brl-curr-val (+ brl-curr-val mkt)))
+         (cond
+          ((string=? cust "br-b3-fx")
+           (set! b3-fx-val (+ b3-fx-val mkt)))
+          ((string=? cust "offshore")
+           (set! offshore-val (+ offshore-val mkt)))
+          ((string=? cust "self-custody")
+           (set! self-cust-val (+ self-cust-val mkt)))
+          (else
+           (set! sov-br-val (+ sov-br-val mkt))))
+         (when (string=? fac "usd-rf")
+           (set! usd-rf-val (+ usd-rf-val mkt)))
+         (when (and (or (string=? fac "brl-ipca") (string=? fac "brl-pre"))
+                    (string=? dur "long"))
+           (set! long-dur-val (+ long-dur-val mkt)))
+         (hash-set! cust-tbl cust (+ (or (hash-ref cust-tbl cust) 0.0) mkt))))
+     positions)
+
+    (let* ((pct (lambda (v) (if (> (abs tot-val) 1e-6) (* 100.0 (/ v tot-val)) 0.0)))
+           (brl-curr-pct (pct brl-curr-val))
+           (sov-br-pct (pct sov-br-val))
+           (b3-fx-pct (pct b3-fx-val))
+           (jur-br-pct (+ sov-br-pct b3-fx-pct))
+           (offshore-pct (pct offshore-val))
+           (self-cust-pct (pct self-cust-val))
+           (offshore-prot-pct (+ offshore-pct self-cust-pct))
+           (usd-rf-pct (pct usd-rf-val))
+           (long-dur-pct (pct long-dur-val))
+           (risk-score (clamp (+ (* 0.35 brl-curr-pct)
+                                 (* 0.30 sov-br-pct)
+                                 (* 0.25 jur-br-pct)
+                                 (* 0.10 long-dur-pct))
+                              0.0 100.0))
+           (custody-breakdown
+            (filter-map
+             (lambda (c)
+               (let ((v (or (hash-ref cust-tbl c) 0.0)))
+                 (and (> (abs v) 1e-6)
+                      `((custody . ,c)
+                        (value . ,v)
+                        (weightPct . ,(pct v))))))
+             canon-custodies)))
+
+      (define (eval-br-scen id label fx-usd ipca yield-bps b3-haircut ret-fn)
+        (let ((imp-sum 0.0)
+              (gross-gain 0.0)
+              (gross-loss 0.0)
+              (best-drv-abs -1.0)
+              (best-drv "")
+              (bkt-tbl (make-hash-table)))
+          (for-each
+           (lambda (pos)
+             (let* ((mkt-raw (exact->inexact (or (assoc-ref pos 'marketValue) 0.0)))
+                    (mkt (if (fx-finite? mkt-raw) mkt-raw 0.0))
+                    (fac (string-downcase (str-field pos 'factor "brl-rv")))
+                    (curr (string-upcase (str-field pos 'exposureCurrency rep-iso)))
+                    (cust (string-downcase (str-field pos 'custody "br-local")))
+                    (dur (string-downcase (str-field pos 'durationBucket "na")))
+                    (edur (eff-duration fac dur))
+                    (r (ret-fn fac curr cust edur))
+                    (imp (* mkt r))
+                    (bkt (heatmap-bucket fac cust)))
+               (set! imp-sum (+ imp-sum imp))
+               (if (>= imp 0.0)
+                   (set! gross-gain (+ gross-gain imp))
+                   (set! gross-loss (+ gross-loss imp)))
+               (hash-set! bkt-tbl bkt (+ (or (hash-ref bkt-tbl bkt) 0.0) imp))
+               (when (> (abs imp) best-drv-abs)
+                 (set! best-drv-abs (abs imp))
+                 (set! best-drv (or (assoc-ref pos 'fullName) fac)))))
+           positions)
+          (let* ((post-nom (+ tot-val imp-sum))
+                 (nom-pct (pct imp-sum))
+                 (real-post (if (> (abs (+ 1.0 ipca)) 1e-9)
+                                (/ post-nom (+ 1.0 ipca))
+                                post-nom))
+                 (real-imp (- real-post tot-val))
+                 (real-pct (if (> (abs tot-val) 1e-6)
+                               (* 100.0 (- (/ real-post tot-val) 1.0))
+                               0.0))
+                 (usd-post (if (> (abs (+ 1.0 fx-usd)) 1e-9)
+                               (/ post-nom (+ 1.0 fx-usd))
+                               post-nom))
+                 (usd-pct (if (> (abs tot-val) 1e-6)
+                              (* 100.0 (- (/ usd-post tot-val) 1.0))
+                              0.0))
+                 (hedge-off (if (< gross-loss -1e-6)
+                                (min 100.0 (* 100.0 (/ gross-gain (abs gross-loss))))
+                                100.0))
+                 (bkt-contribs
+                  (map (lambda (bk)
+                         (cons (string->symbol bk)
+                               (pct (or (hash-ref bkt-tbl bk) 0.0))))
+                       canon-buckets)))
+            `((id . ,id)
+              (label . ,label)
+              (fxUsdShock . ,fx-usd)
+              (ipcaShock . ,ipca)
+              (yieldShockBps . ,yield-bps)
+              (b3HaircutPct . ,(* 100.0 b3-haircut))
+              (nominalImpact . ,imp-sum)
+              (nominalReturnPct . ,nom-pct)
+              (postNominalValue . ,post-nom)
+              (realImpact . ,real-imp)
+              (realReturnPct . ,real-pct)
+              (usdPowerReturnPct . ,usd-pct)
+              (hedgeOffsetPct . ,hedge-off)
+              (topDriver . ,(if (> best-drv-abs 1e-6) best-drv "—"))
+              (bucketContributions . ,bkt-contribs)))))
+
+      (let* ((scenarios
+              (list
+               (eval-br-scen
+                "br-fiscal-dominance"
+                "Fiscal Dominance & Public Debt Stress (FX +40%, IPCA 12%, +450bps)"
+                0.40 0.12 450 0.0
+                (lambda (fac _curr _cust edur)
+                  (cond
+                   ((string=? fac "brl-cdi") 0.02)
+                   ((string=? fac "brl-ipca") (clamp (* -0.045 edur) -0.65 0.25))
+                   ((string=? fac "brl-pre") (clamp (* -0.055 edur) -0.65 0.25))
+                   ((string=? fac "brl-rv") -0.40)
+                   ((string=? fac "usd-rf") (- (* 1.02 1.40) 1.0))
+                   ((or (string=? fac "usd-global") (string=? fac "eur-other-fx")) (- (* 0.95 1.40) 1.0))
+                   ((string=? fac "crypto-gold") (- (* 1.05 1.40) 1.0))
+                   (else 0.0))))
+               (eval-br-scen
+                "br-stagflation"
+                "BR Stagflation & Inflation Surge (FX +25%, IPCA 16%, +250bps)"
+                0.25 0.16 250 0.0
+                (lambda (fac _curr _cust edur)
+                  (cond
+                   ((string=? fac "brl-cdi") 0.13)
+                   ((string=? fac "brl-ipca")
+                    (- (* 1.16 (clamp (- 1.0 (* 0.025 edur)) 0.35 1.25)) 1.0))
+                   ((string=? fac "brl-pre") (clamp (* -0.040 edur) -0.60 0.20))
+                   ((string=? fac "brl-rv") -0.22)
+                   ((string=? fac "usd-rf") (- (* 1.03 1.25) 1.0))
+                   ((or (string=? fac "usd-global") (string=? fac "eur-other-fx")) (- (* 0.95 1.25) 1.0))
+                   ((string=? fac "crypto-gold") (- (* 1.10 1.25) 1.0))
+                   (else 0.0))))
+               (eval-br-scen
+                "br-acute-political"
+                "Acute Political / Fiscal Shock (Joesley Day Style: FX +20%, RV -25%)"
+                0.20 0.03 200 0.0
+                (lambda (fac _curr _cust edur)
+                  (cond
+                   ((string=? fac "brl-cdi") 0.005)
+                   ((string=? fac "brl-ipca") (clamp (* -0.020 edur) -0.50 0.20))
+                   ((string=? fac "brl-pre") (clamp (* -0.025 edur) -0.55 0.20))
+                   ((string=? fac "brl-rv") -0.25)
+                   ((string=? fac "usd-rf") (- (* 1.01 1.20) 1.0))
+                   ((or (string=? fac "usd-global") (string=? fac "eur-other-fx")) 0.20)
+                   ((string=? fac "crypto-gold") (- (* 1.02 1.20) 1.0))
+                   (else 0.0))))
+               (eval-br-scen
+                "br-perfect-storm"
+                "Perfect Storm: Global Risk-Off + BR Fiscal Flight (USD +35%, Global Eq -30%)"
+                0.35 0.10 350 0.0
+                (lambda (fac _curr _cust edur)
+                  (cond
+                   ((string=? fac "brl-cdi") 0.01)
+                   ((string=? fac "brl-ipca") (clamp (* -0.035 edur) -0.60 0.20))
+                   ((string=? fac "brl-pre") (clamp (* -0.045 edur) -0.65 0.20))
+                   ((string=? fac "brl-rv") -0.45)
+                   ((string=? fac "usd-rf") (- (* 1.04 1.35) 1.0))
+                   ((or (string=? fac "usd-global") (string=? fac "eur-other-fx")) (- (* 0.70 1.35) 1.0))
+                   ((string=? fac "crypto-gold") (- (* 0.90 1.35) 1.0))
+                   (else 0.0))))
+               (eval-br-scen
+                "br-sovereign-confiscation"
+                "Extreme Tail: Sovereign Stress, Local Haircut & Capital Controls (B3 FX -35% Haircut)"
+                0.80 0.35 600 0.35
+                (lambda (fac curr cust edur)
+                  (let* ((r-econ
+                          (cond
+                           ((string=? fac "brl-cdi") -0.25)
+                           ((string=? fac "brl-ipca") (clamp (- -0.35 (* 0.040 edur)) -0.75 0.0))
+                           ((string=? fac "brl-pre") -0.55)
+                           ((string=? fac "brl-rv") -0.60)
+                           ((string=? fac "usd-rf") (- (* 1.03 1.80) 1.0))
+                           ((or (string=? fac "usd-global") (string=? fac "eur-other-fx")) (- (* 0.95 1.80) 1.0))
+                           ((string=? fac "crypto-gold") (- (* 1.10 1.80) 1.0))
+                           (else 0.0)))
+                         (haircut?
+                          (or (string=? cust "br-b3-fx")
+                              (and (string=? cust "br-local")
+                                   (not (string=? curr rep-iso))))))
+                    (if haircut?
+                        (- (* (+ 1.0 r-econ) 0.65) 1.0)
+                        r-econ))))))
+             (fisc-hedge (assoc-ref (car scenarios) 'hedgeOffsetPct)))
+        `((totalValue . ,tot-val)
+          (riskScore . ,risk-score)
+          (brlCurrencyPct . ,brl-curr-pct)
+          (sovereignBrPct . ,sov-br-pct)
+          (b3DollarizedPct . ,b3-fx-pct)
+          (jurisdictionBrPct . ,jur-br-pct)
+          (offshorePct . ,offshore-pct)
+          (selfCustodyPct . ,self-cust-pct)
+          (offshoreProtectedPct . ,offshore-prot-pct)
+          (usdRfPct . ,usd-rf-pct)
+          (longDurationBrPct . ,long-dur-pct)
+          (fiscalHedgeOffsetPct . ,fisc-hedge)
+          (custodyBreakdown . ,custody-breakdown)
+          (scenarios . ,scenarios))))))

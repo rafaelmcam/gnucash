@@ -48,6 +48,7 @@
   (fx-risk-e2e-test)
   (fx-risk-regressions-test)
   (fx-risk-edge-cases-test)
+  (fx-risk-brazil-tail-test)
   (test-end "test-fx-risk-scenarios"))
 
 (define (set-option! options section name value)
@@ -297,15 +298,23 @@
                (vwra-p (find-pos "VWRA")))
           (test-assert "XHTML parses cleanly" sxml)
           (test-assert "Embedded fxRiskScenariosData JSON is present" data)
-          (test-assert "Auto-classification maps B3 IVVB11 & VWRA to usd-global/USD, PETR4 brl-rv/BRL, IPCA/Selic"
+          (test-assert "Brazil Tail Risk UI & JS helpers are present in rendered HTML"
+            (and (assoc-ref data "brazilTailRisk")
+                 (string-contains html "-br-tail-kpis")
+                 (string-contains html "-br-tail-heatmap")
+                 (string-contains html "function computeBrazilTailRisk(")))
+          (test-assert "Auto-classification maps B3 IVVB11 & VWRA to usd-global/USD, PETR4 brl-rv/BRL, IPCA/Selic + Custody"
             (and (equal? "brl-rv" (assoc-ref petr-p "factor"))
                  (equal? "BRL" (assoc-ref petr-p "exposureCurrency"))
+                 (equal? "br-local" (assoc-ref petr-p "custody"))
                  (equal? "usd-global" (assoc-ref ivvb-p "factor"))
                  (equal? "USD" (assoc-ref ivvb-p "exposureCurrency"))
+                 (equal? "br-b3-fx" (assoc-ref ivvb-p "custody"))
                  (equal? "brl-ipca" (assoc-ref ipca-p "factor"))
                  (equal? "brl-cdi" (assoc-ref selic-p "factor"))
                  (equal? "usd-global" (assoc-ref vwra-p "factor"))
-                 (equal? "USD" (assoc-ref vwra-p "exposureCurrency"))))
+                 (equal? "USD" (assoc-ref vwra-p "exposureCurrency"))
+                 (equal? "offshore" (assoc-ref vwra-p "custody"))))
           (test-assert "VWRA and IVVB11 both decompose +32% total into +10% local * +20% FX"
             (and (near? (assoc-ref vwra-p "fxReturn") 0.20 1e-4)
                  (near? (assoc-ref vwra-p "localReturn") 0.10 1e-4)
@@ -338,12 +347,13 @@
                (robj (gnc-report-find rid))
                (doc ((gnc:report-template-export-thunk template) robj 'csv))
                (csv (gnc:html-document-export-string doc)))
-          (test-assert "CSV export contains Effective Exposure, FX Attribution, Tail Risk, and Stress Scenarios"
+          (test-assert "CSV export contains Effective Exposure, FX Attribution, Tail Risk, Stress, and Brazil Tail Risk Scenarios"
             (and (string? csv)
                  (string-contains csv "Effective Exposure")
                  (string-contains csv "FX Attribution Account")
                  (string-contains csv "Tail Risk Metric")
                  (string-contains csv "Stress Scenario")
+                 (string-contains csv "Brazil Tail Risk Scenario")
                  (string-contains csv "PETR4"))))))
     (teardown)))
 
@@ -541,3 +551,217 @@
               (unsetenv "GNC_BENCHMARK_CACHE_DIR"))
           (system* "rm" "-rf" tmp-cache))))
     (teardown)))
+
+(define (fx-risk-brazil-tail-test)
+  (test-group "fx-risk-brazil-tail-unit"
+    (let* ((find-br (lambda (bt id)
+                      (find (lambda (s) (equal? (assoc-ref s 'id) id))
+                            (assoc-ref bt 'scenarios))))
+           ;; 1. Mixed portfolio verifying concentration KPIs & multi-custody
+           (mixed-pos
+            (list
+             '((fullName . "Selic") (marketValue . 2000.0) (factor . brl-cdi) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "na"))
+             '((fullName . "IPCA 2028") (marketValue . 1000.0) (factor . brl-ipca) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "short"))
+             '((fullName . "IPCA 2055") (marketValue . 1000.0) (factor . brl-ipca) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "long"))
+             '((fullName . "PETR4") (marketValue . 1000.0) (factor . brl-rv) (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "na"))
+             '((fullName . "WRLD11 B3") (marketValue . 2000.0) (factor . usd-global) (exposureCurrency . "USD") (custody . "br-b3-fx") (durationBucket . "na"))
+             '((fullName . "IB01 Offshore") (marketValue . 1500.0) (factor . usd-rf) (exposureCurrency . "USD") (custody . "offshore") (durationBucket . "na"))
+             '((fullName . "VWRA Offshore") (marketValue . 1000.0) (factor . usd-global) (exposureCurrency . "USD") (custody . "offshore") (durationBucket . "na"))
+             '((fullName . "BTC Ledger") (marketValue . 500.0) (factor . crypto-gold) (exposureCurrency . "USD") (custody . "self-custody") (durationBucket . "na"))))
+           (bt-mixed (gnc:compute-brazil-tail-risk mixed-pos "BRL")))
+      (test-assert "Brazil Tail concentration breakdown tracks BRL, BR-Local, BR-B3-FX, Jurisdiction BR, and Offshore+Self"
+        (and (near? (assoc-ref bt-mixed 'totalValue) 10000.0 1e-4)
+             (near? (assoc-ref bt-mixed 'brlCurrencyPct) 50.0 1e-4)
+             (near? (assoc-ref bt-mixed 'sovereignBrPct) 50.0 1e-4)
+             (near? (assoc-ref bt-mixed 'b3DollarizedPct) 20.0 1e-4)
+             (near? (assoc-ref bt-mixed 'jurisdictionBrPct) 70.0 1e-4)
+             (near? (assoc-ref bt-mixed 'offshorePct) 25.0 1e-4)
+             (near? (assoc-ref bt-mixed 'selfCustodyPct) 5.0 1e-4)
+             (near? (assoc-ref bt-mixed 'offshoreProtectedPct) 30.0 1e-4)
+             (near? (assoc-ref bt-mixed 'usdRfPct) 15.0 1e-4)
+             (near? (assoc-ref bt-mixed 'longDurationBrPct) 10.0 1e-4)
+             (near? (assoc-ref bt-mixed 'riskScore)
+                    (+ (* 0.35 50.0) (* 0.30 50.0) (* 0.25 70.0) (* 0.10 10.0))
+                    1e-4))))
+
+    ;; 2. Duration sensitivity: IPCA+ Long loses -49.5% vs IPCA+ Short -9.0% in Fiscal Dominance
+    (let* ((bt-short (gnc:compute-brazil-tail-risk
+                      '(((fullName . "IPCA Short") (marketValue . 1000.0) (factor . brl-ipca)
+                         (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "short")))
+                      "BRL"))
+           (bt-long (gnc:compute-brazil-tail-risk
+                     '(((fullName . "IPCA Long") (marketValue . 1000.0) (factor . brl-ipca)
+                        (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "long")))
+                     "BRL"))
+           (sc-s (find (lambda (s) (equal? (assoc-ref s 'id) "br-fiscal-dominance")) (assoc-ref bt-short 'scenarios)))
+           (sc-l (find (lambda (s) (equal? (assoc-ref s 'id) "br-fiscal-dominance")) (assoc-ref bt-long 'scenarios))))
+      (test-assert "Fiscal Dominance penalizes Long IPCA+ (-49.5%) much harder than Short IPCA+ (-9.0%)"
+        (and (near? (assoc-ref sc-s 'nominalReturnPct) -9.0 1e-4)
+             (near? (assoc-ref sc-l 'nominalReturnPct) -49.5 1e-4))))
+
+    ;; 3. usd-rf vs usd-global in Perfect Storm: T-Bills +40.4% vs Global Equities -5.5%
+    (let* ((bt-rf (gnc:compute-brazil-tail-risk
+                   '(((fullName . "IB01") (marketValue . 1000.0) (factor . usd-rf)
+                      (exposureCurrency . "USD") (custody . "offshore") (durationBucket . "na")))
+                   "BRL"))
+           (bt-eq (gnc:compute-brazil-tail-risk
+                   '(((fullName . "VWRA") (marketValue . 1000.0) (factor . usd-global)
+                      (exposureCurrency . "USD") (custody . "offshore") (durationBucket . "na")))
+                   "BRL"))
+           (sc-rf (find (lambda (s) (equal? (assoc-ref s 'id) "br-perfect-storm")) (assoc-ref bt-rf 'scenarios)))
+           (sc-eq (find (lambda (s) (equal? (assoc-ref s 'id) "br-perfect-storm")) (assoc-ref bt-eq 'scenarios))))
+      (test-assert "Perfect Storm: usd-rf gains +40.4% while usd-global falls -5.5%"
+        (and (near? (assoc-ref sc-rf 'nominalReturnPct) 40.4 1e-4)
+             (near? (assoc-ref sc-eq 'nominalReturnPct) -5.5 1e-4))))
+
+    ;; 4. Custody differentiation in Sovereign Confiscation: Offshore (+71.0%) vs B3 Dollarized (+11.15%)
+    (let* ((bt-off (gnc:compute-brazil-tail-risk
+                    '(((fullName . "VWRA") (marketValue . 1000.0) (factor . usd-global)
+                       (exposureCurrency . "USD") (custody . "offshore") (durationBucket . "na")))
+                    "BRL"))
+           (bt-b3 (gnc:compute-brazil-tail-risk
+                   '(((fullName . "IVVB11") (marketValue . 1000.0) (factor . usd-global)
+                      (exposureCurrency . "USD") (custody . "br-b3-fx") (durationBucket . "na")))
+                   "BRL"))
+           (sc-off (find (lambda (s) (equal? (assoc-ref s 'id) "br-sovereign-confiscation")) (assoc-ref bt-off 'scenarios)))
+           (sc-b3 (find (lambda (s) (equal? (assoc-ref s 'id) "br-sovereign-confiscation")) (assoc-ref bt-b3 'scenarios))))
+      (test-assert "Sovereign Confiscation differentiates Offshore (+71% BRL / -5% USD) vs B3-FX (+11.15% BRL / -38.25% USD)"
+        (and (near? (assoc-ref sc-off 'nominalReturnPct) 71.0 1e-4)
+             (near? (assoc-ref sc-off 'usdPowerReturnPct) -5.0 1e-4)
+             (near? (assoc-ref sc-b3 'nominalReturnPct) 11.15 1e-4)
+             (near? (assoc-ref sc-b3 'usdPowerReturnPct) -38.25 1e-4))))
+
+    ;; 5. Multi-lens purchasing power math on 100% CDI in Fiscal Dominance
+    (let* ((bt-cdi (gnc:compute-brazil-tail-risk
+                    '(((fullName . "CDI") (marketValue . 1000.0) (factor . brl-cdi)
+                       (exposureCurrency . "BRL") (custody . "br-local") (durationBucket . "na")))
+                    "BRL"))
+           (sc-cdi (find (lambda (s) (equal? (assoc-ref s 'id) "br-fiscal-dominance")) (assoc-ref bt-cdi 'scenarios))))
+      (test-assert "Multi-lens CDI in Fiscal Dominance: +2% nominal, -8.93% real, -27.14% USD power"
+        (and (near? (assoc-ref sc-cdi 'nominalReturnPct) 2.0 1e-4)
+             (near? (assoc-ref sc-cdi 'realReturnPct) (* 100.0 (- (/ 1.02 1.12) 1.0)) 1e-3)
+             (near? (assoc-ref sc-cdi 'usdPowerReturnPct) (* 100.0 (- (/ 1.02 1.40) 1.0)) 1e-3))))
+
+    ;; 6. Historical BR crisis windows (2015-2016 fiscal + 2017 Joesley Day)
+    (let* ((st-h (gnc:compute-stress-scenarios
+                  '(((fullName . "PETR4") (marketValue . 1000.0) (factor . brl-rv) (exposureCurrency . "BRL")))
+                  "BRL"
+                  '("2015-01-31" "2015-07-31" "2016-01-31" "2017-04-30" "2017-05-31" "2017-06-30" "2018-01-31")
+                  '(-0.10 -0.20 0.05 -0.15 -0.05 0.02)
+                  '()))
+           (hist (assoc-ref st-h 'historical))
+           (h15 (find (lambda (s) (equal? (assoc-ref s 'id) "hist-br-2015-2016")) hist))
+           (h17 (find (lambda (s) (equal? (assoc-ref s 'id) "hist-br-joesley-2017")) hist)))
+      (test-assert "BR Historical replay computes exact 2015-2016 (-28%) and Joesley Day (-19.25%)"
+        (and h15 h17
+             (near? (assoc-ref h15 'portfolioReturnPct) -28.0 1e-4)
+             (near? (assoc-ref h17 'portfolioReturnPct) -19.25 1e-4)))))
+
+  ;; 7. E2E test: auto-classification of custody & duration + 4-part override
+  (test-group-with-cleanup "fx-risk-brazil-tail-e2e"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (comm-table (gnc-commodity-table-get-table book))
+           (BRL (gnc-commodity-table-lookup comm-table "CURRENCY" "BRL"))
+           (USD (gnc-commodity-table-lookup comm-table "CURRENCY" "USD"))
+           (IVVB (gnc-commodity-new book "iShares SP500 B3" "B3" "IVVB11" "" 1))
+           (VWRA (gnc-commodity-new book "Vanguard FTSE All-World" "LSE" "VWRA" "" 1))
+           (IB01 (gnc-commodity-new book "iShares Treasury Bond 0-1yr" "LSE" "IB01" "" 1))
+           (BTC  (gnc-commodity-new book "Bitcoin" "CRYPTO" "BTC" "" 1))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "Bank BRL" (list (cons 'type ACCT-TYPE-BANK)))
+                            (list "Bank USD" (list (cons 'type ACCT-TYPE-BANK)))
+                            (list "Tesouro IPCA 2055 Longo" (list (cons 'type ACCT-TYPE-ASSET)))
+                            (list "Tesouro IPCA 2028 Curto" (list (cons 'type ACCT-TYPE-ASSET)))
+                            (list "IVVB11" (list (cons 'type ACCT-TYPE-STOCK)))
+                            (list "VWRA" (list (cons 'type ACCT-TYPE-STOCK)))
+                            (list "IB01" (list (cons 'type ACCT-TYPE-STOCK)))
+                            (list "BTC Cold Wallet" (list (cons 'type ACCT-TYPE-ASSET)))
+                            (list "Equity BRL" (list (cons 'type ACCT-TYPE-EQUITY)))
+                            (list "Equity USD" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (bank-brl (cdr (assoc "Bank BRL" accounts)))
+           (bank-usd (cdr (assoc "Bank USD" accounts)))
+           (ipca-long (cdr (assoc "Tesouro IPCA 2055 Longo" accounts)))
+           (ipca-short (cdr (assoc "Tesouro IPCA 2028 Curto" accounts)))
+           (ivvb (cdr (assoc "IVVB11" accounts)))
+           (vwra (cdr (assoc "VWRA" accounts)))
+           (ib01 (cdr (assoc "IB01" accounts)))
+           (btc  (cdr (assoc "BTC Cold Wallet" accounts)))
+           (eq-brl (cdr (assoc "Equity BRL" accounts)))
+           (eq-usd (cdr (assoc "Equity USD" accounts))))
+      (for-each (cut xaccAccountSetCommodity <> BRL)
+                (list bank-brl ipca-long ipca-short eq-brl))
+      (for-each (cut xaccAccountSetCommodity <> USD) (list bank-usd eq-usd))
+      (for-each (cut gnc-commodity-table-insert comm-table <>) (list IVVB VWRA IB01 BTC))
+      (xaccAccountSetCommodity ivvb IVVB)
+      (xaccAccountSetCommodity vwra VWRA)
+      (xaccAccountSetCommodity ib01 IB01)
+      (xaccAccountSetCommodity btc BTC)
+
+      (gnc-pricedb-create BRL USD (gnc-dmy2time64 31 12 2024) 5)
+      (gnc-pricedb-create BRL USD (gnc-dmy2time64 31 03 2025) 5)
+      (env-transfer env 01 12 2024 eq-brl bank-brl 10000)
+      (env-transfer env 01 12 2024 bank-brl ipca-long 2000)
+      (env-transfer env 01 12 2024 bank-brl ipca-short 2000)
+      (env-create-transaction env (gnc-dmy2time64 01 12 2024) eq-usd bank-usd 1000)
+      (env-create-multisplit-transaction
+       env 01 12 2024 (list (vector bank-brl -2000 -2000) (vector ivvb 2000 20)) #:currency BRL #:pricedb? #f)
+      (env-create-multisplit-transaction
+       env 01 12 2024 (list (vector bank-usd -200 -200) (vector vwra 200 10)) #:currency USD #:pricedb? #f)
+      (env-create-multisplit-transaction
+       env 01 12 2024 (list (vector bank-usd -200 -200) (vector ib01 200 10)) #:currency USD #:pricedb? #f)
+      (env-create-multisplit-transaction
+       env 01 12 2024 (list (vector bank-usd -100 -100) (vector btc 100 1)) #:currency USD #:pricedb? #f)
+      (gnc-pricedb-create BRL IVVB (gnc-dmy2time64 31 03 2025) 100)
+      (gnc-pricedb-create USD VWRA (gnc-dmy2time64 31 03 2025) 20)
+      (gnc-pricedb-create USD IB01 (gnc-dmy2time64 31 03 2025) 20)
+      (gnc-pricedb-create USD BTC  (gnc-dmy2time64 31 03 2025) 100)
+
+      (let ((opts (gnc:make-report-options fx-risk-scenarios-uuid)))
+        (set-option! opts "General" "Start Date" (cons 'absolute (gnc-dmy2time64 01 01 2025)))
+        (set-option! opts "General" "End Date" (cons 'absolute (gnc-dmy2time64 31 03 2025)))
+        (set-option! opts "General" "Report's currency" BRL)
+        (set-option! opts "General" "Price Source" 'pricedb-before)
+        (set-option! opts "Accounts" "Investment & Cash Accounts"
+                     (list ipca-long ipca-short ivvb vwra ib01 btc))
+        (set-option! opts "FX & Risk" "Use 10Y Ticker/CDI Backfill for Stress & VaR" #f)
+
+        (let* ((sxml (gnc:options->sxml fx-risk-scenarios-uuid opts
+                                        "test-fx-risk-scenarios" "br-tail-e2e"
+                                        #:strip-tag "script"))
+               (html (gnc:options->render fx-risk-scenarios-uuid opts
+                                          "test-fx-risk-scenarios" "br-tail-e2e"))
+               (data (extract-fxr-data-json html))
+               (pos (vector->list (assoc-ref (assoc-ref data "fxAttribution") "positions")))
+               (find-p (lambda (nm) (find (lambda (p) (string-contains (assoc-ref p "fullName") nm)) pos)))
+               (bt (assoc-ref data "brazilTailRisk"))
+               (sc-list (vector->list (assoc-ref bt "scenarios")))
+               (ext-before (find (lambda (s) (equal? (assoc-ref s "id") "br-sovereign-confiscation")) sc-list)))
+          (test-assert "Brazil Tail E2E XHTML parses cleanly" sxml)
+          (test-assert "Auto-detection classifies custody (br-local, br-b3-fx, offshore, self-custody), usd-rf, and duration (long/short)"
+            (and (equal? "long" (assoc-ref (find-p "2055 Longo") "durationBucket"))
+                 (equal? "br-local" (assoc-ref (find-p "2055 Longo") "custody"))
+                 (equal? "short" (assoc-ref (find-p "2028 Curto") "durationBucket"))
+                 (equal? "br-b3-fx" (assoc-ref (find-p "IVVB11") "custody"))
+                 (equal? "offshore" (assoc-ref (find-p "VWRA") "custody"))
+                 (equal? "usd-rf" (assoc-ref (find-p "IB01") "factor"))
+                 (equal? "offshore" (assoc-ref (find-p "IB01") "custody"))
+                 (equal? "self-custody" (assoc-ref (find-p "BTC") "custody"))))
+
+          ;; 4-part override: move IVVB11 from br-b3-fx -> offshore -> eliminates B3 FX exposure & improves Sovereign Confiscation
+          (set-option! opts "FX & Risk" "Account Factor / FX Overrides"
+                       (format #f "~a=usd-global|USD|offshore|na" (gncAccountGetGUID ivvb)))
+          (let* ((html-ov (gnc:options->render fx-risk-scenarios-uuid opts
+                                               "test-fx-risk-scenarios" "br-tail-e2e-ov"))
+                 (data-ov (extract-fxr-data-json html-ov))
+                 (bt-ov (assoc-ref data-ov "brazilTailRisk"))
+                 (ext-after (find (lambda (s) (equal? (assoc-ref s "id") "br-sovereign-confiscation"))
+                                  (vector->list (assoc-ref bt-ov "scenarios")))))
+            (test-assert "4-part override moves IVVB11 to offshore and improves Sovereign Confiscation return"
+              (and (near? (assoc-ref bt-ov "b3DollarizedPct") 0.0 1e-4)
+                   (> (assoc-ref bt-ov "offshoreProtectedPct") (assoc-ref bt "offshoreProtectedPct"))
+                   (> (assoc-ref ext-after "nominalReturnPct") (assoc-ref ext-before "nominalReturnPct"))))))))
+      (teardown)))
