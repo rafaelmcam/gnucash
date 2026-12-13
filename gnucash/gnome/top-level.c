@@ -33,6 +33,7 @@
 #include "business-urls.h"
 #include "combocell.h"
 #include "dialog-account.h"
+#include "dialog-cc-bill-payment.h"
 #include "dialog-doclink.h"
 #include "dialog-commodity.h"
 #include "dialog-invoice.h"
@@ -418,6 +419,7 @@ gnc_main_gui_init (void)
     gnc_search_core_register_type (GNC_OWNER_MODULE_NAME,
                                     (GNCSearchCoreNew) gnc_search_owner_new);
     gnc_business_urls_initialize ();
+    gnc_cc_urls_initialize ();
     gnc_business_options_gnome_initialize ();
 
     /* FIXME Remove this test code */

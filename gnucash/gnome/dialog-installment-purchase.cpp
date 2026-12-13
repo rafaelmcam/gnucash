@@ -519,10 +519,36 @@ refresh_preview (InstallmentDialogState *st)
     gtk_widget_set_sensitive (st->create_btn, TRUE);
 }
 
+void refresh_preview (InstallmentDialogState *st);
+
+void
+sync_card_closing_day (InstallmentDialogState *st)
+{
+    if (!st || !st->card_sel || !st->closing_day_spin || !st->timing_combo)
+        return;
+    Account *card = gnc_account_sel_get_account (GNC_ACCOUNT_SEL (st->card_sel));
+    if (!card)
+        return;
+    gint cday = xaccAccountGetCreditClosingDay (card);
+    if (cday >= 1 && cday <= 31)
+    {
+        gtk_spin_button_set_value (GTK_SPIN_BUTTON (st->closing_day_spin), cday);
+        gtk_combo_box_set_active (GTK_COMBO_BOX (st->timing_combo), 2);
+    }
+}
+
 void
 on_input_changed (GtkWidget*, gpointer data)
 {
     refresh_preview (static_cast<InstallmentDialogState*>(data));
+}
+
+void
+on_card_sel_changed (GtkWidget*, gpointer data)
+{
+    auto *st = static_cast<InstallmentDialogState*>(data);
+    sync_card_closing_day (st);
+    refresh_preview (st);
 }
 
 void
@@ -730,7 +756,7 @@ gnc_installment_purchase_dialog (GtkWindow *parent, Account *initial_account)
     gtk_box_pack_start (GTK_BOX (vbox), st->summary_label, FALSE, FALSE, 0);
 
     // Connect live refresh signals
-    g_signal_connect (st->card_sel, "account_sel_changed", G_CALLBACK (on_input_changed), st);
+    g_signal_connect (st->card_sel, "account_sel_changed", G_CALLBACK (on_card_sel_changed), st);
     g_signal_connect (st->exp_sel, "account_sel_changed", G_CALLBACK (on_input_changed), st);
     g_signal_connect (st->desc_entry, "changed", G_CALLBACK (on_input_changed), st);
     g_signal_connect (st->total_radio, "toggled", G_CALLBACK (on_input_changed), st);
@@ -747,6 +773,7 @@ gnc_installment_purchase_dialog (GtkWindow *parent, Account *initial_account)
     g_signal_connect (st->dialog, "response", G_CALLBACK (on_dialog_response), st);
     g_signal_connect (st->dialog, "destroy", G_CALLBACK (on_dialog_destroy), st);
 
+    sync_card_closing_day (st);
     refresh_preview (st);
     gtk_widget_show_all (st->dialog);
     gtk_widget_grab_focus (st->desc_entry);

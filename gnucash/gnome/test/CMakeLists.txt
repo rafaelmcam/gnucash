@@ -112,6 +112,32 @@ gnc_add_test (test-installment-purchase
   test_installment-purchase_LIBS
 )
 
+set (test_cc_bill_cycle_SOURCES
+  gtest-cc-bill-cycle.cpp
+)
+
+set (test_cc_bill_cycle_INCLUDE_DIRS
+  ${CMAKE_BINARY_DIR}/common
+  ${CMAKE_SOURCE_DIR}/libgnucash/engine
+  ${GNOME_UTILS_GUI_TEST_INCLUDE_DIRS}
+  ${CMAKE_SOURCE_DIR}/gnucash/gnome
+  ${GNOME_UTILS_GUI_TEST_LIBS}
+  ${GLIB2_INCLUDE_DIRS}
+)
+
+set (test_cc_bill_cycle_LIBS
+  gnc-engine
+  gnc-gnome
+  gnc-gnome-utils
+  gtest
+)
+
+gnc_add_test (test-cc-bill-cycle
+  "${test_cc_bill_cycle_SOURCES}"
+  test_cc_bill_cycle_INCLUDE_DIRS
+  test_cc_bill_cycle_LIBS
+)
+
 set_dist_list(test_gnome_DIST
   CMakeLists.txt
   test-invoice-report-builtin-default.cpp
@@ -120,4 +146,5 @@ set_dist_list(test_gnome_DIST
   ${test_assistant-stock-transaction_SOURCES}
   ${test_price-updater_SOURCES}
   ${test_installment-purchase_SOURCES}
+  ${test_cc_bill_cycle_SOURCES}
 )

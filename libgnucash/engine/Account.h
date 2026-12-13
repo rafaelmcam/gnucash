@@ -1410,6 +1410,24 @@ typedef enum
 
     /** @} */
 
+    /** @name Credit Card Billing Cycle getters/setters
+     @{
+    */
+
+    /** Get the configured billing cycle closing day (1..31) for a credit card account, or 0 if unset. */
+    gint xaccAccountGetCreditClosingDay (const Account *acc);
+
+    /** Set the billing cycle closing day (1..31) for a credit card account; 0 or out-of-range clears it. */
+    void xaccAccountSetCreditClosingDay (Account *acc, gint day);
+
+    /** Get the configured billing cycle due day (1..31) for a credit card account, or 0 if unset. */
+    gint xaccAccountGetCreditDueDay (const Account *acc);
+
+    /** Set the billing cycle due day (1..31) for a credit card account; 0 or out-of-range clears it. */
+    void xaccAccountSetCreditDueDay (Account *acc, gint day);
+
+    /** @} */
+
 
     /** @name Account Tax related getters/setters
      @{

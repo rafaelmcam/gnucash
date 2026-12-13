@@ -4171,6 +4171,51 @@ xaccAccountSetAutoInterest (Account *acc, gboolean val)
     set_kvp_boolean_path (acc, {KEY_RECONCILE_INFO, "auto-interest-transfer"}, val);
 }
 
+static gint
+get_credit_day_slot (const Account *acc, const char *slot_name)
+{
+    if (!acc)
+        return 0;
+    auto val = get_kvp_int64_path (acc, {"credit-card", slot_name});
+    if (!val || *val < 1 || *val > 31)
+        return 0;
+    return static_cast<gint>(*val);
+}
+
+static void
+set_credit_day_slot (Account *acc, const char *slot_name, gint day)
+{
+    g_return_if_fail (GNC_IS_ACCOUNT (acc));
+    if (day >= 1 && day <= 31)
+        set_kvp_int64_path (acc, {"credit-card", slot_name}, static_cast<gint64>(day));
+    else
+        set_kvp_int64_path (acc, {"credit-card", slot_name}, std::nullopt);
+}
+
+gint
+xaccAccountGetCreditClosingDay (const Account *acc)
+{
+    return get_credit_day_slot (acc, "closing-day");
+}
+
+void
+xaccAccountSetCreditClosingDay (Account *acc, gint day)
+{
+    set_credit_day_slot (acc, "closing-day", day);
+}
+
+gint
+xaccAccountGetCreditDueDay (const Account *acc)
+{
+    return get_credit_day_slot (acc, "due-day");
+}
+
+void
+xaccAccountSetCreditDueDay (Account *acc, gint day)
+{
+    set_credit_day_slot (acc, "due-day", day);
+}
+
 /********************************************************************\
 \********************************************************************/
 

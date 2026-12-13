@@ -13,6 +13,7 @@ set (gnc_gnome_noinst_HEADERS
   dialog-doclink.h
   dialog-billterms.h
   dialog-choose-owner.h
+  dialog-cc-bill-payment.h
   dialog-customer.h
   dialog-custom-report.h
   dialog-date-close.h
@@ -80,6 +81,7 @@ set (gnc_gnome_SOURCES
   dialog-doclink.c
   dialog-billterms.c
   dialog-choose-owner.c
+  dialog-cc-bill-payment.cpp
   dialog-commodities.cpp
   dialog-customer.c
   dialog-custom-report.c

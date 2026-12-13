@@ -42,6 +42,7 @@
 
 #include "dialog-doclink.h"
 #include "dialog-book-close.h"
+#include "dialog-cc-bill-payment.h"
 #include "dialog-file-access.h"
 #include "dialog-fincalc.h"
 #include "dialog-find-transactions.h"
@@ -83,6 +84,7 @@ static void gnc_main_window_cmd_file_import_update_prices (GSimpleAction *simple
 static void gnc_main_window_cmd_edit_tax_options (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 static void gnc_main_window_cmd_actions_mortgage_loan (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 static void gnc_main_window_cmd_actions_installment_purchase (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
+static void gnc_main_window_cmd_actions_pay_cc_bill (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 static void gnc_main_window_cmd_actions_scheduled_transaction_editor (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 static void gnc_main_window_cmd_actions_since_last_run (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 
@@ -122,6 +124,7 @@ static GActionEntry gnc_plugin_actions [] =
     { "ActionsSinceLastRunAction", gnc_main_window_cmd_actions_since_last_run, NULL, NULL, NULL },
     { "ActionsMortgageLoanAction", gnc_main_window_cmd_actions_mortgage_loan, NULL, NULL, NULL },
     { "ActionsInstallmentPurchaseAction", gnc_main_window_cmd_actions_installment_purchase, NULL, NULL, NULL },
+    { "ActionsPayCCBillAction", gnc_main_window_cmd_actions_pay_cc_bill, NULL, NULL, NULL },
     { "ActionsBudgetAction", NULL, NULL, NULL, NULL },
 #ifdef CLOSE_BOOKS_ACTUALLY_WORKS
     { "ActionsCloseBooksAction", gnc_main_window_cmd_actions_close_books, NULL, NULL, NULL },
@@ -169,6 +172,7 @@ static const gchar *readwrite_only_active_actions[] =
 {
     "FileImportUpdatePricesAction",
     "ActionsInstallmentPurchaseAction",
+    "ActionsPayCCBillAction",
     "ToolsBookCloseAction",
     NULL
 };
@@ -508,26 +512,41 @@ gnc_main_window_cmd_actions_mortgage_loan (GSimpleAction *simple,
     gnc_ui_sx_loan_assistant_create ();
 }
 
+static Account*
+get_active_page_account (GncMainWindow *window)
+{
+    Account *acct = NULL;
+    GncPluginPage *page = gnc_main_window_get_current_page (window);
+    if (page)
+    {
+        if (GNC_IS_PLUGIN_PAGE_REGISTER (page))
+            acct = gnc_plugin_page_register_get_account (GNC_PLUGIN_PAGE_REGISTER (page));
+        else if (GNC_IS_PLUGIN_PAGE_ACCOUNT_TREE (page))
+            acct = gnc_plugin_page_account_tree_get_current_account (GNC_PLUGIN_PAGE_ACCOUNT_TREE (page));
+    }
+    return acct;
+}
+
 static void
 gnc_main_window_cmd_actions_installment_purchase (GSimpleAction *simple,
                                                   GVariant      *parameter,
                                                   gpointer       user_data)
 {
     GncMainWindowActionData *data = user_data;
-    Account *initial_acct = NULL;
-
     g_return_if_fail (data != NULL);
+    gnc_installment_purchase_dialog (GTK_WINDOW(data->window),
+                                     get_active_page_account (data->window));
+}
 
-    GncPluginPage *page = gnc_main_window_get_current_page (data->window);
-    if (page)
-    {
-        if (GNC_IS_PLUGIN_PAGE_REGISTER (page))
-            initial_acct = gnc_plugin_page_register_get_account (GNC_PLUGIN_PAGE_REGISTER (page));
-        else if (GNC_IS_PLUGIN_PAGE_ACCOUNT_TREE (page))
-            initial_acct = gnc_plugin_page_account_tree_get_current_account (GNC_PLUGIN_PAGE_ACCOUNT_TREE (page));
-    }
-
-    gnc_installment_purchase_dialog (GTK_WINDOW(data->window), initial_acct);
+static void
+gnc_main_window_cmd_actions_pay_cc_bill (GSimpleAction *simple,
+                                         GVariant      *parameter,
+                                         gpointer       user_data)
+{
+    GncMainWindowActionData *data = user_data;
+    g_return_if_fail (data != NULL);
+    gnc_cc_bill_payment_dialog (GTK_WINDOW(data->window),
+                                get_active_page_account (data->window));
 }
 #ifdef CLOSE_BOOKS_ACTUALLY_WORKS
 static void

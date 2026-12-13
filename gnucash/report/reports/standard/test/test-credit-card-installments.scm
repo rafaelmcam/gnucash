@@ -44,6 +44,7 @@
   (qof-date-format-set QOF-DATE-FORMAT-ISO)
   (parse-installment-unit-test)
   (projection-and-report-e2e-test)
+  (billing-cycle-summary-and-quickpay-test)
   (test-end "test-credit-card-installments"))
 
 (define (set-option! options section name value)
@@ -120,7 +121,8 @@
            (accounts (env-create-account-structure-alist
                       env
                       (list "Root"
-                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list (cons 'type ACCT-TYPE-ASSET)
+                                  (cons 'commodity (gnc-default-report-currency)))
                             (list "Banco" (list (cons 'type ACCT-TYPE-BANK)))
                             (list "Nubank" (list (cons 'type ACCT-TYPE-CREDIT)))
                             (list "Itau" (list (cons 'type ACCT-TYPE-CREDIT)))
@@ -242,4 +244,139 @@
                  (near? (assoc-ref kpis2 "totalInstallmentsHorizon") 1800.0 1e-4)
                  (near? (assoc-ref kpis2 "totalOtherHorizon") 0.0 1e-4)
                  (= 2 (assoc-ref kpis2 "activePlanCount")))))))
+    (teardown)))
+
+(define (billing-cycle-summary-and-quickpay-test)
+  (test-group-with-cleanup "credit-card-billing-cycle-e2e"
+    (let* ((env (create-test-env))
+           (book (gnc-get-current-book))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET))
+                            (list "Checking" (list (cons 'type ACCT-TYPE-BANK)))
+                            (list "Card A" (list (cons 'type ACCT-TYPE-CREDIT)))
+                            (list "Card B" (list (cons 'type ACCT-TYPE-CREDIT)))
+                            (list "Card Unconf" (list (cons 'type ACCT-TYPE-CREDIT)))
+                            (list "Electronics" (list (cons 'type ACCT-TYPE-EXPENSE)))
+                            (list "Groceries" (list (cons 'type ACCT-TYPE-EXPENSE))))))
+           (checking (cdr (assoc "Checking" accounts)))
+           (card-a (cdr (assoc "Card A" accounts)))
+           (card-b (cdr (assoc "Card B" accounts)))
+           (card-unconf (cdr (assoc "Card Unconf" accounts)))
+           (electronics (cdr (assoc "Electronics" accounts)))
+           (groceries (cdr (assoc "Groceries" accounts))))
+
+      ;; Verify Account KVP Guile SWIG bindings
+      (xaccAccountSetCreditClosingDay card-a 10)
+      (xaccAccountSetCreditDueDay card-a 17)
+      (xaccAccountSetCreditClosingDay card-b 25)
+      (xaccAccountSetCreditDueDay card-b 5)
+
+      (test-assert "Guile SWIG bindings persist closing/due day on credit card accounts"
+        (and (= 10 (xaccAccountGetCreditClosingDay card-a))
+             (= 17 (xaccAccountGetCreditDueDay card-a))
+             (= 25 (xaccAccountGetCreditClosingDay card-b))
+             (= 5 (xaccAccountGetCreditDueDay card-b))
+             (= 0 (xaccAccountGetCreditClosingDay card-unconf))))
+
+      ;; Reference date: 2026-12-13
+      ;; Card A (C=10, D=17):
+      ;;   Closed: [2026-11-10 .. 2026-12-09], Due: 2026-12-17
+      ;;   Open:   [2026-12-10 .. 2027-01-09], Due: 2027-01-17
+      ;;   Future: >= 2027-01-10
+      (add-card-charge! env 15 11 2026 card-a groceries 400 "Groceries Nov")
+      (add-card-charge! env 8 12 2026 card-a electronics 250 "Phone (01/03)")
+      (add-card-charge! env 11 12 2026 card-a groceries 120 "Market Dec")
+      ;; Partial payment 150.00 -> closed remaining = 650 - 150 = 500
+      (add-card-charge! env 12 12 2026 checking card-a 150 "Partial payment")
+      ;; Booked future (02/03) on 2027-01-08 falls inside Open [2026-12-10..2027-01-09],
+      ;; wait: let's put (02/03) on 2027-01-10 so it is in Future (>= nextCutoff)
+      ;; and omit (03/03) so infer-missing? projects 250 in Future (2027-02-10)!
+      (add-card-charge! env 10 1 2027 card-a electronics 250 "Phone (02/03)")
+
+      ;; Card B (C=25, D=5): as of 2026-12-13 (< 25th):
+      ;;   Closed: [2026-10-25 .. 2026-11-24], Due: 2026-12-05 (Overdue as of 2026-12-13!)
+      ;;   Open:   [2026-11-25 .. 2026-12-24], Due: 2027-01-05
+      (add-card-charge! env 5 11 2026 card-b groceries 100 "Card B Nov")
+
+      ;; Card Unconf (closing=0): posted on 2026-12-01 = 80
+      (add-card-charge! env 1 12 2026 card-unconf groceries 80 "Unconf charge")
+
+      (let* ((ref-t64 (gnc-dmy2time64 13 12 2026))
+             (curr (or (xaccAccountGetCommodity card-a) (gnc-default-report-currency)))
+             (exch-fn (lambda (mon target-curr date) mon))
+             (cycles (gnc:compute-credit-card-cycles
+                      (list card-a card-b card-unconf) ref-t64 curr exch-fn #t))
+             (c-list (vector->list (assoc-ref cycles 'cards)))
+             (ca (find (lambda (c) (equal? (assoc-ref c 'name) "Card A")) c-list))
+             (cb (find (lambda (c) (equal? (assoc-ref c 'name) "Card B")) c-list))
+             (cu (find (lambda (c) (equal? (assoc-ref c 'name) "Card Unconf")) c-list))
+             (tots (assoc-ref cycles 'totals)))
+
+        (test-assert "Card A closed/open/future breakdown and native amount match"
+          (and ca
+               (assoc-ref ca 'cycleConfigured)
+               (equal? (assoc-ref ca 'closedDueDate) "2026-12-17")
+               (equal? (assoc-ref ca 'status) "Due Soon")
+               (= 4 (assoc-ref ca 'daysUntilDue))
+               (near? (assoc-ref ca 'closedCycleCharges) 650.0 1e-4)
+               (near? (assoc-ref ca 'paymentsForClosed) 150.0 1e-4)
+               (near? (assoc-ref ca 'closedRemaining) 500.0 1e-4)
+               (= 50000 (assoc-ref ca 'closedRemainingNativeNum))
+               (= 100 (assoc-ref ca 'closedRemainingNativeDenom))
+               (near? (assoc-ref ca 'openBalance) 120.0 1e-4)
+               (near? (assoc-ref ca 'futureBooked) 250.0 1e-4)
+               (near? (assoc-ref ca 'futureProjected) 250.0 1e-4)
+               (near? (assoc-ref ca 'futureTotal) 500.0 1e-4)))
+
+        (test-assert "Card B detects cross-month due date and Overdue status; Unconf uses open balance"
+          (and cb cu
+               (equal? (assoc-ref cb 'closedDueDate) "2026-12-05")
+               (equal? (assoc-ref cb 'status) "Overdue")
+               (= -8 (assoc-ref cb 'daysUntilDue))
+               (near? (assoc-ref cb 'closedRemaining) 100.0 1e-4)
+               (not (assoc-ref cu 'cycleConfigured))
+               (equal? (assoc-ref cu 'status) "Unconfigured")
+               (near? (assoc-ref cu 'closedRemaining) 0.0 1e-4)
+               (near? (assoc-ref cu 'openBalance) 80.0 1e-4)))
+
+        (test-assert "Cycle aggregate totals sum closed, open, and future across all cards"
+          (and (near? (assoc-ref tots 'totalClosedRemaining) 600.0 1e-4)
+               (= 2 (assoc-ref tots 'unpaidCardCount))
+               (near? (assoc-ref tots 'totalOpenBalance) 200.0 1e-4)
+               (near? (assoc-ref tots 'totalFutureAll) 500.0 1e-4)
+               (near? (assoc-ref tots 'totalExposure) 1300.0 1e-4)))
+
+        ;; E2E report rendering includes Billing Cycle Summary & Quick-Pay links + CSV
+        (let ((options (gnc:make-report-options credit-card-installments-uuid)))
+          (set-option! options "General" "Start Month Date"
+                       (cons 'absolute ref-t64))
+          (set-option! options "Accounts" "Credit Card Accounts"
+                       (list card-a card-b card-unconf))
+          (let* ((html (gnc:options->render credit-card-installments-uuid options
+                                            "test-cci" "cci-cycle"))
+                 (template (gnc:find-report-template credit-card-installments-uuid))
+                 (rid (gnc:make-report credit-card-installments-uuid options))
+                 (robj (gnc-report-find rid))
+                 (csv (gnc:html-document-export-string
+                       ((gnc:report-template-export-thunk template) robj 'csv))))
+            (test-assert "Rendered HTML contains Billing Cycle Summary, gnc-cc-pay URL with exact amount, and gnc-cc-cycle URL"
+              (and (string-contains html "Billing Cycle Summary")
+                   (string-contains html "gnc-cc-pay:acct-guid=")
+                   (string-contains html "amount=50000/100")
+                   (string-contains html "gnc-cc-cycle:acct-guid=")
+                   (string-contains html "Pay Closed Bill")))
+            (test-assert "CSV export includes Billing Cycle Summary rows"
+              (and (string? csv)
+                   (string-contains csv "Closed Bill to Pay")
+                   (string-contains csv "Card A")
+                   (string-contains csv "Card B"))))
+
+          ;; After paying remaining 500.00 on Card A, Card A becomes Paid
+          (add-card-charge! env 13 12 2026 checking card-a 500 "Pay remaining Card A")
+          (let ((html-paid (gnc:options->render credit-card-installments-uuid options
+                                                "test-cci" "cci-cycle-paid")))
+            (test-assert "Paying closed bill updates Card A status to Paid"
+              (string-contains html-paid "Paid"))))))
     (teardown)))

@@ -128,6 +128,10 @@ typedef struct _AccountWindow
     GtkWidget *hidden_button;
     GtkWidget *auto_interest_button;
 
+    GtkWidget *cc_cycle_grid;
+    GtkWidget *cc_closing_day_spin;
+    GtkWidget *cc_due_day_spin;
+
     gint component_id;
 
     GObject *selection;
@@ -173,6 +177,8 @@ void gnc_account_name_insert_text_cb (GtkWidget   *entry,
                                       gint        *position,
                                       gpointer     data);
 static void set_auto_interest_box (AccountWindow *aw);
+static void update_cc_cycle_sensitivity (AccountWindow *aw);
+static void load_cc_cycle_widgets (AccountWindow *aw);
 static gboolean account_commodity_filter (GtkTreeSelection* selection,
                                           GtkTreeModel* unused_model,
                                           GtkTreePath* s_path,
@@ -398,6 +404,8 @@ gnc_account_to_ui (AccountWindow *aw)
     }
 
     set_auto_interest_box (aw);
+    load_cc_cycle_widgets (aw);
+    update_cc_cycle_sensitivity (aw);
     LEAVE(" ");
 }
 
@@ -577,6 +585,16 @@ gnc_ui_to_account (AccountWindow *aw)
     flag = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON(aw->auto_interest_button));
     if (xaccAccountGetAutoInterest (account) != flag)
         xaccAccountSetAutoInterest (account, flag);
+
+    if (aw->type == ACCT_TYPE_CREDIT || aw->type == ACCT_TYPE_LIABILITY)
+    {
+        gint closing_day = gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON(aw->cc_closing_day_spin));
+        gint due_day = gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON(aw->cc_due_day_spin));
+        if (xaccAccountGetCreditClosingDay (account) != closing_day)
+            xaccAccountSetCreditClosingDay (account, closing_day);
+        if (xaccAccountGetCreditDueDay (account) != due_day)
+            xaccAccountSetCreditDueDay (account, due_day);
+    }
 
     parent_account = gnc_tree_view_account_get_selected_account (GNC_TREE_VIEW_ACCOUNT(aw->parent_tree));
 
@@ -1314,6 +1332,29 @@ set_auto_interest_box(AccountWindow *aw)
 }
 
 static void
+update_cc_cycle_sensitivity (AccountWindow *aw)
+{
+    gboolean show = (aw->type == ACCT_TYPE_CREDIT || aw->type == ACCT_TYPE_LIABILITY);
+    if (aw->cc_cycle_grid)
+    {
+        gtk_widget_set_visible (aw->cc_cycle_grid, show);
+        gtk_widget_set_sensitive (aw->cc_cycle_grid, show);
+    }
+}
+
+static void
+load_cc_cycle_widgets (AccountWindow *aw)
+{
+    Account *account = aw_get_account (aw);
+    gint closing_day = account ? xaccAccountGetCreditClosingDay (account) : 0;
+    gint due_day = account ? xaccAccountGetCreditDueDay (account) : 0;
+    if (aw->cc_closing_day_spin)
+        gtk_spin_button_set_value (GTK_SPIN_BUTTON(aw->cc_closing_day_spin), closing_day);
+    if (aw->cc_due_day_spin)
+        gtk_spin_button_set_value (GTK_SPIN_BUTTON(aw->cc_due_day_spin), due_day);
+}
+
+static void
 gnc_account_type_combo_changed_cb (GtkComboBox *combo, gpointer data)
 {
     AccountWindow *aw = data;
@@ -1352,6 +1393,7 @@ gnc_account_type_combo_changed_cb (GtkComboBox *combo, gpointer data)
                                     gnc_numeric_zero ());
     }
     set_auto_interest_box (aw);
+    update_cc_cycle_sensitivity (aw);
 }
 
 static void
@@ -1578,6 +1620,8 @@ gnc_account_window_create (GtkWindow *parent, AccountWindow *aw)
     ENTER("aw %p, modal %d", aw, aw->modal);
     builder = gtk_builder_new ();
     gnc_builder_add_from_file (builder, "dialog-account.glade", "fraction_liststore");
+    gnc_builder_add_from_file (builder, "dialog-account.glade", "cc_closing_day_adj");
+    gnc_builder_add_from_file (builder, "dialog-account.glade", "cc_due_day_adj");
     gnc_builder_add_from_file (builder, "dialog-account.glade", "account_dialog");
 
     aw->dialog = GTK_WIDGET(gtk_builder_get_object (builder, "account_dialog"));
@@ -1668,6 +1712,12 @@ gnc_account_window_create (GtkWindow *parent, AccountWindow *aw)
     aw->hidden_button = GTK_WIDGET(gtk_builder_get_object (builder, "hidden_button"));
     aw->auto_interest_button = GTK_WIDGET(gtk_builder_get_object (builder, "auto_interest_button"));
     set_auto_interest_box (aw);
+
+    aw->cc_cycle_grid = GTK_WIDGET(gtk_builder_get_object (builder, "cc_cycle_grid"));
+    aw->cc_closing_day_spin = GTK_WIDGET(gtk_builder_get_object (builder, "cc_closing_day_spin"));
+    aw->cc_due_day_spin = GTK_WIDGET(gtk_builder_get_object (builder, "cc_due_day_spin"));
+    load_cc_cycle_widgets (aw);
+    update_cc_cycle_sensitivity (aw);
 
 
     box = GTK_WIDGET(gtk_builder_get_object (builder, "opening_balance_box"));

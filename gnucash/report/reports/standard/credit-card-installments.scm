@@ -37,6 +37,7 @@
 (export credit-card-installments-uuid)
 (export gnc:parse-installment-description)
 (export gnc:project-credit-card-installments)
+(export gnc:compute-credit-card-cycles)
 
 (define credit-card-installments-uuid "7c4f2a91e83d46b5a902d1e5c8f3b47a")
 
@@ -53,6 +54,7 @@
 (define optname-include-other (N_ "Include Non-Installment Future Charges"))
 (define optname-infer-missing (N_ "Project Missing Remaining Installments (k/N)"))
 
+(define optname-show-cycles (N_ "Show Billing Cycle Summary (Closed / Open / Future)"))
 (define optname-show-chart (N_ "Show Monthly Commitment Chart"))
 (define optname-show-matrix (N_ "Show Monthly Bills Matrix"))
 (define optname-show-plans (N_ "Show Active Installment Plans"))
@@ -153,6 +155,87 @@ Returns (list base-name current-idx total-count) or #f."
 
 (define (format-ym y m)
   (format #f "~4,'0d-~2,'0d" y m))
+
+(define (time64->ymd t64)
+  (let ((bdt (gnc-localtime t64)))
+    (list (+ 1900 (tm:year bdt))
+          (+ 1 (tm:mon bdt))
+          (tm:mday bdt))))
+
+(define (leap-year? y)
+  (or (= (modulo y 400) 0)
+      (and (= (modulo y 4) 0)
+           (not (= (modulo y 100) 0)))))
+
+(define (days-in-month y m)
+  (case m
+    ((1 3 5 7 8 10 12) 31)
+    ((4 6 9 11) 30)
+    ((2) (if (leap-year? y) 29 28))
+    (else 30)))
+
+(define (normalize-ym y m)
+  (cond
+   ((<= m 0) (normalize-ym (- y 1) (+ m 12)))
+   ((> m 12) (normalize-ym (+ y 1) (- m 12)))
+   (else (cons y m))))
+
+(define (clamp-ym-day y m day)
+  (let* ((ym (normalize-ym y m))
+         (ny (car ym))
+         (nm (cdr ym))
+         (nd (max 1 (min day (days-in-month ny nm)))))
+    (list ny nm nd)))
+
+(define (ymd-minus-one-day ymd)
+  (let ((y (car ymd))
+        (m (cadr ymd))
+        (d (caddr ymd)))
+    (if (> d 1)
+        (list y m (- d 1))
+        (let* ((pm (normalize-ym y (- m 1)))
+               (py (car pm))
+               (pmn (cdr pm)))
+          (list py pmn (days-in-month py pmn))))))
+
+(define (ymd-cmp a b)
+  (cond
+   ((< (car a) (car b)) -1)
+   ((> (car a) (car b)) 1)
+   ((< (cadr a) (cadr b)) -1)
+   ((> (cadr a) (cadr b)) 1)
+   ((< (caddr a) (caddr b)) -1)
+   ((> (caddr a) (caddr b)) 1)
+   (else 0)))
+
+(define (ymd->civil-days ymd)
+  (let* ((y (car ymd))
+         (m (cadr ymd))
+         (d (caddr ymd))
+         (y1 (if (<= m 2) (- y 1) y))
+         (era (quotient y1 400))
+         (yoe (- y1 (* era 400)))
+         (m1 (+ m (if (> m 2) -3 9)))
+         (doy (+ (quotient (+ (* 153 m1) 2) 5) d -1))
+         (doe (+ (* yoe 365) (quotient yoe 4) (- (quotient yoe 100)) doy)))
+    (+ (* era 146097) doe -719468)))
+
+(define (ymd-diff-days a b)
+  (- (ymd->civil-days a) (ymd->civil-days b)))
+
+(define (format-ymd-iso ymd)
+  (if ymd
+      (format #f "~4,'0d-~2,'0d-~2,'0d" (car ymd) (cadr ymd) (caddr ymd))
+      #f))
+
+(define (compute-due-date-for-cutoff cutoff cday dday)
+  (if (or (not cutoff) (<= cday 0) (<= dday 0))
+      #f
+      (let ((cy (car cutoff))
+            (cm (cadr cutoff)))
+        (if (> dday cday)
+            (clamp-ym-day cy cm dday)
+            (clamp-ym-day cy (+ cm 1) dday)))))
 
 (define (float->monetary currency val)
   (let ((scu (max 1 (gnc-commodity-get-fraction currency))))
@@ -478,6 +561,229 @@ Returns (list base-name current-idx total-count) or #f."
                  (activePlanCount . ,(length active-plans))
                  (installmentFreeMonth . ,inst-free-month)))))))
 
+(define (gnc:compute-credit-card-cycles card-accounts ref-t64 report-currency
+                                         exchange-fn infer-missing?)
+  "Compute Closed / Open / Future billing cycle summaries per credit card as of @p ref-t64."
+  (let* ((ref-ymd (time64->ymd ref-t64))
+         (ref-y (car ref-ymd))
+         (ref-m (cadr ref-ymd))
+         (card-summaries
+          (map
+           (lambda (card-acct)
+             (let* ((guid (gncAccountGetGUID card-acct))
+                    (cname (xaccAccountGetName card-acct))
+                    (card-acct-comm (xaccAccountGetCommodity card-acct))
+                    (has-acct-comm? (and card-acct-comm (not (null? card-acct-comm))))
+                    (card-curr (if has-acct-comm? card-acct-comm report-currency))
+                    (card-scu (if (and card-curr (not (null? card-curr)))
+                                  (max 1 (gnc-commodity-get-fraction card-curr))
+                                  100))
+                    (cday (xaccAccountGetCreditClosingDay card-acct))
+                    (dday (xaccAccountGetCreditDueDay card-acct))
+                    (configured? (and (>= cday 1) (<= cday 31)))
+                    (close-this-m (if configured? (clamp-ym-day ref-y ref-m cday) #f))
+                    (cutoffs
+                     (if configured?
+                         (if (>= (ymd-cmp ref-ymd close-this-m) 0)
+                             (list (clamp-ym-day ref-y (- ref-m 1) cday)
+                                   close-this-m
+                                   (clamp-ym-day ref-y (+ ref-m 1) cday))
+                             (list (clamp-ym-day ref-y (- ref-m 2) cday)
+                                   (clamp-ym-day ref-y (- ref-m 1) cday)
+                                   close-this-m))
+                         (list #f #f #f)))
+                    (prev-cutoff (list-ref cutoffs 0))
+                    (closed-cutoff (list-ref cutoffs 1))
+                    (next-cutoff (list-ref cutoffs 2))
+                    (closed-start prev-cutoff)
+                    (closed-end (and closed-cutoff (ymd-minus-one-day closed-cutoff)))
+                    (open-start closed-cutoff)
+                    (open-end (and next-cutoff (ymd-minus-one-day next-cutoff)))
+                    (closed-due-ymd (compute-due-date-for-cutoff closed-cutoff cday dday))
+                    (open-due-ymd (compute-due-date-for-cutoff next-cutoff cday dday))
+                    (before-closed-signed 0.0)
+                    (before-closed-native-units 0)
+                    (closed-charges 0.0)
+                    (payments-closed 0.0)
+                    (payments-closed-native-units 0)
+                    (open-charges 0.0)
+                    (future-booked 0.0)
+                    (unconf-signed 0.0)
+                    (plans-tbl (make-hash-table))
+                    (plan-order '())
+                    (seen-splits (make-hash-table)))
+
+               (for-each
+                (lambda (split)
+                  (let ((sguid (gncSplitGetGUID split)))
+                    (unless (hash-ref seen-splits sguid)
+                      (hash-set! seen-splits sguid #t)
+                      (let* ((txn (xaccSplitGetParent split))
+                             (t64 (xaccTransGetDate txn))
+                             (symd (time64->ymd t64))
+                             (m-diff (ym-diff (car symd) (cadr symd) ref-y ref-m))
+                             (raw-val (xaccSplitGetValue split))
+                             (curr (xaccTransGetCurrency txn))
+                             (conv (exchange-fn (gnc:make-gnc-monetary curr raw-val)
+                                                report-currency t64))
+                             (signed-amt (exact->inexact (gnc:gnc-monetary-amount conv)))
+                             (card-amt (if has-acct-comm?
+                                           (xaccSplitGetAmount split)
+                                           raw-val))
+                             (native-units (inexact->exact
+                                            (round (* (exact->inexact card-amt) card-scu))))
+                             (other-splits
+                              (filter (lambda (os)
+                                        (not (equal? (gncSplitGetGUID os) sguid)))
+                                      (xaccTransGetSplitList txn)))
+                             (exp-split
+                              (find (lambda (os)
+                                      (let ((oa (xaccSplitGetAccount os)))
+                                        (and oa (eqv? (xaccAccountGetType oa) ACCT-TYPE-EXPENSE))))
+                                    other-splits))
+                             (bill-payment? (and (> signed-amt 1e-6) (not exp-split)))
+                             (parsed (gnc:parse-installment-description
+                                      (xaccTransGetDescription txn))))
+
+                        ;; Track installment plans for optional remaining-(k/N) inference
+                        (when (and parsed (not bill-payment?) (> (abs signed-amt) 1e-6) (>= m-diff -36))
+                          (let* ((base-name (list-ref parsed 0))
+                                 (k (list-ref parsed 1))
+                                 (n (list-ref parsed 2))
+                                 (pkey (string-append (string-downcase base-name) "|"
+                                                      (number->string n)))
+                                 (prec (or (hash-ref plans-tbl pkey)
+                                           (let ((v (vector n (make-hash-table) #f #f 0.0)))
+                                             (hash-set! plans-tbl pkey v)
+                                             (set! plan-order (cons pkey plan-order))
+                                             v))))
+                            (hashv-set! (vector-ref prec 1) k #t)
+                            (when (or (not (vector-ref prec 2))
+                                      (> k (vector-ref prec 2)))
+                              (vector-set! prec 2 k)
+                              (vector-set! prec 3 symd)
+                              (vector-set! prec 4 (- signed-amt)))))
+
+                        (if configured?
+                            (cond
+                             ((< (ymd-cmp symd closed-cutoff) 0)
+                              (set! before-closed-signed (+ before-closed-signed signed-amt))
+                              (set! before-closed-native-units (+ before-closed-native-units native-units))
+                              (when (and (not bill-payment?)
+                                         (>= (ymd-cmp symd prev-cutoff) 0))
+                                (set! closed-charges (+ closed-charges (- signed-amt)))))
+                             ((< (ymd-cmp symd next-cutoff) 0)
+                              (if bill-payment?
+                                  (begin
+                                    (set! payments-closed (+ payments-closed signed-amt))
+                                    (set! payments-closed-native-units
+                                          (+ payments-closed-native-units native-units)))
+                                  (set! open-charges (+ open-charges (- signed-amt)))))
+                             (else
+                              (when (not bill-payment?)
+                                (set! future-booked (+ future-booked (- signed-amt))))))
+                            (if (<= (ymd-cmp symd ref-ymd) 0)
+                                (set! unconf-signed (+ unconf-signed signed-amt))
+                                (when (not bill-payment?)
+                                  (set! future-booked (+ future-booked (- signed-amt))))))))))
+                (xaccAccountGetSplitList card-acct))
+
+               ;; Projected future installments (k_last + 1 .. N) falling on/after nextCutoff (or > refYmd)
+               (let ((future-projected 0.0))
+                 (when infer-missing?
+                   (for-each
+                    (lambda (pkey)
+                      (let* ((prec (hash-ref plans-tbl pkey))
+                             (total-n (vector-ref prec 0))
+                             (bidx-tbl (vector-ref prec 1))
+                             (max-k (vector-ref prec 2))
+                             (max-ymd (vector-ref prec 3))
+                             (inst-amt (vector-ref prec 4)))
+                        (when (and max-k (< max-k total-n) (> inst-amt 1e-6))
+                          (do ((k (+ max-k 1) (+ k 1)))
+                              ((> k total-n))
+                            (unless (hashv-ref bidx-tbl k)
+                              (let ((proj-ymd (clamp-ym-day (car max-ymd)
+                                                            (+ (cadr max-ymd) (- k max-k))
+                                                            (caddr max-ymd))))
+                                (when (if configured?
+                                          (>= (ymd-cmp proj-ymd next-cutoff) 0)
+                                          (> (ymd-cmp proj-ymd ref-ymd) 0))
+                                  (set! future-projected (+ future-projected inst-amt)))))))))
+                    plan-order))
+
+                 (let* ((owed-at-close (- before-closed-signed))
+                        (closed-rem (if configured?
+                                        (max 0.0 (- owed-at-close payments-closed))
+                                        0.0))
+                        (owed-native (- before-closed-native-units))
+                        (closed-rem-native-units (if configured?
+                                                     (max 0 (- owed-native payments-closed-native-units))
+                                                     0))
+                        (prepay-credit (if configured?
+                                           (+ (max 0.0 (- payments-closed (max 0.0 owed-at-close)))
+                                              (max 0.0 (- owed-at-close)))
+                                           0.0))
+                        (open-bal (if configured?
+                                      (max 0.0 (- open-charges prepay-credit))
+                                      (max 0.0 (- unconf-signed))))
+                        (fut-booked (max 0.0 future-booked))
+                        (fut-proj (max 0.0 future-projected))
+                        (fut-tot (+ fut-booked fut-proj))
+                        (days-until-due (and closed-due-ymd
+                                             (ymd-diff-days closed-due-ymd ref-ymd)))
+                        (status
+                         (cond
+                          ((not configured?) "Unconfigured")
+                          ((<= closed-rem 0.005) "Paid")
+                          ((and days-until-due (< days-until-due 0)) "Overdue")
+                          ((and days-until-due (<= days-until-due 7)) "Due Soon")
+                          (else "Closed"))))
+                   `((guid . ,guid)
+                     (name . ,cname)
+                     (closingDay . ,cday)
+                     (dueDay . ,dday)
+                     (cycleConfigured . ,configured?)
+                     (closedStart . ,(format-ymd-iso closed-start))
+                     (closedEnd . ,(format-ymd-iso closed-end))
+                     (closedCutoff . ,(format-ymd-iso closed-cutoff))
+                     (closedDueDate . ,(format-ymd-iso closed-due-ymd))
+                     (openStart . ,(format-ymd-iso open-start))
+                     (openEnd . ,(format-ymd-iso open-end))
+                     (nextCutoff . ,(format-ymd-iso next-cutoff))
+                     (openDueDate . ,(format-ymd-iso open-due-ymd))
+                     (daysUntilDue . ,days-until-due)
+                     (owedAtClose . ,(if configured? owed-at-close 0.0))
+                     (closedCycleCharges . ,(if configured? closed-charges 0.0))
+                     (paymentsForClosed . ,(if configured? payments-closed 0.0))
+                     (closedRemaining . ,closed-rem)
+                     (closedRemainingNativeNum . ,closed-rem-native-units)
+                     (closedRemainingNativeDenom . ,card-scu)
+                     (openCycleCharges . ,(if configured? open-charges open-bal))
+                     (openBalance . ,open-bal)
+                     (futureBooked . ,fut-booked)
+                     (futureProjected . ,fut-proj)
+                     (futureTotal . ,fut-tot)
+                     (status . ,status))))))
+           card-accounts))
+         (total-closed-rem (fold (lambda (c acc) (+ acc (assoc-ref c 'closedRemaining))) 0.0 card-summaries))
+         (unpaid-card-cnt (length (filter (lambda (c) (> (assoc-ref c 'closedRemaining) 0.005))
+                                          card-summaries)))
+         (total-open-bal (fold (lambda (c acc) (+ acc (assoc-ref c 'openBalance))) 0.0 card-summaries))
+         (total-fut-booked (fold (lambda (c acc) (+ acc (assoc-ref c 'futureBooked))) 0.0 card-summaries))
+         (total-fut-proj (fold (lambda (c acc) (+ acc (assoc-ref c 'futureProjected))) 0.0 card-summaries))
+         (total-fut-all (+ total-fut-booked total-fut-proj))
+         (total-exposure (+ total-closed-rem total-open-bal total-fut-all)))
+    `((refDate . ,(format-ymd-iso ref-ymd))
+      (cards . ,(list->vector card-summaries))
+      (totals . ((totalClosedRemaining . ,total-closed-rem)
+                 (unpaidCardCount . ,unpaid-card-cnt)
+                 (totalOpenBalance . ,total-open-bal)
+                 (totalFutureBooked . ,total-fut-booked)
+                 (totalFutureProjected . ,total-fut-proj)
+                 (totalFutureAll . ,total-fut-all)
+                 (totalExposure . ,total-exposure))))))
+
 (define (options-generator)
   (let ((options (gnc-new-optiondb)))
     (gnc:options-add-report-date!
@@ -518,6 +824,11 @@ Returns (list base-name current-idx total-count) or #f."
 
     ;; Display tab
     (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-cycles "a0"
+      (N_ "Display Closed vs Open vs Future statement balances and quick-pay actions per credit card.")
+      #t)
+
+    (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-chart "a"
       (N_ "Display interactive stacked bar chart of monthly commitments.")
       #t)
@@ -545,10 +856,12 @@ Returns (list base-name current-idx total-count) or #f."
     (gnc:options-set-default-section options gnc:pagename-general)
     options))
 
-(define (make-cc-installments-widget wid proj report-currency
+(define (make-cc-installments-widget wid proj cycles report-currency
                                       width-px chart-px
-                                      show-chart? show-matrix? show-plans? show-cats?)
+                                      show-cycles? show-chart? show-matrix? show-plans? show-cats?)
   (let* ((kpis (assoc-ref proj 'kpis))
+         (cycle-cards (if cycles (vector->list (assoc-ref cycles 'cards)) '()))
+         (cycle-totals (and cycles (assoc-ref cycles 'totals)))
          (cards (vector->list (assoc-ref proj 'cards)))
          (cats (vector->list (assoc-ref proj 'categories)))
          (mrows (vector->list (assoc-ref proj 'monthlyTotals)))
@@ -590,6 +903,190 @@ Returns (list base-name current-idx total-count) or #f."
                       "</" "<\\/"))
          (free-str (or (assoc-ref kpis 'installmentFreeMonth)
                        (G_ "Beyond horizon")))
+         (cycle-html
+          (if (or (not show-cycles?) (not cycles) (null? cycle-cards))
+              ""
+              (let ((c-rows
+                     (string-concatenate
+                      (map (lambda (cc)
+                             (let* ((guid (assoc-ref cc 'guid))
+                                    (cname (assoc-ref cc 'name))
+                                    (conf? (assoc-ref cc 'cycleConfigured))
+                                    (cday (assoc-ref cc 'closingDay))
+                                    (dday (assoc-ref cc 'dueDay))
+                                    (cl-start (or (assoc-ref cc 'closedStart) ""))
+                                    (cl-end (or (assoc-ref cc 'closedEnd) ""))
+                                    (cl-due (assoc-ref cc 'closedDueDate))
+                                    (cl-cutoff (assoc-ref cc 'closedCutoff))
+                                    (op-start (or (assoc-ref cc 'openStart) ""))
+                                    (op-end (or (assoc-ref cc 'openEnd) ""))
+                                    (op-due (assoc-ref cc 'openDueDate))
+                                    (cl-chg (assoc-ref cc 'closedCycleCharges))
+                                    (cl-paid (assoc-ref cc 'paymentsForClosed))
+                                    (cl-rem (assoc-ref cc 'closedRemaining))
+                                    (cl-num (assoc-ref cc 'closedRemainingNativeNum))
+                                    (cl-den (assoc-ref cc 'closedRemainingNativeDenom))
+                                    (op-bal (assoc-ref cc 'openBalance))
+                                    (fut-bk (assoc-ref cc 'futureBooked))
+                                    (fut-pr (assoc-ref cc 'futureProjected))
+                                    (fut-tot (assoc-ref cc 'futureTotal))
+                                    (st (assoc-ref cc 'status))
+                                    (days-due (assoc-ref cc 'daysUntilDue))
+                                    (reg-href (string-append "gnc-register:acct-guid=" guid))
+                                    (cyc-href (string-append "gnc-cc-cycle:acct-guid=" guid))
+                                    (pay-date (or cl-due cl-cutoff (assoc-ref cycles 'refDate)))
+                                    (pay-ym (if (and pay-date (>= (string-length pay-date) 7))
+                                                (substring pay-date 0 7)
+                                                ""))
+                                    (pay-href (string-append
+                                               "gnc-cc-pay:acct-guid=" guid
+                                               "&amount=" (number->string cl-num) "/" (number->string cl-den)
+                                               (if pay-date (string-append "&date=" pay-date) "")
+                                               (if (not (string-null? pay-ym))
+                                                   (string-append "&label=" pay-ym)
+                                                   "")))
+                                    (pay-open-href (string-append "gnc-cc-pay:acct-guid=" guid))
+                                    (st-cls (cond
+                                             ((string=? st "Paid") "cci-badge-book")
+                                             ((string=? st "Overdue") "cci-badge-over")
+                                             ((string=? st "Due Soon") "cci-badge-proj")
+                                             ((string=? st "Closed") "cci-badge-mix")
+                                             (else "cci-badge-muted")))
+                                    (st-txt (cond
+                                             ((string=? st "Overdue")
+                                              (if days-due
+                                                  (format #f (G_ "Overdue (~ad)") (- days-due))
+                                                  (G_ "Overdue")))
+                                             ((string=? st "Due Soon")
+                                              (if days-due
+                                                  (format #f (G_ "Due in ~ad") days-due)
+                                                  (G_ "Due Soon")))
+                                             ((string=? st "Paid") (G_ "Paid"))
+                                             ((string=? st "Closed") (G_ "Closed"))
+                                             (else (G_ "Unconfigured"))))
+                                    (cycle-cell
+                                     (string-append
+                                      (if conf?
+                                          (format #f (G_ "Closes d~a · Due ~a")
+                                                  cday (if (> dday 0) (format #f "d~a" dday) "-"))
+                                          (G_ "Not configured"))
+                                      " <a class='cci-link' href='" (gnc:html-string-sanitize cyc-href) "'>"
+                                      (gnc:html-string-sanitize (if conf? (G_ "Edit") (G_ "Configure")))
+                                      "</a>"))
+                                    (closed-cell
+                                     (if (not conf?)
+                                         (string-append "<span class='cci-muted'>"
+                                                        (gnc:html-string-sanitize (G_ "Set closing day"))
+                                                        "</span>")
+                                         (string-append
+                                          "<div class='cci-bold'>" (gnc:html-string-sanitize (fmt-amt cl-rem))
+                                          " <span class='cci-badge " st-cls "'>"
+                                          (gnc:html-string-sanitize st-txt) "</span></div>"
+                                          "<div class='cci-sub'>"
+                                          (gnc:html-string-sanitize (format #f "~a → ~a" cl-start cl-end))
+                                          (if cl-due
+                                              (string-append " · " (gnc:html-string-sanitize (format #f (G_ "Due ~a") cl-due)))
+                                              "")
+                                          "</div>"
+                                          "<div class='cci-sub'>"
+                                          (gnc:html-string-sanitize
+                                           (format #f (G_ "Charges ~a · Paid ~a")
+                                                   (fmt-amt cl-chg) (fmt-amt cl-paid)))
+                                          "</div>")))
+                                    (open-cell
+                                     (string-append
+                                      "<div class='cci-bold'>" (gnc:html-string-sanitize (fmt-amt op-bal)) "</div>"
+                                      "<div class='cci-sub'>"
+                                      (if conf?
+                                          (string-append
+                                           (gnc:html-string-sanitize (format #f "~a → ~a" op-start op-end))
+                                           (if op-due
+                                               (string-append " · " (gnc:html-string-sanitize (format #f (G_ "Due ~a") op-due)))
+                                               ""))
+                                          (gnc:html-string-sanitize (G_ "Posted up to reference date")))
+                                      "</div>"))
+                                    (future-cell
+                                     (string-append
+                                      "<div class='cci-bold'>" (gnc:html-string-sanitize (fmt-amt fut-tot)) "</div>"
+                                      "<div class='cci-sub'>"
+                                      (gnc:html-string-sanitize
+                                       (format #f (G_ "Booked ~a · Proj ~a")
+                                               (fmt-amt fut-bk) (fmt-amt fut-pr)))
+                                      "</div>"))
+                                    (action-cell
+                                     (cond
+                                      ((not conf?)
+                                       (string-append
+                                        "<a class='cci-act-btn cci-act-sec' href='" (gnc:html-string-sanitize cyc-href) "'>"
+                                        (gnc:html-string-sanitize (G_ "Configure Cycle")) "</a>"
+                                        (if (> op-bal 0.005)
+                                            (string-append " <a class='cci-link' href='" (gnc:html-string-sanitize pay-open-href) "'>"
+                                                           (gnc:html-string-sanitize (G_ "Pay…")) "</a>")
+                                            "")))
+                                      ((> cl-rem 0.005)
+                                       (string-append
+                                        "<a class='cci-act-btn' href='" (gnc:html-string-sanitize pay-href) "'>"
+                                        (gnc:html-string-sanitize (G_ "Pay Closed Bill")) "</a>"))
+                                      (else
+                                       (string-append
+                                        "<span class='cci-badge cci-badge-book'>"
+                                        (gnc:html-string-sanitize (G_ "Paid ✓")) "</span>"
+                                        (if (> op-bal 0.005)
+                                            (string-append " <a class='cci-link' href='" (gnc:html-string-sanitize pay-open-href) "'>"
+                                                           (gnc:html-string-sanitize (G_ "Pay Open…")) "</a>")
+                                            ""))))))
+                               (string-append
+                                "<tr>"
+                                "<td><a class='cci-acct-link' href='" (gnc:html-string-sanitize reg-href) "'>"
+                                (gnc:html-string-sanitize cname) "</a></td>"
+                                "<td>" cycle-cell "</td>"
+                                "<td class='cci-num'>" closed-cell "</td>"
+                                "<td class='cci-num'>" open-cell "</td>"
+                                "<td class='cci-num'>" future-cell "</td>"
+                                "<td class='cci-act-cell'>" action-cell "</td>"
+                                "</tr>\n")))
+                           cycle-cards))))
+                (string-append
+                 "<div class='cci-kpi-grid'>\n"
+                 "  <div class='cci-kpi cci-kpi-accent'><div class='cci-kpi-lbl'>" (gnc:html-string-sanitize (G_ "Closed Bills to Pay")) "</div>"
+                 "<div class='cci-kpi-val'>" (gnc:html-string-sanitize (fmt-amt (assoc-ref cycle-totals 'totalClosedRemaining))) "</div>"
+                 "<div class='cci-kpi-sub'>" (gnc:html-string-sanitize (format #f (G_ "Unpaid cards: ~a | Reference: ~a")
+                                                                                 (assoc-ref cycle-totals 'unpaidCardCount)
+                                                                                 (assoc-ref cycles 'refDate))) "</div></div>\n"
+                 "  <div class='cci-kpi'><div class='cci-kpi-lbl'>" (gnc:html-string-sanitize (G_ "Open Statements (Current Cycle)")) "</div>"
+                 "<div class='cci-kpi-val'>" (gnc:html-string-sanitize (fmt-amt (assoc-ref cycle-totals 'totalOpenBalance))) "</div>"
+                 "<div class='cci-kpi-sub'>" (gnc:html-string-sanitize (G_ "Purchases in open billing period")) "</div></div>\n"
+                 "  <div class='cci-kpi'><div class='cci-kpi-lbl'>" (gnc:html-string-sanitize (G_ "Future Statements (After Next Close)")) "</div>"
+                 "<div class='cci-kpi-val'>" (gnc:html-string-sanitize (fmt-amt (assoc-ref cycle-totals 'totalFutureAll))) "</div>"
+                 "<div class='cci-kpi-sub'>" (gnc:html-string-sanitize (format #f (G_ "Booked ~a | Projected ~a")
+                                                                                 (fmt-amt (assoc-ref cycle-totals 'totalFutureBooked))
+                                                                                 (fmt-amt (assoc-ref cycle-totals 'totalFutureProjected)))) "</div></div>\n"
+                 "  <div class='cci-kpi'><div class='cci-kpi-lbl'>" (gnc:html-string-sanitize (G_ "Total Card Exposure")) "</div>"
+                 "<div class='cci-kpi-val'>" (gnc:html-string-sanitize (fmt-amt (assoc-ref cycle-totals 'totalExposure))) "</div>"
+                 "<div class='cci-kpi-sub'>" (gnc:html-string-sanitize (G_ "Closed + Open + Future")) "</div></div>\n"
+                 "</div>\n"
+                 "<div class='cci-card'>\n"
+                 "  <div class='cci-card-hdr'>"
+                 "    <span class='cci-title'>" (gnc:html-string-sanitize (G_ "Billing Cycle Summary (Closed × Open × Future)")) "</span>"
+                 "    <span class='cci-sub'>" (gnc:html-string-sanitize (G_ "Click Reload after recording a payment or changing cycle days.")) "</span>"
+                 "  </div>\n"
+                 "  <div style='overflow-x:auto;'><table class='cci-tbl' id='" wid "-cycles'>\n"
+                 "    <thead><tr>"
+                 "<th>" (gnc:html-string-sanitize (G_ "Credit Card")) "</th>"
+                 "<th>" (gnc:html-string-sanitize (G_ "Cycle")) "</th>"
+                 "<th class='cci-num'>" (gnc:html-string-sanitize (G_ "Closed Bill to Pay")) "</th>"
+                 "<th class='cci-num'>" (gnc:html-string-sanitize (G_ "Open Statement")) "</th>"
+                 "<th class='cci-num'>" (gnc:html-string-sanitize (G_ "Future Bills")) "</th>"
+                 "<th>" (gnc:html-string-sanitize (G_ "Quick Action")) "</th>"
+                 "</tr></thead>\n"
+                 "    <tbody>\n" c-rows "    </tbody>\n"
+                 "    <tfoot><tr class='cci-total'><td>" (gnc:html-string-sanitize (G_ "Total")) "</td><td></td>"
+                 "<td class='cci-num'>" (gnc:html-string-sanitize (fmt-amt (assoc-ref cycle-totals 'totalClosedRemaining))) "</td>"
+                 "<td class='cci-num'>" (gnc:html-string-sanitize (fmt-amt (assoc-ref cycle-totals 'totalOpenBalance))) "</td>"
+                 "<td class='cci-num'>" (gnc:html-string-sanitize (fmt-amt (assoc-ref cycle-totals 'totalFutureAll))) "</td>"
+                 "<td></td></tr></tfoot>\n"
+                 "  </table></div>\n"
+                 "</div>\n"))))
          (kpi-html
           (string-append
            "<div class='cci-kpi-grid'>\n"
@@ -815,9 +1312,21 @@ Returns (list base-name current-idx total-count) or #f."
       ".cci-wrap { box-sizing:border-box; font-family:sans-serif; color:#1f2937; margin:8px 0 18px 0; width:" width-px "; }\n"
       ".cci-kpi-grid { display:flex; flex-wrap:wrap; gap:10px; margin-bottom:14px; }\n"
       ".cci-kpi { flex:1 1 190px; border:1px solid #d9dee3; border-radius:6px; background:#fffdf6; padding:10px 12px; }\n"
+      ".cci-kpi-accent { border-left:4px solid #2563eb; }\n"
       ".cci-kpi-lbl { font-size:0.78em; color:#64748b; font-weight:600; text-transform:uppercase; }\n"
       ".cci-kpi-val { font-size:1.18em; font-weight:700; color:#0f172a; margin:3px 0; }\n"
       ".cci-kpi-sub { font-size:0.80em; color:#475569; }\n"
+      ".cci-sub { font-size:0.78em; color:#64748b; margin-top:2px; }\n"
+      ".cci-muted { color:#64748b; font-style:italic; }\n"
+      ".cci-acct-link { font-weight:600; color:#0f172a; text-decoration:none; }\n"
+      ".cci-acct-link:hover { text-decoration:underline; color:#2563eb; }\n"
+      ".cci-link { font-size:0.84em; color:#2563eb; text-decoration:none; margin-left:4px; }\n"
+      ".cci-link:hover { text-decoration:underline; }\n"
+      ".cci-act-cell { white-space:nowrap; }\n"
+      ".cci-act-btn { display:inline-block; padding:4px 10px; border-radius:4px; background:#2563eb; color:#ffffff !important; font-size:0.84em; font-weight:600; text-decoration:none; }\n"
+      ".cci-act-btn:hover { background:#1d4ed8; }\n"
+      ".cci-act-sec { background:#475569; }\n"
+      ".cci-act-sec:hover { background:#334155; }\n"
       ".cci-card { border:1px solid #d9dee3; border-radius:6px; background:#fffdf6; padding:12px 14px; margin-bottom:16px; }\n"
       ".cci-card-hdr { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px; }\n"
       ".cci-title { font-weight:600; font-size:1.03em; color:#0f172a; margin-bottom:8px; }\n"
@@ -837,9 +1346,11 @@ Returns (list base-name current-idx total-count) or #f."
       ".cci-badge-book { background:#dcfce7; color:#166534; }\n"
       ".cci-badge-proj { background:#fef3c7; color:#92400e; }\n"
       ".cci-badge-mix { background:#dbeafe; color:#1d4ed8; }\n"
+      ".cci-badge-over { background:#fee2e2; color:#991b1b; }\n"
+      ".cci-badge-muted { background:#e2e8f0; color:#475569; }\n"
       "</style>\n"
       "<div class='cci-wrap' id='" wid "-wrap'>\n"
-      kpi-html chart-html matrix-html plans-html cats-html
+      cycle-html kpi-html chart-html matrix-html plans-html cats-html
       "</div>\n"
       "<script type='text/javascript'>\n"
       js-script
@@ -858,6 +1369,7 @@ Returns (list base-name current-idx total-count) or #f."
          (include-other? (get-option gnc:pagename-general optname-include-other))
          (infer-missing? (get-option gnc:pagename-general optname-infer-missing))
          (card-accounts (get-option gnc:pagename-accounts optname-accounts))
+         (show-cycles? (get-option gnc:pagename-display optname-show-cycles))
          (show-chart? (get-option gnc:pagename-display optname-show-chart))
          (show-matrix? (get-option gnc:pagename-display optname-show-matrix))
          (show-plans? (get-option gnc:pagename-display optname-show-plans))
@@ -886,9 +1398,40 @@ Returns (list base-name current-idx total-count) or #f."
                              commodities ref-date 5 15))
                (proj (gnc:project-credit-card-installments
                       card-accounts ref-date horizon report-currency
-                      exchange-fn include-other? infer-missing?)))
+                      exchange-fn include-other? infer-missing?))
+               (cycles (gnc:compute-credit-card-cycles
+                        card-accounts ref-date report-currency
+                        exchange-fn infer-missing?)))
           (if (eq? export-type 'csv)
-              (let* ((cards (vector->list (assoc-ref proj 'cards)))
+              (let* ((cycle-cards (vector->list (assoc-ref cycles 'cards)))
+                     (cycle-csv
+                      (if (null? cycle-cards)
+                          '()
+                          (append
+                           (list (list (G_ "Credit Card") (G_ "Closing Day") (G_ "Due Day")
+                                       (G_ "Closed Start") (G_ "Closed End") (G_ "Due Date")
+                                       (G_ "Closed Charges") (G_ "Payments for Closed")
+                                       (G_ "Closed Bill to Pay") (G_ "Open Statement")
+                                       (G_ "Future Booked") (G_ "Future Projected")
+                                       (G_ "Future Total") (G_ "Status")))
+                           (map (lambda (cc)
+                                  (list (assoc-ref cc 'name)
+                                        (assoc-ref cc 'closingDay)
+                                        (assoc-ref cc 'dueDay)
+                                        (or (assoc-ref cc 'closedStart) "")
+                                        (or (assoc-ref cc 'closedEnd) "")
+                                        (or (assoc-ref cc 'closedDueDate) "")
+                                        (assoc-ref cc 'closedCycleCharges)
+                                        (assoc-ref cc 'paymentsForClosed)
+                                        (assoc-ref cc 'closedRemaining)
+                                        (assoc-ref cc 'openBalance)
+                                        (assoc-ref cc 'futureBooked)
+                                        (assoc-ref cc 'futureProjected)
+                                        (assoc-ref cc 'futureTotal)
+                                        (assoc-ref cc 'status)))
+                                cycle-cards)
+                           (list '()))))
+                     (cards (vector->list (assoc-ref proj 'cards)))
                      (mrows (vector->list (assoc-ref proj 'monthlyTotals)))
                      (plans (vector->list (assoc-ref proj 'activePlans)))
                      (cats (vector->list (assoc-ref proj 'categories)))
@@ -939,13 +1482,13 @@ Returns (list base-name current-idx total-count) or #f."
                                 cats)))))
                 (gnc:html-document-set-export-string
                  document
-                 (gnc:lists->csv (append matrix-csv plans-csv cats-csv))))
+                 (gnc:lists->csv (append cycle-csv matrix-csv plans-csv cats-csv))))
               (gnc:html-document-add-object!
                document
                (make-cc-installments-widget
                 (symbol->string (gensym "cci"))
-                proj report-currency width-css chart-px
-                show-chart? show-matrix? show-plans? show-cats?)))))
+                proj cycles report-currency width-css chart-px
+                show-cycles? show-chart? show-matrix? show-plans? show-cats?)))))
 
     (unless (gnc:html-document-export-string document)
       (gnc:html-document-set-export-error document (G_ "No exportable data")))
