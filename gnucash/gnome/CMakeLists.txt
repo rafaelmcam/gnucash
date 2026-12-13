@@ -21,6 +21,7 @@ set (gnc_gnome_noinst_HEADERS
   dialog-find-account.h
   dialog-find-transactions.h
   dialog-imap-editor.h
+  dialog-installment-purchase.h
   dialog-invoice.h
   dialog-job.h
   dialog-lot-viewer.h
@@ -88,6 +89,7 @@ set (gnc_gnome_SOURCES
   dialog-find-account.c
   dialog-find-transactions.c
   dialog-imap-editor.c
+  dialog-installment-purchase.cpp
   dialog-invoice.c
   dialog-job.c
   dialog-lot-viewer.c

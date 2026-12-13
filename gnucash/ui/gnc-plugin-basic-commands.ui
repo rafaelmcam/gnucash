@@ -105,6 +105,11 @@
         </item>
       </section>
     </submenu>
+    <item>
+      <attribute name="label" translatable="yes">_Installment Purchase…</attribute>
+      <attribute name="action">gnc-plugin-basic-commands-actions.ActionsInstallmentPurchaseAction</attribute>
+      <attribute name="tooltip" translatable="yes">Create credit card installment transactions across future billing months</attribute>
+    </item>
   </menu>
 
   <menu id="ToolsPlaceholder1">

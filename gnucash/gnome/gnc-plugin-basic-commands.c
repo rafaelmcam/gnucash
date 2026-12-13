@@ -46,6 +46,7 @@
 #include "dialog-fincalc.h"
 #include "dialog-find-transactions.h"
 #include "dialog-imap-editor.h"
+#include "dialog-installment-purchase.h"
 #include "dialog-price-updater.h"
 #include "dialog-sx-since-last-run.h"
 #include "dialog-totd.h"
@@ -58,6 +59,8 @@
 #include "gnc-ui.h"
 #include "gnc-window.h"
 #include "gnc-session.h"
+#include "gnc-plugin-page-account-tree.h"
+#include "gnc-plugin-page-register.h"
 #include "gnc-plugin-page-sx-list.h"
 #include "gnc-plugin-file-history.h"
 
@@ -79,6 +82,7 @@ static void gnc_main_window_cmd_file_export_accounts (GSimpleAction *simple, GVa
 static void gnc_main_window_cmd_file_import_update_prices (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 static void gnc_main_window_cmd_edit_tax_options (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 static void gnc_main_window_cmd_actions_mortgage_loan (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
+static void gnc_main_window_cmd_actions_installment_purchase (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 static void gnc_main_window_cmd_actions_scheduled_transaction_editor (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 static void gnc_main_window_cmd_actions_since_last_run (GSimpleAction *simple, GVariant *parameter, gpointer user_data);
 
@@ -117,6 +121,7 @@ static GActionEntry gnc_plugin_actions [] =
     { "ActionsScheduledTransactionEditorAction", gnc_main_window_cmd_actions_scheduled_transaction_editor, NULL, NULL, NULL },
     { "ActionsSinceLastRunAction", gnc_main_window_cmd_actions_since_last_run, NULL, NULL, NULL },
     { "ActionsMortgageLoanAction", gnc_main_window_cmd_actions_mortgage_loan, NULL, NULL, NULL },
+    { "ActionsInstallmentPurchaseAction", gnc_main_window_cmd_actions_installment_purchase, NULL, NULL, NULL },
     { "ActionsBudgetAction", NULL, NULL, NULL, NULL },
 #ifdef CLOSE_BOOKS_ACTUALLY_WORKS
     { "ActionsCloseBooksAction", gnc_main_window_cmd_actions_close_books, NULL, NULL, NULL },
@@ -163,6 +168,7 @@ static const gchar *gnc_plugin_initially_insensitive_actions[] =
 static const gchar *readwrite_only_active_actions[] =
 {
     "FileImportUpdatePricesAction",
+    "ActionsInstallmentPurchaseAction",
     "ToolsBookCloseAction",
     NULL
 };
@@ -500,6 +506,28 @@ gnc_main_window_cmd_actions_mortgage_loan (GSimpleAction *simple,
                                            gpointer       user_data)
 {
     gnc_ui_sx_loan_assistant_create ();
+}
+
+static void
+gnc_main_window_cmd_actions_installment_purchase (GSimpleAction *simple,
+                                                  GVariant      *parameter,
+                                                  gpointer       user_data)
+{
+    GncMainWindowActionData *data = user_data;
+    Account *initial_acct = NULL;
+
+    g_return_if_fail (data != NULL);
+
+    GncPluginPage *page = gnc_main_window_get_current_page (data->window);
+    if (page)
+    {
+        if (GNC_IS_PLUGIN_PAGE_REGISTER (page))
+            initial_acct = gnc_plugin_page_register_get_account (GNC_PLUGIN_PAGE_REGISTER (page));
+        else if (GNC_IS_PLUGIN_PAGE_ACCOUNT_TREE (page))
+            initial_acct = gnc_plugin_page_account_tree_get_current_account (GNC_PLUGIN_PAGE_ACCOUNT_TREE (page));
+    }
+
+    gnc_installment_purchase_dialog (GTK_WINDOW(data->window), initial_acct);
 }
 #ifdef CLOSE_BOOKS_ACTUALLY_WORKS
 static void

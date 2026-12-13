@@ -33,6 +33,7 @@ set (reports_standard_SCHEME
     standard/cash-flow.scm
     standard/cashflow-barchart.scm
     standard/category-barchart.scm
+    standard/credit-card-installments.scm
     standard/dashboard.scm
     standard/equity-statement.scm
     standard/fx-risk-scenarios.scm
