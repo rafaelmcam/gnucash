@@ -63,6 +63,7 @@ set (reports_standard_SCHEME
 # Reports depending on one of the generator functions from
 # scm-reports-standard-with-exposed-generator:
 set (reports_standard_SCHEME_2
+    standard/annual-financial-planner.scm # Depends on credit-card-installments
     standard/customer-summary.scm # Depends on gnc:owner-report-create-with-enddate
 )
 
