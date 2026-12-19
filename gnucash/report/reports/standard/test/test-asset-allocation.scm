@@ -48,14 +48,10 @@
   (parent-targeted-children-zero-satisfied-test)
   (no-pie-or-overtime-chart-test)
   (macro-classes-test)
-  (portfolio-optimization-test)
-  (contribution-allocator-test)
-  (phase4-robust-opt-and-drift-test)
-  (live-options-persistence-test)
-  (ticker-backfill-and-fx-optimization-test)
   (csv-export-test)
   (zero-vs-null-targets-test)
   (hierarchical-macro-classes-test)
+  (pairwise-correlations-and-plateau-backfill-test)
   (test-end "test-asset-allocation"))
 
 (define (set-option! options section name value)
@@ -2256,7 +2252,6 @@
                      (cons 'absolute (gnc-dmy2time64 01 01 2025)))
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
-        (set-option! options "Allocation" "Contribution Cash Amount" 500.0)
         (set-option! options "Allocation" "Target Allocations"
                      (alloc-spec
                       (alloc-macro-pair stk-main 60.0 "Stocks")
@@ -2278,17 +2273,7 @@
                (stk-null-row (find-table-row sxml "StkNull"))
                (stk-null-cells (and stk-null-row (map sxml->text ((sxpath '(td)) stk-null-row))))
                (stocks-row (find-table-row sxml "Stocks"))
-               (stocks-cells (and stocks-row (map sxml->text ((sxpath '(td)) stocks-row))))
-               (contrib-data (extract-contrib-data-json html))
-               (contrib-names (vector->list (assoc-ref contrib-data "names")))
-               (contrib-tgts (vector->list (assoc-ref contrib-data "configuredTargets")))
-               (contrib-c-rows ((sxpath '(// (tr (@ (equal? (class "aa-contrib-macro")))))) sxml))
-               (crypto-c-row
-                (find (lambda (r)
-                        (string-contains (sxml->text (car ((sxpath '(td)) r))) "Crypto"))
-                      contrib-c-rows))
-               (crypto-c-cells (and crypto-c-row (map sxml->text ((sxpath '(td)) crypto-c-row))))
-               (crypto-c-idx (list-index (lambda (x) (equal? x "Crypto")) contrib-names)))
+               (stocks-cells (and stocks-row (map sxml->text ((sxpath '(td)) stocks-row)))))
           (test-assert "zero-vs-null XHTML parses cleanly" sxml)
           (test-assert "Stocks with null target inherits sub-accounts (60.00% + 0.00% = 60.00%)"
             (and stocks-row
@@ -2308,12 +2293,7 @@
                  (equal? "—" (string-trim-both (list-ref stk-null-cells 1)))
                  (equal? "—" (string-trim-both (list-ref stk-null-cells 2)))
                  (equal? "—" (string-trim-both (list-ref stk-null-cells 6)))
-                 (equal? "—" (string-trim-both (list-ref stk-null-cells 8)))))
-          (test-assert "Contribution Planner allocates 0.00 to explicit 0% Crypto"
-            (and crypto-c-idx
-                 (< (abs (list-ref contrib-tgts crypto-c-idx)) 1e-6)
-                 crypto-c-cells
-                 (string-contains (list-ref crypto-c-cells 4) "0.00")))))
+                 (equal? "—" (string-trim-both (list-ref stk-null-cells 8)))))))
 
       ;; 2. Explicit 0.00% Macro Class does NOT inherit sub-account targets -> triggers exceeded error
       (let ((options (gnc:make-report-options asset-allocation-uuid)))
@@ -2353,28 +2333,24 @@
           (test-assert "Standalone 0% account outside macro triggers warning"
             (string-contains (sxml->text sxml) "Target accounts must belong to a Macro Class"))))
 
-      ;; 4. Contribution Planner sub-accounts: macro with only a 0%-target leaf must NOT allocate cash to it
+      ;; 4. Macro with only a 0%-target leaf still renders cleanly with configured target
       (let ((options (gnc:make-report-options asset-allocation-uuid)))
         (set-option! options "General" "Start Date"
                      (cons 'absolute (gnc-dmy2time64 01 01 2025)))
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 03 2025)))
-        (set-option! options "Allocation" "Contribution Cash Amount" 500.0)
         (set-option! options "Allocation" "Target Allocations"
                      (alloc-spec
                       (alloc-macro-pair stk-main 0.0 "Stocks")
                       (alloc-macro-pair fixed-acct 50.0 "Fixed")))
         (set-option! options "Macro Classes" "Macro Classes"
                      "Stocks=50.00;Fixed=50.00")
-        (let* ((html (gnc:options->render asset-allocation-uuid options
-                                          "test-asset-allocation" "zero-sub-no-contrib"))
-               (contrib-data (extract-contrib-data-json html))
-               (contrib-names (vector->list (assoc-ref contrib-data "names")))
-               (contrib-subs (vector->list (assoc-ref contrib-data "subAccounts")))
-               (stk-idx (list-index (lambda (x) (equal? x "Stocks")) contrib-names)))
-          (test-assert "Contribution Planner does not assign sub-orders to explicit 0% leaf"
-            (and stk-idx
-                 (= 0 (vector-length (list-ref contrib-subs stk-idx))))))))
+        (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
+                                        "test-asset-allocation" "zero-sub-no-contrib"
+                                        #:strip-tag "script"))
+               (stk-row (find-table-row sxml "Stocks")))
+          (test-assert "Macro with explicit 0% leaf renders cleanly with configured 50.00% target"
+            (and stk-row (string-contains (sxml->text stk-row) "50.00%"))))))
     (teardown)))
 
 (define (hierarchical-macro-classes-test)
@@ -2589,35 +2565,24 @@
         ;; Parent constraints: Exterior in [25%, 45%], Inflacao in [20%, 50%]
         (set-option! options "Macro Classes" "Macro Classes"
                      "Exterior=|25|45;Ext B3 RV=15.00|5|35|Exterior;Ext Offsh RF=25.00|10|35|Exterior;Inflacao=|20|50;IPCA Curto=25.00|10|40|Inflacao;IPCA Longo=15.00|5|35|Inflacao;CDI=20.00|10|40")
-        (set-option! options "Allocation" "Allocation Table Target Source" 'max-sharpe)
-        (set-option! options "Allocation" "Contribution Cash Amount" 1000.0)
         (let* ((sxml (gnc:options->sxml asset-allocation-uuid options
                                         "test-asset-allocation" "hier-opt-e2e"
                                         #:strip-tag "script"))
                (html (gnc:options->render asset-allocation-uuid options
                                           "test-asset-allocation" "hier-opt-e2e"))
-               (opt-data (extract-opt-data-json html))
-               (pgroups (vector->list (assoc-ref opt-data "parentGroups")))
-               (strats (vector->list (assoc-ref opt-data "strategies")))
-               (msh (find (lambda (s) (equal? (assoc-ref s "key") "max-sharpe")) strats))
-               (msh-w (assoc-ref msh "weights"))
-               (contrib (extract-contrib-data-json html))
-               (cnames (vector->list (assoc-ref contrib "names")))
-               (ext-grp-w (+ (vector-ref msh-w 0) (vector-ref msh-w 1)))
-               (inf-grp-w (+ (vector-ref msh-w 2) (vector-ref msh-w 3)))
-               (ext-row (find-table-row sxml "Exterior"))
-               (ext-tgt-expected (format #f "~,2f%" (* 100.0 ext-grp-w))))
-          (test-assert "E2E hierarchical optimization renders cleanly with parentGroups, rolled-up parent target, and leaf Contribution Planner"
-            (and sxml opt-data msh
-                 (= 2 (length pgroups))
-                 (>= ext-grp-w 0.2499) (<= ext-grp-w 0.4501)
-                 (>= inf-grp-w 0.1999) (<= inf-grp-w 0.5001)
-                 ext-row
-                 (string-contains (sxml->text ext-row) ext-tgt-expected)
-                 (= 5 (length cnames))
-                 (member "Ext B3 RV" cnames)
-                 (member "IPCA Curto" cnames)
-                 (not (member "Exterior" cnames))))))
+               (ext-row (find-table-row sxml "Exterior")))
+          (test-assert "E2E hierarchical custom-target allocation and correlations table render cleanly without optimization widgets"
+            (and sxml ext-row
+                 (string-contains (sxml->text ext-row) "40.00%")
+                 (string-contains html "aa-corr-tbl")
+                 (string-contains html "Return (% p.a.)")
+                 (string-contains html "Volatility (% p.a.)")
+                 (string-contains html "Corr: Ext B3 RV")
+                 (not (string-contains html "Efficient Frontier"))
+                 (not (string-contains html "Macro Class Portfolio Optimization"))
+                 (not (string-contains html "Macro Class Contribution Planner"))
+                 (not (string-contains html "Sharpe (vs CDI)"))
+                 (not (string-contains html "-target-src"))))))
 
       ;; 5. Regression tests for gnc:stitch-macro-twr-with-backfill with #f/short GNC series
       ;;    (previously triggered Guile 3.0.11 CPS LICM SIGSEGV on #f vector-length hoisting)
@@ -2670,7 +2635,7 @@
         (set-option! options "General" "End Date"
                      (cons 'absolute (gnc-dmy2time64 31 05 2025)))
         (set-option! options "General" "Step Size" 'MonthDelta)
-        (set-option! options "Optimization" "History Lookback" '10y)
+        (set-option! options "Correlations" "History Lookback" '10y)
         (set-option! options "Allocation" "Target Allocations"
                      (alloc-spec
                       (alloc-macro-pair b3-acct 15.0 "Ext B3 RV")
@@ -2685,11 +2650,11 @@
                                         "test-asset-allocation" "hier-empty-leaf"
                                         #:strip-tag "script"))
                (html (gnc:options->render asset-allocation-uuid options
-                                          "test-asset-allocation" "hier-empty-leaf"))
-               (opt-data (extract-opt-data-json html)))
-          (test-assert "E2E report with zero-balance lookback leaf sub-macro renders cleanly without crash"
-            (and sxml opt-data
+                                          "test-asset-allocation" "hier-empty-leaf")))
+          (test-assert "E2E report with zero-balance lookback leaf sub-macro renders correlations cleanly without crash"
+            (and sxml
                  (string-contains (sxml->text sxml) "Ext Offsh Empty")
+                 (string-contains html "aa-corr-tbl")
                  (string-contains html "Excluded macro classes without historical returns:")))))
 
       ;; 6. 3-level hierarchy (depth-2 grandchild macro class) + defensive "↳ " prefix healing
@@ -2701,7 +2666,6 @@
            (set-option! options "General" "End Date"
                         (cons 'absolute (gnc-dmy2time64 31 05 2025)))
            (set-option! options "General" "Step Size" 'MonthDelta)
-           (set-option! options "Allocation" "Contribution Cash Amount" 1000.0)
            (set-option! options "Allocation" "Target Allocations"
                         (alloc-spec
                          (alloc-macro-pair b3-acct 15.0 "Ext B3 RV")
@@ -2728,16 +2692,9 @@
                                               macro-rows))
                   (gc-tr-rows
                    (filter-map (lambda (tr) (and (string-contains (sxml->text tr) "Grandchild") tr))
-                               ((sxpath '(// (table (@ (equal? (class "aa-alloc-tbl")))) tbody tr)) sxml)))
-                  (opt-data (extract-opt-data-json html))
-                  (pg-names (if opt-data
-                                (map (lambda (g) (assoc-ref g "name"))
-                                     (vector->list (assoc-ref opt-data "parentGroups")))
-                                '()))
-                  (contrib (extract-contrib-data-json html))
-                  (cnames (if contrib (vector->list (assoc-ref contrib "names")) '())))
-             (test-assert (format #f "~a: depth-2 Grandchild renders once with non-zero rollup, parentGroups, and contrib" tc-name)
-               (and sxml tbl-data opt-data contrib
+                               ((sxpath '(// (table (@ (equal? (class "aa-alloc-tbl")))) tbody tr)) sxml))))
+             (test-assert (format #f "~a: depth-2 Grandchild renders once with non-zero rollup and appears in correlations" tc-name)
+               (and sxml tbl-data
                     (= 1 (length gc-rows))
                     (= 1 (length gc-tr-rows))
                     (null? dup-arrow-rows)
@@ -2747,9 +2704,7 @@
                     (< (abs (- (assoc-ref par-row "actualVal") (assoc-ref gc-row "actualVal"))) 1e-4)
                     (> (assoc-ref gp-row "actualVal") (assoc-ref par-row "actualVal"))
                     (string-contains (sxml->text (car gc-tr-rows)) "Sub-Macro")
-                    (member "Grandparent" pg-names)
-                    (member "Parent" pg-names)
-                    (member "Grandchild" cnames))))))
+                    (string-contains html "Corr: Grandchild"))))))
        '("depth2-clean" "depth2-arrow-healed")
        '("Grandchild" "↳ Grandchild"))
 
@@ -2780,7 +2735,7 @@
             (and sxml tbl-data
                  (not (string-contains (sxml->text sxml) "Missing target accounts"))
                  (string-contains (sxml->text sxml) "deleted account reference(s) in Target Allocations were ignored")))
-          (test-assert "Phase 15: Asset Allocation renders KPI strip, bullet bars, and CML/label plugin"
+          (test-assert "Streamlined Asset Allocation renders ONLY KPI strip, Allocation table with bullets, and Correlations table"
             (and (string-contains html "aa-kpi-grid")
                  (string-contains html "-kpi-total")
                  (string-contains html "-kpi-oob")
@@ -2788,8 +2743,20 @@
                  (string-contains html "-kpi-status")
                  (string-contains html "aa-bullet")
                  (string-contains html "aa-bullet-tgt")
-                 (or (not (string-contains html "optChart = new Chart"))
-                     (string-contains html "cmlAndLabelsPlugin"))))))
+                 (string-contains html "aa-corr-tbl")
+                 (string-contains html "Macro Class Historical Performance &amp; Correlations")
+                 (not (string-contains html "Efficient Frontier"))
+                 (not (string-contains html "Macro Class Portfolio Optimization"))
+                 (not (string-contains html "Macro Class Contribution Planner"))
+                 (not (string-contains html "Sharpe (vs CDI)"))
+                 (not (string-contains html "cmlAndLabelsPlugin"))
+                 (not (string-contains html "-target-src"))))
+          (set-option! options "Display" "Show correlations table" #f)
+          (let ((html-nocorr (gnc:options->render asset-allocation-uuid options
+                                                  "test-asset-allocation" "stale-guid-nocorr")))
+            (test-assert "Disabling Show correlations table hides aa-corr-tbl"
+              (and (not (string-contains html-nocorr "id='aa-corr-tbl'"))
+                   (not (string-contains html-nocorr "Macro Class Historical Performance &amp; Correlations")))))))
 
       (let ((options (gnc:make-report-options asset-allocation-uuid)))
         (set-option! options "General" "Start Date"
@@ -2815,3 +2782,167 @@
                  (string-contains (sxml->text sxml) "Target allocations must sum to 100%")
                  (string-contains (sxml->text sxml) "deleted account reference(s) in Target Allocations were automatically ignored"))))))
     (teardown)))
+
+(define (pairwise-correlations-and-plateau-backfill-test)
+  (test-group-with-cleanup "pairwise-correlations-and-plateau-backfill"
+    ;; 1. Unit test: pairwise correlations preserve long pair overlap and mark <3 overlap as #f
+    (let* ((num-dates 25) ; 24 monthly periods
+           (dates-list (map (lambda (i)
+                              (let ((yr (+ 2023 (quotient i 12)))
+                                    (mo (+ 1 (remainder i 12))))
+                                (gnc-dmy2time64 28 mo yr)))
+                            (iota num-dates)))
+           (rets-a '(0.04 -0.02 0.05 0.01 -0.03 0.06 0.02 -0.04 0.03 0.01 -0.01 0.05
+                     0.02 -0.03 0.04 0.03 -0.02 0.05 -0.01 0.04 0.02 -0.05 0.03 0.06))
+           (rets-b '(0.041 -0.019 0.048 0.012 -0.028 0.058 0.021 -0.039 0.031 0.009 -0.011 0.049
+                     0.022 -0.031 0.039 0.028 -0.019 0.051 -0.008 0.038 0.021 -0.048 0.032 0.059))
+           (rets-c (append (make-list 12 0.0)
+                           '(0.03 -0.01 0.02 0.04 -0.02 0.03 0.01 -0.01 0.02 0.03 -0.01 0.02)))
+           (rets-d (append (make-list 22 0.0) '(0.05 -0.02)))
+           (rets->twr (lambda (rs)
+                        (let loop ((rest rs) (f 1.0) (acc '(0.0)))
+                          (if (null? rest)
+                              (reverse acc)
+                              (let ((nf (* f (+ 1.0 (car rest)))))
+                                (loop (cdr rest) nf (cons (- nf 1.0) acc)))))))
+           (twr-a (rets->twr rets-a))
+           (twr-b (rets->twr rets-b))
+           (twr-c (rets->twr rets-c))
+           (twr-d (rets->twr rets-d))
+           (act-ab (make-list num-dates #t))
+           (act-c (append (make-list 12 #f) (make-list 13 #t)))
+           (act-d (append (make-list 22 #f) (make-list 3 #t)))
+           (res (gnc:compute-pairwise-macro-correlations
+                 '("A" "B" "C" "D")
+                 (list twr-a twr-b twr-c twr-d)
+                 (list act-ab act-ab act-c act-d)
+                 dates-list))
+           (cmat (assoc-ref res 'corrMatrix))
+           (pmat (assoc-ref res 'pairCounts))
+           (stats (vector->list (assoc-ref res 'macroStats)))
+           (st-c (list-ref stats 2))
+           (c-active-rets (drop rets-c 12))
+           (c-prod (fold (lambda (r acc) (* acc (+ 1.0 r))) 1.0 c-active-rets))
+           (c-span-days (fold (lambda (i acc)
+                                (+ acc (/ (- (list-ref dates-list (1+ i))
+                                             (list-ref dates-list i))
+                                          86400.0)))
+                              0.0 (iota 12 12)))
+           (c-expected-ann (- (expt c-prod (/ 365.25 c-span-days)) 1.0)))
+      (test-assert "Pairwise correlations preserve full 24m overlap for A vs B despite 2m class D"
+        (and (equal? #t (assoc-ref res 'ok))
+             (equal? "pairwise" (assoc-ref res 'covEstimator))
+             (= 24 (vector-ref (vector-ref pmat 0) 1))
+             (> (vector-ref (vector-ref cmat 0) 1) 0.95)
+             (= 2 (vector-ref (vector-ref pmat 0) 3))
+             (not (vector-ref (vector-ref cmat 0) 3))
+             (= 2 (assoc-ref res 'minOverlap))
+             (= 24 (assoc-ref res 'maxOverlap))
+             (= 2 (assoc-ref res 'commonPeriods))))
+      (test-assert "Pairwise macroStats compute class C annualized return strictly over its 12 active months"
+        (and (= 12 (assoc-ref st-c 'activePeriods))
+             (< (abs (- (assoc-ref st-c 'annReturn) c-expected-ann)) 1e-4)
+             (> (assoc-ref st-c 'annVol) 0.04))))
+
+    ;; 2. Unit test: gnc:stitch-macro-twr-with-backfill replaces >=2-period flat 0.0 GnuCash plateau
+    (let* ((tmp-dir (string-append "/tmp/gnc-plateau-test-" (number->string (getpid))))
+           (spec "YAHOO:TESTPLAT.SA")
+           (key (gnc:benchmark-spec->key spec))
+           (csv-path (string-append tmp-dir "/" key ".csv"))
+           (date-isos '("2025-01-31" "2025-02-28" "2025-03-31" "2025-04-30" "2025-05-31"))
+           (gnc-twr '(0.0 0.10 0.10 0.10 0.10))
+           (gnc-act '(#t #t #t #t #t)))
+      (when (file-exists? tmp-dir)
+        (when (file-exists? csv-path) (delete-file csv-path))
+        (rmdir tmp-dir))
+      (mkdir tmp-dir)
+      (write-test-csv csv-path
+                      '("# fetched: 2025-01-01..2025-06-01" "# currency: BRL")
+                      '(("2025-01-31" . 100.0)
+                        ("2025-02-28" . 102.0)
+                        ("2025-03-31" . 105.0)
+                        ("2025-04-30" . 110.0)
+                        ("2025-05-31" . 115.5)))
+      (call-with-values
+          (lambda ()
+            (gnc:stitch-macro-twr-with-backfill
+             gnc-twr gnc-act (list (cons spec 1.0)) date-isos tmp-dir "BRL" '() #t))
+        (lambda (st-twr st-act prov)
+          (let* ((tvec (list->vector st-twr))
+                 (r0 (- (/ (+ 1.0 (vector-ref tvec 1)) (+ 1.0 (vector-ref tvec 0))) 1.0))
+                 (r1 (- (/ (+ 1.0 (vector-ref tvec 2)) (+ 1.0 (vector-ref tvec 1))) 1.0))
+                 (r3 (- (/ (+ 1.0 (vector-ref tvec 4)) (+ 1.0 (vector-ref tvec 3))) 1.0)))
+            (test-assert "Stale >=2-period flat 0.0 GNC plateau is replaced by ticker backfill while non-zero GNC period is preserved"
+              (and (= 1 (assoc-ref prov 'gncPeriods))
+                   (= 3 (assoc-ref prov 'backfillPeriods))
+                   (< (abs (- r0 0.10)) 1e-6)
+                   (< (abs (- r1 (- (/ 105.0 102.0) 1.0))) 1e-6)
+                   (< (abs (- r3 (- (/ 115.5 110.0) 1.0))) 1e-6))))))
+      (when (file-exists? csv-path) (delete-file csv-path))
+      (when (file-exists? tmp-dir) (rmdir tmp-dir)))
+
+    ;; 3. E2E render & CSV export with default Pairwise Sample and a <3-overlap pair
+    (let* ((env (create-test-env))
+           (usd (gnc-commodity-table-lookup
+                 (gnc-commodity-table-get-table (gnc-get-current-book))
+                 "CURRENCY" "USD"))
+           (accounts (env-create-account-structure-alist
+                      env
+                      (list "Root"
+                            (list (cons 'type ACCT-TYPE-ASSET)
+                                  (cons 'commodity usd))
+                            (list "LongA")
+                            (list "LongB")
+                            (list "ShortC")
+                            (list "Income" (list (cons 'type ACCT-TYPE-INCOME)))
+                            (list "Equity" (list (cons 'type ACCT-TYPE-EQUITY))))))
+           (a-acct (cdr (assoc "LongA" accounts)))
+           (b-acct (cdr (assoc "LongB" accounts)))
+           (c-acct (cdr (assoc "ShortC" accounts)))
+           (inc-acct (cdr (assoc "Income" accounts)))
+           (equity (cdr (assoc "Equity" accounts))))
+      (env-transfer env 02 01 2025 equity a-acct 1000)
+      (env-transfer env 02 01 2025 equity b-acct 1000)
+      (for-each
+       (lambda (mo da db)
+         (env-transfer env 15 mo 2025 inc-acct a-acct da)
+         (env-transfer env 15 mo 2025 inc-acct b-acct db))
+       '(2 3 4 5 6)
+       '(40 -20 55 -15 35)
+       '(42 -18 52 -14 33))
+      ;; Fund ShortC only in April so it overlaps only 2 periods (Apr->May, May->Jun)
+      (env-transfer env 20 04 2025 equity c-acct 500)
+      (env-transfer env 15 05 2025 inc-acct c-acct 20)
+      (env-transfer env 15 06 2025 inc-acct c-acct -10)
+      (let ((options (gnc:make-report-options asset-allocation-uuid)))
+        (set-option! options "General" "Start Date"
+                     (cons 'absolute (gnc-dmy2time64 31 01 2025)))
+        (set-option! options "General" "End Date"
+                     (cons 'absolute (gnc-dmy2time64 30 06 2025)))
+        (set-option! options "General" "Step Size" 'MonthDelta)
+        (set-option! options "Allocation" "Target Allocations"
+                     (alloc-spec (alloc-macro-pair a-acct 40.0 "MacroA")
+                                 (alloc-macro-pair b-acct 40.0 "MacroB")
+                                 (alloc-macro-pair c-acct 20.0 "MacroC")))
+        (set-option! options "Macro Classes" "Macro Classes"
+                     "MacroA=40.00;MacroB=40.00;MacroC=20.00")
+        (let* ((html (gnc:options->render asset-allocation-uuid options
+                                          "test-asset-allocation" "pairwise-e2e"))
+               (template (gnc:find-report-template asset-allocation-uuid))
+               (report-id (gnc:make-report asset-allocation-uuid options))
+               (report-obj (gnc-report-find report-id))
+               (doc ((gnc:report-template-export-thunk template) report-obj 'csv))
+               (csv (gnc:html-document-export-string doc)))
+          (test-assert "E2E default Asset Allocation uses Pairwise Sample, shows Periods column, and flags <3 overlap with em-dash"
+            (and (string-contains html "Pairwise Sample")
+                 (string-contains html "id='aa-corr-tbl'")
+                 (string-contains html ">Periods</th>")
+                 (string-contains html "insufficient overlap")
+                 (string-contains html "—</td>")
+                 (string-contains html "title='")))
+          (test-assert "CSV export includes Periods column and exports blank cells cleanly for <3 overlap pairs"
+            (and (string? csv)
+                 (string-contains csv "\"Periods\"")
+                 (string-contains csv "\"MacroC\"")
+                 (string-contains csv "\"\"")))))
+      (teardown))))

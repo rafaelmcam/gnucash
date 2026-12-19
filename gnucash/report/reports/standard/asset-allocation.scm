@@ -56,18 +56,11 @@
 (define pagename-macro-classes (N_ "Macro Classes"))
 (define optname-macro-classes (N_ "Macro Classes"))
 
-(define pagename-optimization (N_ "Optimization"))
-(define optname-show-optimization (N_ "Show macro class optimization"))
-(define optname-show-contribution (N_ "Show contribution allocator"))
-(define optname-opt-min-weight (N_ "Minimum Weight per Macro Class (%)"))
-(define optname-opt-max-weight (N_ "Maximum Weight per Macro Class (%)"))
-(define optname-opt-fallback-rf (N_ "Fallback Risk-Free Rate (% p.a.)"))
+(define pagename-correlations (N_ "Correlations"))
+(define optname-show-correlations (N_ "Show correlations table"))
 (define optname-opt-cov-estimator (N_ "Covariance estimator"))
-(define optname-opt-bl-view-weight (N_ "Black-Litterman Historical Weight (%)"))
 (define optname-opt-history-lookback (N_ "History Lookback"))
 (define optname-opt-proxy-brl-cdi (N_ "Proxy BRL cash/fixed accounts with CDI"))
-(define optname-opt-hidden-chart-macros (N_ "Hidden Chart Macro Classes"))
-(define optname-opt-selected-frontier (N_ "Selected Frontier Point"))
 
 (define *cdi-fetch-status* (make-hash-table))
 
@@ -147,58 +140,6 @@
       "")
 
     (gnc-register-number-range-option options
-      pagename-allocation optname-contribution-cash
-      "c" (N_ "Cash amount to allocate across macro classes (can also be edited live in the report).")
-      0.0 0.0 10E9 0.01)
-
-    (gnc-register-multichoice-option options
-      pagename-allocation optname-contribution-strategy
-      "d" (N_ "Strategy used to allocate buy-only cash inflows toward macro class targets.")
-      "waterfill-relative"
-      (list
-       (vector 'waterfill-relative (G_ "Relative Water-Filling (Equalize Funding Ratio)"))
-       (vector 'waterfill-l2 (G_ "Absolute Water-Filling (Min % pts Error)"))
-       (vector 'min-active-risk (G_ "Min Active Risk (Covariance-Weighted)"))
-       (vector 'proportional (G_ "Proportional to Target Deficit"))))
-
-    (gnc-register-multichoice-option options
-      pagename-allocation optname-contribution-target-source
-      "d0" (N_ "Target weights used by the Contribution Planner (configured targets or an optimization strategy).")
-      "configured"
-      (list
-       (vector 'configured (G_ "Configured Targets"))
-       (vector 'min-variance (G_ "Min Variance"))
-       (vector 'max-sharpe (G_ "Max Sharpe"))
-       (vector 'risk-parity (G_ "Risk Parity"))
-       (vector 'hrp (G_ "Hierarchical Risk Parity (HRP)"))
-       (vector 'max-div (G_ "Max Diversification"))
-       (vector 'black-litterman (G_ "Black-Litterman"))
-       (vector 'equal-weight (G_ "Equal Weight (1/N)"))
-       (vector 'brazil-tail-hedge (G_ "Brazil Tail-Risk Hedge"))
-       (vector 'frontier-point (G_ "Selected Frontier"))))
-
-    (gnc-register-multichoice-option options
-      pagename-allocation optname-alloc-target-source
-      "d0b" (N_ "Target weights displayed in the Macro Class & Component Account Allocations table (configured targets or an optimization strategy).")
-      "configured"
-      (list
-       (vector 'configured (G_ "Configured Targets"))
-       (vector 'min-variance (G_ "Min Variance"))
-       (vector 'max-sharpe (G_ "Max Sharpe"))
-       (vector 'risk-parity (G_ "Risk Parity"))
-       (vector 'hrp (G_ "Hierarchical Risk Parity (HRP)"))
-       (vector 'max-div (G_ "Max Diversification"))
-       (vector 'black-litterman (G_ "Black-Litterman"))
-       (vector 'equal-weight (G_ "Equal Weight (1/N)"))
-       (vector 'brazil-tail-hedge (G_ "Brazil Tail-Risk Hedge"))
-       (vector 'frontier-point (G_ "Selected Frontier"))))
-
-    (gnc-register-number-range-option options
-      pagename-allocation optname-contribution-min-order
-      "d1" (N_ "Minimum order amount per buy allocation; smaller orders are pruned and consolidated into the most underweight classes.")
-      0.0 0.0 10E9 0.01)
-
-    (gnc-register-number-range-option options
       pagename-allocation optname-band-abs-pp
       "e" (N_ "Absolute tolerance band (+/- percentage points from target) before flagging out-of-band drift. Set 0 to disable.")
       5.0 0.0 50.0 0.5)
@@ -215,38 +156,19 @@
       (N_ "Define required top-level macro classes and optional target percentages (leave empty to inherit sum of assigned accounts; enter 0 for an explicit 0% target). Macro classes must sum to 100%.")
       "")
 
-    ;; Optimization tab
-    (gnc-register-number-range-option options
-      pagename-optimization optname-opt-min-weight
-      "a" (N_ "Minimum weight constraint per macro class (%).")
-      0.0 0.0 50.0 1.0)
-
-    (gnc-register-number-range-option options
-      pagename-optimization optname-opt-max-weight
-      "b" (N_ "Maximum weight constraint per macro class (%).")
-      100.0 10.0 100.0 5.0)
-
-    (gnc-register-number-range-option options
-      pagename-optimization optname-opt-fallback-rf
-      "c" (N_ "Fallback annual risk-free rate (% p.a.) used when CDI benchmark cache is unavailable.")
-      10.5 0.0 50.0 0.25)
-
+    ;; Correlations tab
     (gnc-register-multichoice-option options
-      pagename-optimization optname-opt-cov-estimator
-      "d" (N_ "Covariance matrix estimator used by optimization and active risk calculations.")
-      "ledoit-wolf"
+      pagename-correlations optname-opt-cov-estimator
+      "a" (N_ "Estimation method used for historical volatility and correlations.")
+      "pairwise"
       (list
-       (vector 'ledoit-wolf (G_ "Ledoit-Wolf Shrinkage (Robust)"))
-       (vector 'sample (G_ "Sample Covariance"))))
-
-    (gnc-register-number-range-option options
-      pagename-optimization optname-opt-bl-view-weight
-      "e" (N_ "Blend weight (%) given to historical returns vs your Target Allocation equilibrium prior in the Black-Litterman strategy (0% = pure target prior, 100% = pure historical).")
-      35.0 0.0 100.0 5.0)
+       (vector 'pairwise (G_ "Pairwise Sample (Exact, Recommended)"))
+       (vector 'sample (G_ "Common-Window Sample"))
+       (vector 'ledoit-wolf (G_ "Ledoit-Wolf Shrinkage (Common Window)"))))
 
     (gnc-register-multichoice-option options
-      pagename-optimization optname-opt-history-lookback
-      "f" (N_ "Historical lookback horizon used for portfolio optimization. Extends short GnuCash account histories using cached underlying ticker and Tesouro Direto histories (converted to Report Currency).")
+      pagename-correlations optname-opt-history-lookback
+      "b" (N_ "Historical lookback horizon used for macro class correlations. Extends short GnuCash account histories using cached underlying ticker and Tesouro Direto histories (converted to Report Currency).")
       "auto-10y"
       (list
        (vector 'auto-10y (G_ "Auto (10Y -> 5Y -> 3Y -> 1Y fallback)"))
@@ -257,19 +179,9 @@
        (vector 'report-period (G_ "Report Date Interval Only"))))
 
     (gnc-register-simple-boolean-option options
-      pagename-optimization optname-opt-proxy-brl-cdi
-      "g" (N_ "When extending BRL cash/bank accounts without a market ticker beyond their GnuCash history, proxy their historical return using cached CDI.")
+      pagename-correlations optname-opt-proxy-brl-cdi
+      "c" (N_ "When extending BRL cash/bank accounts without a market ticker beyond their GnuCash history, proxy their historical return using cached CDI.")
       #t)
-
-    (gnc-register-string-option options
-      pagename-optimization optname-opt-hidden-chart-macros
-      "h" (N_ "Semicolon-separated list of macro class names hidden from the Efficient Frontier scatter chart (visual scale only; does not alter optimization calculations).")
-      "")
-
-    (gnc-register-string-option options
-      pagename-optimization optname-opt-selected-frontier
-      "i" (N_ "Semicolon-separated macro class weights (Macro=weight) for a point clicked on the Efficient Frontier curve.")
-      "")
 
     ;; General tab
     (gnc:options-add-date-interval!
@@ -293,15 +205,11 @@
 
     (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-table
-      "d" (N_ "Display a summary rebalancing table?") #t)
+      "d" (N_ "Display the macro class & account allocation table?") #t)
 
     (gnc-register-simple-boolean-option options
-      gnc:pagename-display optname-show-contribution
-      "d0a" (N_ "Display an interactive monthly contribution allocator to guide new cash inflows toward macro class targets.") #t)
-
-    (gnc-register-simple-boolean-option options
-      gnc:pagename-display optname-show-optimization
-      "d0" (N_ "Compute and display portfolio optimization strategies (Min Variance, Max Sharpe vs CDI, Risk Parity, Hierarchical Risk Parity (HRP), Max Diversification, Black-Litterman, Equal Weight) for macro classes based on historical returns.") #t)
+      gnc:pagename-display optname-show-correlations
+      "d0" (N_ "Compute and display historical performance & correlation matrix across macro classes.") #t)
 
     (gnc:options-add-plot-size!
      options gnc:pagename-display
@@ -1831,59 +1739,62 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
            "  syncVisibility();\n"
            "  if (persist) syncReportOptions(reportId, [{ section: OPT_SEC, name: OPT_TARGET_SRC, value: srcKey || 'configured' }]);\n"
            "}\n"
-           "var targetSel = document.getElementById('" wid "-target-src');\n"
-           "if (targetSel) targetSel.onchange = function() { applyTargetSource(this.value, true); };\n"
-           "if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {\n"
-           "  window.addEventListener('aa-opt-strategies-updated', function(ev) {\n"
-           "    if (!ev || !ev.detail || !ev.detail.strategies || !D.optTargets) return;\n"
-           "    var namesArr = ev.detail.names || [], stratsArr = ev.detail.strategies;\n"
-           "    var incomingKeys = {};\n"
-           "    for (var s = 0; s < stratsArr.length; s++) {\n"
-           "      var st = stratsArr[s];\n"
-           "      if (!st || !st.key) continue;\n"
-           "      incomingKeys[st.key] = true;\n"
-           "      var nextMap = {};\n"
-           "      if (st.weights) {\n"
-           "        for (var j = 0; j < namesArr.length && j < st.weights.length; j++) nextMap[namesArr[j]] = st.weights[j] * 100.0;\n"
-           "      }\n"
-           "      var ot = findOptTarget(st.key);\n"
-           "      if (ot) {\n"
-           "        ot.weightsByMacro = nextMap;\n"
-           "        if (st.label) ot.label = st.label;\n"
-           "      } else {\n"
-           "        D.optTargets.push({ key: st.key, label: st.label || st.key, weightsByMacro: nextMap });\n"
-           "      }\n"
-           "      if (targetSel) {\n"
-           "        var optEl = null;\n"
-           "        for (var oi = 0; oi < targetSel.options.length; oi++) {\n"
-           "          if (targetSel.options[oi].value === st.key) { optEl = targetSel.options[oi]; break; }\n"
-           "        }\n"
-           "        if (!optEl) {\n"
-           "          optEl = document.createElement('option');\n"
-           "          optEl.value = st.key;\n"
-           "          targetSel.appendChild(optEl);\n"
-           "        }\n"
-           "        optEl.textContent = st.label || st.key;\n"
-           "      }\n"
-           "    }\n"
-           "    for (var ti = D.optTargets.length - 1; ti >= 0; ti--) {\n"
-           "      if (!incomingKeys[D.optTargets[ti].key]) D.optTargets.splice(ti, 1);\n"
-           "    }\n"
-           "    if (targetSel) {\n"
-           "      var prevVal = targetSel.value;\n"
-           "      for (var oi = targetSel.options.length - 1; oi >= 0; oi--) {\n"
-           "        var ov = targetSel.options[oi].value;\n"
-           "        if (ov && ov !== 'configured' && !incomingKeys[ov]) targetSel.remove(oi);\n"
-           "      }\n"
-           "      if (prevVal && prevVal !== 'configured' && !incomingKeys[prevVal]) {\n"
-           "        targetSel.value = 'configured';\n"
-           "        applyTargetSource('configured', true);\n"
-           "      } else if (targetSel.value && targetSel.value !== 'configured') {\n"
-           "        applyTargetSource(targetSel.value, false);\n"
-           "      }\n"
-           "    }\n"
-           "  });\n"
-           "}\n"
+           (if (pair? opt-targets)
+               (string-append
+                "var targetSel = document.getElementById('" wid "-target-src');\n"
+                "if (targetSel) targetSel.onchange = function() { applyTargetSource(this.value, true); };\n"
+                "if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {\n"
+                "  window.addEventListener('aa-opt-strategies-updated', function(ev) {\n"
+                "    if (!ev || !ev.detail || !ev.detail.strategies || !D.optTargets) return;\n"
+                "    var namesArr = ev.detail.names || [], stratsArr = ev.detail.strategies;\n"
+                "    var incomingKeys = {};\n"
+                "    for (var s = 0; s < stratsArr.length; s++) {\n"
+                "      var st = stratsArr[s];\n"
+                "      if (!st || !st.key) continue;\n"
+                "      incomingKeys[st.key] = true;\n"
+                "      var nextMap = {};\n"
+                "      if (st.weights) {\n"
+                "        for (var j = 0; j < namesArr.length && j < st.weights.length; j++) nextMap[namesArr[j]] = st.weights[j] * 100.0;\n"
+                "      }\n"
+                "      var ot = findOptTarget(st.key);\n"
+                "      if (ot) {\n"
+                "        ot.weightsByMacro = nextMap;\n"
+                "        if (st.label) ot.label = st.label;\n"
+                "      } else {\n"
+                "        D.optTargets.push({ key: st.key, label: st.label || st.key, weightsByMacro: nextMap });\n"
+                "      }\n"
+                "      if (targetSel) {\n"
+                "        var optEl = null;\n"
+                "        for (var oi = 0; oi < targetSel.options.length; oi++) {\n"
+                "          if (targetSel.options[oi].value === st.key) { optEl = targetSel.options[oi]; break; }\n"
+                "        }\n"
+                "        if (!optEl) {\n"
+                "          optEl = document.createElement('option');\n"
+                "          optEl.value = st.key;\n"
+                "          targetSel.appendChild(optEl);\n"
+                "        }\n"
+                "        optEl.textContent = st.label || st.key;\n"
+                "      }\n"
+                "    }\n"
+                "    for (var ti = D.optTargets.length - 1; ti >= 0; ti--) {\n"
+                "      if (!incomingKeys[D.optTargets[ti].key]) D.optTargets.splice(ti, 1);\n"
+                "    }\n"
+                "    if (targetSel) {\n"
+                "      var prevVal = targetSel.value;\n"
+                "      for (var oi = targetSel.options.length - 1; oi >= 0; oi--) {\n"
+                "        var ov = targetSel.options[oi].value;\n"
+                "        if (ov && ov !== 'configured' && !incomingKeys[ov]) targetSel.remove(oi);\n"
+                "      }\n"
+                "      if (prevVal && prevVal !== 'configured' && !incomingKeys[prevVal]) {\n"
+                "        targetSel.value = 'configured';\n"
+                "        applyTargetSource('configured', true);\n"
+                "      } else if (targetSel.value && targetSel.value !== 'configured') {\n"
+                "        applyTargetSource(targetSel.value, false);\n"
+                "      }\n"
+                "    }\n"
+                "  });\n"
+                "}\n")
+               "")
            "refreshBands();\n"
            "syncVisibility();\n"
            "})();\n")))
@@ -1914,10 +1825,10 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
       ".aa-band-ok { background:#dcfce7; color:#166534; border:1px solid #86efac; }\n"
       ".aa-band-over { background:#fef3c7; color:#92400e; border:1px solid #fcd34d; }\n"
       ".aa-band-under { background:#fee2e2; color:#991b1b; border:1px solid #fca5a5; }\n"
-      ".aa-alloc-tbl { width:100%; border-collapse:collapse; font-size:0.88em; background:#ffffff; border:1px solid #e5e7eb; }\n"
-      ".aa-alloc-tbl th { background:#f8fafc; color:#334155; text-align:left; padding:6px 8px; border-bottom:1px solid #cbd5e1; }\n"
-      ".aa-alloc-tbl td { padding:5px 8px; border-bottom:1px solid #f1f5f9; }\n"
-      ".aa-alloc-tbl th.aa-num, .aa-alloc-tbl td.aa-num { text-align:right; white-space:nowrap; }\n"
+      ".aa-alloc-tbl, .aa-corr-tbl { width:100%; border-collapse:collapse; font-size:0.88em; background:#ffffff; border:1px solid #e5e7eb; }\n"
+      ".aa-alloc-tbl th, .aa-corr-tbl th { background:#f8fafc; color:#334155; text-align:left; padding:6px 8px; border-bottom:1px solid #cbd5e1; }\n"
+      ".aa-alloc-tbl td, .aa-corr-tbl td { padding:5px 8px; border-bottom:1px solid #f1f5f9; }\n"
+      ".aa-alloc-tbl th.aa-num, .aa-alloc-tbl td.aa-num, .aa-corr-tbl th.aa-num, .aa-corr-tbl td.aa-num { text-align:right; white-space:nowrap; }\n"
       ".aa-alloc-macro { font-weight:600; background:#f8fafc; color:#0f172a; }\n"
       ".aa-has-kids { cursor:pointer; }\n"
       ".aa-has-kids:hover { background:#eff6ff; }\n"
@@ -2021,11 +1932,11 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
           `((reportId . ,(if (integer? report-id) report-id #f))
             (macroOptionSection . ,pagename-macro-classes)
             (macroOptionName . ,optname-macro-classes)
-            (hiddenChartOptionSection . ,pagename-optimization)
-            (hiddenChartOptionName . ,optname-opt-hidden-chart-macros)
+            (hiddenChartOptionSection . "Optimization")
+            (hiddenChartOptionName . "Hidden Chart Macro Classes")
             (hiddenChartMacros . ,(list->vector hidden-macros))
-            (selectedFrontierOptionSection . ,pagename-optimization)
-            (selectedFrontierOptionName . ,optname-opt-selected-frontier)
+            (selectedFrontierOptionSection . "Optimization")
+            (selectedFrontierOptionName . "Selected Frontier Point")
             (macroSpecs . ,(list->vector
                             (map (lambda (m)
                                    `((name . ,(list-ref m 0))
@@ -4668,20 +4579,26 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                  (active-group-bounds
                   (filter (lambda (g) (assoc-ref g 'hasExplicitBound))
                           all-parent-groups-list))
-                 (res-raw (gnc:portfolio-optimize-macro-classes
-                           (map macro-name inc-macros)
-                           (map cadr included)
-                           (map caddr included)
-                           opt-dates-list
-                           cdi-series
-                           (/ opt-fallback-rf-pct 100.0)
-                           min-w-list
-                           max-w-list
-                           cur-tgt-norm
-                           cur-act-norm
-                           #:cov-estimator opt-cov-estimator
-                           #:bl-view-weight (/ opt-bl-view-pct 100.0)
-                           #:group-bounds active-group-bounds))
+                 (res-raw (if (memq opt-cov-estimator '(sample ledoit-wolf))
+                              (gnc:portfolio-optimize-macro-classes
+                               (map macro-name inc-macros)
+                               (map cadr included)
+                               (map caddr included)
+                               opt-dates-list
+                               cdi-series
+                               (/ opt-fallback-rf-pct 100.0)
+                               min-w-list
+                               max-w-list
+                               cur-tgt-norm
+                               cur-act-norm
+                               #:cov-estimator opt-cov-estimator
+                               #:bl-view-weight (/ opt-bl-view-pct 100.0)
+                               #:group-bounds active-group-bounds)
+                              (gnc:compute-pairwise-macro-correlations
+                               (map macro-name inc-macros)
+                               (map cadr included)
+                               (map caddr included)
+                               opt-dates-list)))
                  (res (if (and res-raw (assoc-ref res-raw 'ok))
                           (cons (cons 'allParentGroups (list->vector all-parent-groups-list))
                                 res-raw)
@@ -4721,11 +4638,6 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
          (report-title (get-option gnc:pagename-general gnc:optname-reportname))
 
          (alloc-str (get-option pagename-allocation optname-target-allocations))
-         (contrib-cash (get-option pagename-allocation optname-contribution-cash))
-         (contrib-strategy (get-option pagename-allocation optname-contribution-strategy))
-         (contrib-target-source (get-option pagename-allocation optname-contribution-target-source))
-         (alloc-target-source (get-option pagename-allocation optname-alloc-target-source))
-         (contrib-min-order (get-option pagename-allocation optname-contribution-min-order))
          (band-abs-pp (get-option pagename-allocation optname-band-abs-pp))
          (band-rel-pct (get-option pagename-allocation optname-band-rel-pct))
          (macro-classes-str (get-option pagename-macro-classes optname-macro-classes))
@@ -4733,18 +4645,10 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
 
          (show-fullname? (get-option gnc:pagename-display optname-fullname))
          (show-table? (get-option gnc:pagename-display optname-show-table))
-         (show-contribution? (get-option gnc:pagename-display optname-show-contribution))
-         (show-optimization? (get-option gnc:pagename-display optname-show-optimization))
-         (opt-min-w-pct (get-option pagename-optimization optname-opt-min-weight))
-         (opt-max-w-pct (get-option pagename-optimization optname-opt-max-weight))
-         (opt-fallback-rf-pct (get-option pagename-optimization optname-opt-fallback-rf))
-         (opt-cov-estimator (get-option pagename-optimization optname-opt-cov-estimator))
-         (opt-bl-view-pct (get-option pagename-optimization optname-opt-bl-view-weight))
-         (opt-history-lookback (get-option pagename-optimization optname-opt-history-lookback))
-         (opt-proxy-brl-cdi? (get-option pagename-optimization optname-opt-proxy-brl-cdi))
-         (opt-hidden-chart-macros (get-option pagename-optimization optname-opt-hidden-chart-macros))
-         (opt-selected-frontier (get-option pagename-optimization optname-opt-selected-frontier))
-         (height (get-option gnc:pagename-display optname-plot-height))
+         (show-correlations? (get-option gnc:pagename-display optname-show-correlations))
+         (opt-cov-estimator (get-option pagename-correlations optname-opt-cov-estimator))
+         (opt-history-lookback (get-option pagename-correlations optname-opt-history-lookback))
+         (opt-proxy-brl-cdi? (get-option pagename-correlations optname-opt-proxy-brl-cdi))
          (width (get-option gnc:pagename-display optname-plot-width))
 
          (root (gnc-get-current-root-account))
@@ -5002,34 +4906,20 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                           (let ((series (hash-ref acct->val-series acct)))
                             (if series (last series) 0.0))))
                        (opt-ctx
-                        (and (or show-optimization? show-contribution?
-                                 (and show-table? (not (eq? alloc-target-source 'configured))))
+                        (and show-correlations?
                              (pair? opt-leaf-nodes)
                              (compute-macro-optimization-context
                               root opt-leaf-nodes dates-list
                               report-currency exchange-fn
-                              opt-min-w-pct opt-max-w-pct opt-fallback-rf-pct
-                              opt-cov-estimator opt-bl-view-pct
+                              0.0 100.0 10.5
+                              opt-cov-estimator 35.0
                               opt-history-lookback opt-proxy-brl-cdi?
                               interval acct-end-val acct->direct parent-group-specs)))
-                       (opt-res (and opt-ctx
-                                     (augment-opt-result-with-selected-frontier
-                                      (augment-opt-result-with-brazil-hedge
-                                       (assoc-ref opt-ctx 'result)
-                                       root opt-leaf-nodes acct-end-val report-currency
-                                       (or (assoc-ref opt-ctx 'activeGroupBounds) '()))
-                                      opt-selected-frontier)))
+                       (opt-res (and opt-ctx (assoc-ref opt-ctx 'result)))
                        (macro-tree-data
                         (build-macro-alloc-tree-data
                          active-root-nodes acct->direct acct->eff-macro
-                         acct-end-val total-end-val acct->name leaf-names-of))
-                       (contrib-ctx
-                        (and show-contribution?
-                             (pair? opt-leaf-nodes)
-                             (build-contribution-context
-                              opt-leaf-nodes outside-macros-direct
-                              total-end-val contrib-cash contrib-min-order
-                              contrib-strategy contrib-target-source opt-res macro-tree-data))))
+                         acct-end-val total-end-val acct->name leaf-names-of)))
 
                   (when (and (not (eq? export-type 'csv))
                              (pair? active-macro-nodes)
@@ -5048,7 +4938,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                 (G_ "Note: ~a deleted account reference(s) in Target Allocations were ignored. Open Report Options and click OK/Apply to permanently remove stale references.")
                                 missing-count))))))
 
-                  ;; 2. Hierarchical Macro Class -> Component Account Allocations tree-table
+                  ;; 1 & 2. KPI strip + Hierarchical Macro Class -> Component Account Allocations tree-table
                   (when (and show-table? (pair? macro-tree-data))
                     (gnc:html-document-add-object!
                      document
@@ -5057,28 +4947,11 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                       report-title (last dates-list) report-currency
                       width total-end-val total-allocation
                       macro-tree-data band-abs-pp band-rel-pct
-                      report-id opt-res alloc-target-source)))
+                      report-id #f 'configured)))
 
-                  ;; 2c. Macro Class Contribution Planner
-                  (when contrib-ctx
-                    (gnc:html-document-add-object!
-                     document
-                     (gnc:make-html-text
-                      (gnc:html-markup "h3" (G_ "Macro Class Contribution Planner"))))
-                    (gnc:html-document-add-object!
-                     document
-                     (make-contribution-allocator-widget
-                      (symbol->string (gensym "alloccontrib"))
-                      report-currency width contrib-ctx report-id)))
-
-                  ;; 2d. Macro Class Portfolio Optimization
-                  (when (and show-optimization? opt-ctx)
-                    (gnc:html-document-add-object!
-                     document
-                     (gnc:make-html-text
-                      (gnc:html-markup "h3" (G_ "Macro Class Portfolio Optimization"))))
+                  ;; 3. Macro Class Historical Performance & Correlations
+                  (when (and show-correlations? opt-ctx (not (eq? export-type 'csv)))
                     (let* ((excluded-macros (assoc-ref opt-ctx 'excludedMacros))
-                           (cdi-needs-fetch? (assoc-ref opt-ctx 'cdiNeedsFetch))
                            (history-needs-fetch? (assoc-ref opt-ctx 'historyNeedsFetch))
                            (cache-dir (assoc-ref opt-ctx 'cacheDir))
                            (from-iso (assoc-ref opt-ctx 'fromIso))
@@ -5093,75 +4966,79 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                             (fold (lambda (p acc)
                                     (+ acc (or (assoc-ref (cdr p) 'backfillPeriods) 0)))
                                   0 macro-prov))
-                           (macros-tgt-sum (assoc-ref opt-ctx 'macrosTargetSum))
-                           (macros-act-sum (assoc-ref opt-ctx 'macrosActualSum)))
-                      (when (and (not (eq? export-type 'csv))
-                                 (>= (length opt-leaf-nodes) 2))
-                        (let* ((fetch-url
-                                (gnc:make-report-action-anchor
-                                 report-obj
-                                 (lambda ()
-                                   (let ((msg (gnc:run-benchmark-fetch
-                                               cache-dir fetch-start-iso to-iso fetch-specs
-                                               #:target-currency target-curr)))
-                                     (hashv-set! *cdi-fetch-status*
-                                                 (gnc:report-id report-obj)
-                                                 msg)))))
-                               (last-status (hashv-ref *cdi-fetch-status*
-                                                       (gnc:report-id report-obj)))
-                               (rf-msg
-                                (if (and opt-res (assoc-ref opt-res 'ok))
-                                    (let ((rf-pct (* 100.0 (assoc-ref opt-res 'rfAnnual)))
-                                          (nper (assoc-ref opt-res 'numPeriods))
-                                          (cov-est (assoc-ref opt-res 'covEstimator))
-                                          (sh-lam (or (assoc-ref opt-res 'shrinkageLambda) 0.0))
-                                          (bl-vw (or (assoc-ref opt-res 'blViewWeight) 0.35)))
-                                      (string-append
-                                       (format #f (G_ "Window: ~a..~a (~a, ~a periods)")
-                                               opt-from-iso opt-to-iso target-curr nper)
-                                       (if (> total-bf-periods 0)
-                                           (G_ " [extended via ticker cache]")
-                                           "")
-                                       " | "
-                                       (if (equal? (assoc-ref opt-res 'rfSource) "cdi")
-                                           (if cdi-needs-fetch?
-                                               (format #f (G_ "CDI: ~,2f% p.a. (cache partially outdated)")
-                                                       rf-pct)
-                                               (format #f (G_ "CDI: ~,2f% p.a.")
-                                                       rf-pct))
-                                           (format #f (G_ "Fallback Rf = ~,2f% p.a. (CDI cache unavailable)")
-                                                   rf-pct))
-                                       (if (equal? cov-est "ledoit-wolf")
-                                           (format #f (G_ " | Cov: Ledoit-Wolf (lambda = ~,2f)") sh-lam)
-                                           (G_ " | Cov: Sample"))
-                                       (format #f (G_ " | BL Prior: ~,0f% Target / ~,0f% Hist")
-                                               (* 100.0 (- 1.0 bl-vw)) (* 100.0 bl-vw))
-                                       (if history-needs-fetch?
-                                           (format #f (G_ " | Ticker/CDI cache incomplete for ~a..~a")
-                                                   fetch-start-iso to-iso)
-                                           "")))
-                                    (if history-needs-fetch?
-                                        (format #f (G_ "Market ticker / CDI cache missing or outdated for ~a..~a.")
-                                                fetch-start-iso to-iso)
-                                        (G_ "Market ticker / CDI cache up to date for this period."))))
-                               (full-msg (if last-status
-                                             (string-append last-status " — " rf-msg)
-                                             rf-msg)))
-                          (gnc:html-document-add-object!
-                           document
-                           (gnc:make-html-text
-                            (gnc:html-markup/attr
-                             "div"
-                             "style='margin:6px 0 8px 0;padding:6px 10px;background:#f5f5f5;border:1px solid #ddd;border-radius:4px;font-size:0.9em;'"
-                             (gnc:html-markup/attr
-                              "a"
-                              (format #f "href=~s style='display:inline-block;padding:4px 10px;background:#0074D9;color:#ffffff;text-decoration:none;border-radius:3px;font-weight:bold;margin-right:10px;'"
-                                      fetch-url)
-                              (gnc:html-string-sanitize (G_ "Fetch / Update CDI & Market History")))
-                             (gnc:html-markup/attr
-                              "span" "style='color:#333333;'"
-                              (gnc:html-string-sanitize full-msg)))))))
-
+                           (width-css (case (car width)
+                                        ((percent) (format #f "~a%" (cdr width)))
+                                        ((pixels) (format #f "~apx" (inexact->exact (round (cdr width)))))
+                                        (else "100%")))
+                           (corr-banner-html
+                            (if (< (length opt-leaf-nodes) 2)
+                                ""
+                                (let* ((fetch-url
+                                        (gnc:make-report-action-anchor
+                                         report-obj
+                                         (lambda ()
+                                           (let ((msg (gnc:run-benchmark-fetch
+                                                       cache-dir fetch-start-iso to-iso fetch-specs
+                                                       #:target-currency target-curr)))
+                                             (hashv-set! *cdi-fetch-status*
+                                                         (gnc:report-id report-obj)
+                                                         msg)))))
+                                       (last-status (hashv-ref *cdi-fetch-status*
+                                                               (gnc:report-id report-obj)))
+                                       (info-msg
+                                        (if (and opt-res (assoc-ref opt-res 'ok))
+                                            (let ((nper (assoc-ref opt-res 'numPeriods))
+                                                  (cov-est (assoc-ref opt-res 'covEstimator))
+                                                  (sh-lam (or (assoc-ref opt-res 'shrinkageLambda) 0.0))
+                                                  (min-ov (or (assoc-ref opt-res 'minOverlap) (assoc-ref opt-res 'numPeriods)))
+                                                  (max-ov (or (assoc-ref opt-res 'maxOverlap) (assoc-ref opt-res 'numPeriods))))
+                                              (string-append
+                                               (if (equal? cov-est "pairwise")
+                                                   (if (= min-ov max-ov)
+                                                       (format #f (G_ "Window: ~a..~a (~a, Pairwise Sample, ~a periods)")
+                                                               opt-from-iso opt-to-iso target-curr max-ov)
+                                                       (format #f (G_ "Window: ~a..~a (~a, Pairwise Sample, ~a–~a periods)")
+                                                               opt-from-iso opt-to-iso target-curr min-ov max-ov))
+                                                   (format #f (G_ "Window: ~a..~a (~a, ~a periods)")
+                                                           opt-from-iso opt-to-iso target-curr nper))
+                                               (if (> total-bf-periods 0)
+                                                   (G_ " [extended via ticker cache]")
+                                                   "")
+                                               (cond
+                                                ((equal? cov-est "pairwise") "")
+                                                ((equal? cov-est "ledoit-wolf")
+                                                 (format #f (G_ " | Cov: Ledoit-Wolf (lambda = ~,2f)") sh-lam))
+                                                (else (G_ " | Cov: Sample")))
+                                               (if history-needs-fetch?
+                                                   (format #f (G_ " | Market cache incomplete for ~a..~a")
+                                                           fetch-start-iso to-iso)
+                                                   "")))
+                                            (if history-needs-fetch?
+                                                (format #f (G_ "Market ticker cache missing or outdated for ~a..~a.")
+                                                        fetch-start-iso to-iso)
+                                                (G_ "Market ticker cache up to date for this period."))))
+                                       (full-msg (if last-status
+                                                     (string-append last-status " — " info-msg)
+                                                     info-msg)))
+                                  (string-append
+                                   "<div style='margin:0 0 8px 0;padding:6px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:4px;font-size:0.86em;'>"
+                                   "<a href='" fetch-url "' style='display:inline-block;padding:3px 9px;background:#1d4ed8;color:#ffffff;text-decoration:none;border-radius:3px;font-weight:600;margin-right:10px;'>"
+                                   (gnc:html-string-sanitize (G_ "Fetch / Update Market History"))
+                                   "</a>"
+                                   "<span style='color:#334155;'>"
+                                   (gnc:html-string-sanitize full-msg)
+                                   "</span></div>\n")))))
+                      (gnc:html-document-add-object!
+                       document
+                       (gnc:make-html-text
+                        (string-append
+                         "<div class='aa-alloc-card' style='width:" width-css ";'>\n"
+                         "  <div class='aa-alloc-hdr'>\n"
+                         "    <span class='aa-alloc-title'>"
+                         (gnc:html-string-sanitize (G_ "Macro Class Historical Performance & Correlations"))
+                         "</span>\n"
+                         "  </div>\n"
+                         corr-banner-html)))
                       (if (or (not opt-res) (not (assoc-ref opt-res 'ok)))
                           (gnc:html-document-add-object!
                            document
@@ -5171,14 +5048,15 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                              "style='margin:6px 0;padding:8px 12px;background:#fff8e1;border:1px solid #ffe082;border-radius:4px;'"
                              (gnc:html-string-sanitize
                               (or (and opt-res (assoc-ref opt-res 'message))
-                                  (G_ "Insufficient data for portfolio optimization."))))))
+                                  (G_ "Insufficient data for macro class correlations."))))))
                           (let* ((notes '())
                                  (opt-names (vector->list (assoc-ref opt-res 'names)))
-                                 (strategies (vector->list (assoc-ref opt-res 'strategies)))
-                                 (cur-target (assoc-ref opt-res 'currentTarget))
-                                 (cur-actual (assoc-ref opt-res 'currentActual))
                                  (macro-stats (vector->list (assoc-ref opt-res 'macroStats)))
-                                 (corr-mat (vector->list (assoc-ref opt-res 'corrMatrix))))
+                                 (corr-mat (vector->list (assoc-ref opt-res 'corrMatrix)))
+                                 (pair-counts (and (assoc-ref opt-res 'pairCounts)
+                                                   (vector->list (assoc-ref opt-res 'pairCounts))))
+                                 (cov-est (assoc-ref opt-res 'covEstimator))
+                                 (min-ov (or (assoc-ref opt-res 'minOverlap) (assoc-ref opt-res 'numPeriods) 0)))
                             (when (> total-bf-periods 0)
                               (let ((prov-summary
                                      (string-join
@@ -5197,7 +5075,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                                                                         (format #f " (~a+CDI)" (string-join specs "/")))
                                                                                        ((pair? specs)
                                                                                         (format #f " (~a)" (string-join specs "/")))
-                                                                                       (cdi? " (CDI)" )
+                                                                                       (cdi? " (CDI)")
                                                                                        (else ""))))
                                                           '()))))
                                                (format #f "~a: ~a" mname
@@ -5213,22 +5091,13 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                 (cons (format #f (G_ "Excluded macro classes without historical returns: ~a.")
                                               (string-join excluded-macros ", "))
                                       notes)))
-                            (when (< macros-tgt-sum 99.9)
-                              (set! notes
-                                (cons (format #f (G_ "Note: included macro classes cover ~,1f% of target portfolio (~,1f% actual); weights shown are normalized to 100% of those macro classes.")
-                                              macros-tgt-sum macros-act-sum)
-                                      notes)))
-                            (when (assoc-ref opt-res 'negativeExcess)
-                              (set! notes
-                                (cons (G_ "Note: all macro classes underperformed the risk-free rate in this period; Max Sharpe reflects minimum negative excess return per unit risk.")
-                                      notes)))
-                            (when (assoc-ref opt-res 'boundsAdjusted)
-                              (set! notes
-                                (cons (G_ "Note: configured Min/Max weight bounds were infeasible for this number of macro classes and were reset to 0%–100%.")
-                                      notes)))
                             (when (assoc-ref opt-res 'usedFullPeriodFallback)
                               (set! notes
                                 (cons (G_ "Note: fewer than 3 overlapping active periods existed across all macro classes; full selected interval was used.")
+                                      notes)))
+                            (when (and (equal? cov-est "pairwise") (< min-ov 12))
+                              (set! notes
+                                (cons (G_ "Note: pairs marked (Np) or — have fewer than 12 (or fewer than 3) overlapping active periods.")
                                       notes)))
                             (when (pair? notes)
                               (gnc:html-document-add-object!
@@ -5236,155 +5105,75 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                (gnc:make-html-text
                                 (gnc:html-markup/attr
                                  "p"
-                                 "style='margin:4px 0 8px 0;padding:6px 10px;background:#fff8e1;border:1px solid #ffe082;border-radius:4px;font-size:0.88em;'"
+                                 "style='margin:4px 0 8px 0;padding:6px 10px;background:#fff8e1;border:1px solid #ffe082;border-radius:4px;font-size:0.86em;'"
                                  (gnc:html-string-sanitize (string-join (reverse notes) " "))))))
-
-                            (let ((opt-wid (symbol->string (gensym "allocopt"))))
-                              (gnc:html-document-add-object!
-                               document
-                               (make-optimization-frontier-widget
-                                opt-wid report-title width height opt-res
-                                report-id macro-specs opt-hidden-chart-macros))
-
-                              (let ((otable (gnc:make-html-table))
-                                    (all-cols (append (list cur-target cur-actual) strategies)))
-                                (gnc:html-table-set-style!
-                                 otable "table"
-                                 'attribute (list "id" (string-append opt-wid "-strat-tbl"))
-                                 'attribute (list "border" 0)
-                                 'attribute (list "cellspacing" 0)
-                                 'attribute (list "cellpadding" 4))
-                              (gnc:html-table-set-col-headers!
-                               otable
-                               (append
-                                (list (G_ "Macro Class")
-                                      (G_ "Current Target")
-                                      (G_ "Current Actual"))
-                                (map (cut assoc-ref <> 'label) strategies)))
-                              (for-each
-                               (lambda (idx mname)
-                                 (gnc:html-table-append-row!
-                                  otable
-                                  (cons mname
-                                        (map (lambda (col)
-                                               (let ((wvec (assoc-ref col 'weights)))
-                                                 (gnc:make-html-table-cell/markup
-                                                  "number-cell"
-                                                  (format #f "~,2f%" (* 100.0 (vector-ref wvec idx))))))
-                                             all-cols))))
-                               (iota (length opt-names))
-                               opt-names)
-                              (gnc:html-table-append-row/markup!
-                               otable "grand-total"
-                               (cons (gnc:make-html-table-cell/markup "total-label-cell" (G_ "Total"))
-                                     (map (lambda (_)
-                                            (gnc:make-html-table-cell/markup "total-number-cell" "100.00%"))
-                                          all-cols)))
-                              (for-each
-                               (lambda (row-spec)
-                                 (let ((row-lbl (car row-spec))
-                                       (field (cadr row-spec))
-                                       (fmt-fn (caddr row-spec)))
-                                   (gnc:html-table-append-row!
-                                    otable
-                                    (cons (gnc:make-html-table-cell/markup "total-label-cell" row-lbl)
-                                          (map (lambda (col)
-                                                 (gnc:make-html-table-cell/markup
-                                                  "number-cell"
-                                                  (fmt-fn (assoc-ref col field))))
-                                               all-cols)))))
-                               (list
-                                (list (G_ "Expected Return (% p.a.)") 'annReturn
-                                      (lambda (v) (format #f "~,2f%" (* 100.0 v))))
-                                (list (G_ "Volatility (% p.a.)") 'annVol
-                                      (lambda (v) (format #f "~,2f%" (* 100.0 v))))
-                                (list (G_ "Sharpe Ratio (vs CDI)") 'sharpe
-                                      (lambda (v) (format #f "~,2f" v)))
-                                (list (G_ "Diversification Ratio") 'divRatio
-                                      (lambda (v) (format #f "~,2f" v)))))
-                              (gnc:html-document-add-object! document otable)
-
+                            (let ((hdr-html
+                                   (string-append
+                                    "<th>" (gnc:html-string-sanitize (G_ "Macro Class")) "</th>"
+                                    "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Return (% p.a.)")) "</th>"
+                                    "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Volatility (% p.a.)")) "</th>"
+                                    "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Periods")) "</th>"
+                                    (string-concatenate
+                                     (map (lambda (n)
+                                            (string-append "<th class='aa-num'>"
+                                                           (gnc:html-string-sanitize (format #f (G_ "Corr: ~a") n))
+                                                           "</th>"))
+                                          opt-names))))
+                                  (rows-corr-html
+                                   (string-concatenate
+                                    (map (lambda (ms crow ri)
+                                           (let ((rname (assoc-ref ms 'name))
+                                                 (r-act (or (assoc-ref ms 'activePeriods) 0)))
+                                             (string-append
+                                              "<tr>"
+                                              "<td><strong>" (gnc:html-string-sanitize rname) "</strong></td>"
+                                              "<td class='aa-num'>" (format #f "~,2f%" (* 100.0 (assoc-ref ms 'annReturn))) "</td>"
+                                              "<td class='aa-num'>" (format #f "~,2f%" (* 100.0 (assoc-ref ms 'annVol))) "</td>"
+                                              "<td class='aa-num'>" (number->string r-act) "</td>"
+                                              (string-concatenate
+                                               (map (lambda (cval ci)
+                                                      (let* ((cname (list-ref opt-names ci))
+                                                             (cnt (if pair-counts
+                                                                      (vector-ref (list-ref pair-counts ri) ci)
+                                                                      (or (assoc-ref opt-res 'numPeriods) 0))))
+                                                        (if (not (number? cval))
+                                                            (let ((tip (gnc:html-string-sanitize
+                                                                        (format #f (G_ "~a vs ~a: insufficient overlap (~a overlapping periods)")
+                                                                                rname cname cnt))))
+                                                              (format #f "<td class='aa-num' style='background:#f8fafc;color:#94a3b8;' title='~a'>—</td>"
+                                                                      tip))
+                                                            (let* ((bg (cond
+                                                                        ((= ri ci) "#f1f5f9")
+                                                                        ((<= cval 0.20) "#dcfce7")
+                                                                        ((>= cval 0.85) "#fee2e2")
+                                                                        ((>= cval 0.70) "#fef3c7")
+                                                                        (else "#ffffff")))
+                                                                   (tip (gnc:html-string-sanitize
+                                                                         (format #f (G_ "~a vs ~a: r = ~,2f (~a overlapping periods)")
+                                                                                 rname cname cval cnt)))
+                                                                   (badge (if (and (not (= ri ci)) (number? cnt) (< cnt 12))
+                                                                              (format #f " <span style='font-size:0.78em;color:#64748b;'>(~ap)</span>" cnt)
+                                                                              "")))
+                                                              (format #f "<td class='aa-num' style='background:~a;' title='~a'>~,2f~a</td>"
+                                                                      bg tip cval badge)))))
+                                                    (vector->list crow)
+                                                    (iota (vector-length crow))))
+                                              "</tr>\n")))
+                                         macro-stats
+                                         corr-mat
+                                         (iota (length macro-stats))))))
                               (gnc:html-document-add-object!
                                document
                                (gnc:make-html-text
-                                (gnc:html-markup "h4" (G_ "Risk Contribution (% of Portfolio Variance)"))))
-                              (let ((rtable (gnc:make-html-table)))
-                                (gnc:html-table-set-style!
-                                 rtable "table"
-                                 'attribute (list "id" (string-append opt-wid "-risk-tbl"))
-                                 'attribute (list "border" 0)
-                                 'attribute (list "cellspacing" 0)
-                                 'attribute (list "cellpadding" 4))
-                                (gnc:html-table-set-col-headers!
-                                 rtable
-                                 (append
-                                  (list (G_ "Macro Class")
-                                        (G_ "Current Target")
-                                        (G_ "Current Actual"))
-                                  (map (cut assoc-ref <> 'label) strategies)))
-                                (for-each
-                                 (lambda (idx mname)
-                                   (gnc:html-table-append-row!
-                                    rtable
-                                    (cons mname
-                                          (map (lambda (col)
-                                                 (let ((rcvec (assoc-ref col 'riskContrib)))
-                                                   (gnc:make-html-table-cell/markup
-                                                    "number-cell"
-                                                    (format #f "~,2f%" (* 100.0 (vector-ref rcvec idx))))))
-                                               all-cols))))
-                                 (iota (length opt-names))
-                                 opt-names)
-                                (gnc:html-table-append-row/markup!
-                                 rtable "grand-total"
-                                 (cons (gnc:make-html-table-cell/markup "total-label-cell" (G_ "Total"))
-                                       (map (lambda (_)
-                                              (gnc:make-html-table-cell/markup "total-number-cell" "100.00%"))
-                                            all-cols)))
-                                (gnc:html-document-add-object! document rtable))))
-
-                            (gnc:html-document-add-object!
-                             document
-                             (gnc:make-html-text
-                              (gnc:html-markup "h4" (G_ "Macro Class Historical Performance &amp; Correlations"))))
-                            (let ((ctable (gnc:make-html-table)))
-                              (gnc:html-table-set-style!
-                               ctable "table"
-                               'attribute (list "border" 0)
-                               'attribute (list "cellspacing" 0)
-                               'attribute (list "cellpadding" 4))
-                              (gnc:html-table-set-col-headers!
-                               ctable
-                               (append
-                                (list (G_ "Macro Class")
-                                      (G_ "Return (% p.a.)")
-                                      (G_ "Volatility (% p.a.)")
-                                      (G_ "Sharpe (vs CDI)"))
-                                (map (lambda (n) (format #f (G_ "Corr: ~a") n)) opt-names)))
-                              (for-each
-                               (lambda (ms crow)
-                                 (gnc:html-table-append-row!
-                                  ctable
-                                  (append
-                                   (list
-                                    (assoc-ref ms 'name)
-                                    (gnc:make-html-table-cell/markup
-                                     "number-cell"
-                                     (format #f "~,2f%" (* 100.0 (assoc-ref ms 'annReturn))))
-                                    (gnc:make-html-table-cell/markup
-                                     "number-cell"
-                                     (format #f "~,2f%" (* 100.0 (assoc-ref ms 'annVol))))
-                                    (gnc:make-html-table-cell/markup
-                                     "number-cell"
-                                     (format #f "~,2f" (assoc-ref ms 'sharpe))))
-                                   (map (lambda (cval)
-                                          (gnc:make-html-table-cell/markup
-                                           "number-cell"
-                                           (format #f "~,2f" cval)))
-                                        (vector->list crow)))))
-                               macro-stats
-                               corr-mat)
-                              (gnc:html-document-add-object! document ctable))))))
+                                (string-append
+                                 "  <div style='overflow-x:auto;'>\n"
+                                 "    <table class='aa-corr-tbl' id='aa-corr-tbl'>\n"
+                                 "      <thead><tr>" hdr-html "</tr></thead>\n"
+                                 "      <tbody>\n" rows-corr-html "      </tbody>\n"
+                                 "    </table>\n"
+                                 "  </div>\n"))))))
+                      (gnc:html-document-add-object!
+                       document (gnc:make-html-text "</div>\n"))))
 
                   ;; 4. CSV export
                   (when (eq? export-type 'csv)
@@ -5449,135 +5238,35 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                          0.0
                                          0.0
                                          0.0))))))
-                           (contrib-csv-rows
-                            (if (or (not contrib-ctx) (<= contrib-cash 1e-6))
-                                '()
-                                (let* ((alloc (assoc-ref contrib-ctx 'alloc))
-                                       (c-names (vector->list (assoc-ref contrib-ctx 'names)))
-                                       (c-actuals (assoc-ref contrib-ctx 'actuals))
-                                       (c-subs (assoc-ref contrib-ctx 'subAccounts))
-                                       (c-cur-w (assoc-ref alloc 'curWeights))
-                                       (c-tgt-w (assoc-ref alloc 'targetWeights))
-                                       (c-amts (assoc-ref alloc 'amounts))
-                                       (c-pct-c (assoc-ref alloc 'pctOfCash))
-                                       (c-new-v (assoc-ref alloc 'newValues))
-                                       (c-new-w (assoc-ref alloc 'newWeights))
-                                       (c-tot-b (assoc-ref alloc 'totalBefore))
-                                       (c-tot-a (assoc-ref alloc 'totalAfter))
-                                       (c-cash (assoc-ref alloc 'cash))
-                                       (c-strat (assoc-ref alloc 'strategy)))
-                                  (append
-                                   (if (null? alloc-csv-rows) '() (list '()))
-                                   (list
-                                    (list (format #f (G_ "Macro Class Contribution Plan (~a)") c-strat)
-                                          (G_ "Current Value")
-                                          (G_ "Current (%)")
-                                          (G_ "Target (%)")
-                                          (G_ "Contribution")
-                                          (G_ "% of Cash")
-                                          (G_ "New Value")
-                                          (G_ "New (%)")
-                                          (G_ "Remaining Diff (% pts)")
-                                          (G_ "Remaining Diff vs Target (%)")))
-                                   (append-map
-                                    (lambda (idx cname)
-                                      (let* ((tw (* 100.0 (vector-ref c-tgt-w idx)))
-                                             (nw (* 100.0 (vector-ref c-new-w idx)))
-                                             (rem-pp (- nw tw))
-                                             (rem-rel (if (> tw 1e-6) (* 100.0 (/ rem-pp tw)) 0.0))
-                                             (macro-line
-                                              (list cname
-                                                    (vector-ref c-actuals idx)
-                                                    (* 100.0 (vector-ref c-cur-w idx))
-                                                    tw
-                                                    (vector-ref c-amts idx)
-                                                    (* 100.0 (vector-ref c-pct-c idx))
-                                                    (vector-ref c-new-v idx)
-                                                    nw
-                                                    rem-pp
-                                                    rem-rel))
-                                             (sub-lines
-                                              (map
-                                               (lambda (sub)
-                                                 (let ((samt (assoc-ref sub 'amount)))
-                                                   (list (string-append "  -> " (assoc-ref sub 'fullName))
-                                                         (assoc-ref sub 'actualVal)
-                                                         ""
-                                                         (* 100.0 (assoc-ref sub 'normWeight))
-                                                         samt
-                                                         (if (> c-cash 1e-9) (* 100.0 (/ samt c-cash)) 0.0)
-                                                         (assoc-ref sub 'newVal)
-                                                         "" "" "")))
-                                               (vector->list (vector-ref c-subs idx)))))
-                                        (cons macro-line sub-lines)))
-                                    (iota (length c-names))
-                                    c-names)
-                                   (list
-                                    (list (G_ "Total")
-                                          c-tot-b
-                                          100.0
-                                          100.0
-                                          c-cash
-                                          100.0
-                                          c-tot-a
-                                          100.0
-                                          0.0
-                                          0.0))))))
-                           (opt-csv-rows
+                           (corr-csv-rows
                             (if (or (not opt-res) (not (assoc-ref opt-res 'ok)))
                                 '()
                                 (let* ((opt-names (vector->list (assoc-ref opt-res 'names)))
-                                       (strategies (vector->list (assoc-ref opt-res 'strategies)))
-                                       (cur-target (assoc-ref opt-res 'currentTarget))
-                                       (cur-actual (assoc-ref opt-res 'currentActual))
-                                       (all-cols (append (list cur-target cur-actual) strategies)))
+                                       (macro-stats (vector->list (assoc-ref opt-res 'macroStats)))
+                                       (corr-mat (vector->list (assoc-ref opt-res 'corrMatrix))))
                                   (append
                                    (if (null? alloc-csv-rows) '() (list '()))
                                    (list
                                     (append
-                                     (list (G_ "Macro Class Optimization")
-                                           (G_ "Current Target (%)")
-                                           (G_ "Current Actual (%)"))
-                                     (map (lambda (s)
-                                            (string-append (assoc-ref s 'label) " (%)"))
-                                          strategies)))
-                                   (map (lambda (idx mname)
-                                          (cons mname
-                                                (map (lambda (col)
-                                                       (* 100.0 (vector-ref (assoc-ref col 'weights) idx)))
-                                                     all-cols)))
-                                        (iota (length opt-names))
-                                        opt-names)
-                                   (list
-                                    (cons (G_ "Expected Return (% p.a.)")
-                                          (map (lambda (col) (* 100.0 (assoc-ref col 'annReturn))) all-cols))
-                                    (cons (G_ "Volatility (% p.a.)")
-                                          (map (lambda (col) (* 100.0 (assoc-ref col 'annVol))) all-cols))
-                                    (cons (G_ "Sharpe Ratio (vs CDI)")
-                                          (map (lambda (col) (assoc-ref col 'sharpe)) all-cols))
-                                    (cons (G_ "Diversification Ratio")
-                                          (map (lambda (col) (assoc-ref col 'divRatio)) all-cols))
-                                    '()
-                                    (append
-                                     (list (G_ "Risk Contribution (% of Variance)")
-                                           (G_ "Current Target (%)")
-                                           (G_ "Current Actual (%)"))
-                                     (map (lambda (s)
-                                            (string-append (assoc-ref s 'label) " (%)"))
-                                          strategies)))
-                                   (map (lambda (idx mname)
-                                          (cons mname
-                                                (map (lambda (col)
-                                                       (* 100.0 (vector-ref (assoc-ref col 'riskContrib) idx)))
-                                                     all-cols)))
-                                        (iota (length opt-names))
-                                        opt-names)
-                                   (list
-                                    (cons (G_ "Total")
-                                          (map (lambda (_) 100.0) all-cols))))))))
+                                     (list (G_ "Macro Class")
+                                           (G_ "Return (% p.a.)")
+                                           (G_ "Volatility (% p.a.)")
+                                           (G_ "Periods"))
+                                     (map (lambda (n) (format #f (G_ "Corr: ~a") n))
+                                          opt-names)))
+                                   (map (lambda (ms crow)
+                                          (append
+                                           (list (assoc-ref ms 'name)
+                                                 (* 100.0 (assoc-ref ms 'annReturn))
+                                                 (* 100.0 (assoc-ref ms 'annVol))
+                                                 (or (assoc-ref ms 'activePeriods) 0))
+                                           (map (lambda (cval) (if (number? cval) cval ""))
+                                                (vector->list crow))))
+                                        macro-stats
+                                        corr-mat))))))
                       (gnc:html-document-set-export-string
                        document
-                       (gnc:lists->csv (append alloc-csv-rows contrib-csv-rows opt-csv-rows)))))))))))))))))))))
+                       (gnc:lists->csv (append alloc-csv-rows corr-csv-rows)))))))))))))))))))))
 
     (unless (gnc:html-document-export-string document)
       (gnc:html-document-set-export-error document (G_ "No exportable data")))
