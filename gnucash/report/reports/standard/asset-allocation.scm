@@ -52,12 +52,15 @@
 (define optname-contribution-min-order (N_ "Contribution Minimum Order"))
 (define optname-band-abs-pp (N_ "Rebalance Band (% pts)"))
 (define optname-band-rel-pct (N_ "Rebalance Band (% of Target)"))
+(define optname-sim-contrib-cash (N_ "Next Contribution Cash"))
 
 (define pagename-macro-classes (N_ "Macro Classes"))
 (define optname-macro-classes (N_ "Macro Classes"))
 
 (define pagename-correlations (N_ "Correlations"))
 (define optname-show-correlations (N_ "Show correlations table"))
+(define optname-show-lookthrough (N_ "Show Brazil look-through exposure"))
+(define optname-show-risk-contrib (N_ "Show risk contribution (Target vs Actual)"))
 (define optname-opt-cov-estimator (N_ "Covariance estimator"))
 (define optname-opt-history-lookback (N_ "History Lookback"))
 (define optname-opt-proxy-brl-cdi (N_ "Proxy BRL cash/fixed accounts with CDI"))
@@ -149,6 +152,11 @@
       "f" (N_ "Relative tolerance band (+/- % of target weight) before flagging out-of-band drift. Set 0 to disable.")
       25.0 0.0 100.0 1.0)
 
+    (gnc-register-number-range-option options
+      pagename-allocation optname-sim-contrib-cash
+      "g" (N_ "Optional cash amount to simulate allocating across your custom target without selling.")
+      0.0 0.0 1000000000.0 100.0)
+
     ;; Macro Classes tab
     (gnc-register-macro-classes-option options
       pagename-macro-classes optname-macro-classes
@@ -208,8 +216,16 @@
       "d" (N_ "Display the macro class & account allocation table?") #t)
 
     (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-lookthrough
+      "d1" (N_ "Display effective Brazil look-through exposure (Currency, Indexer, Jurisdiction) comparing Actual vs. Target.") #t)
+
+    (gnc-register-simple-boolean-option options
+      gnc:pagename-display optname-show-risk-contrib
+      "d2" (N_ "Display variance/volatility risk contribution and Diversification Ratio comparing Actual vs. Target (no Sharpe).") #t)
+
+    (gnc-register-simple-boolean-option options
       gnc:pagename-display optname-show-correlations
-      "d0" (N_ "Compute and display historical performance & correlation matrix across macro classes.") #t)
+      "d3" (N_ "Compute and display historical performance & correlation matrix across macro classes.") #t)
 
     (gnc:options-add-plot-size!
      options gnc:pagename-display
@@ -1067,10 +1083,11 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
    "  }\n"
    "}\n"))
 
-(define (make-macro-allocation-tree-table-widget wid report-title end-date report-currency
-                                                 width total-end-val total-allocation
-                                                 macro-tree-data band-abs-pp band-rel-pct
-                                                 report-id opt-res alloc-target-source)
+(define* (make-macro-allocation-tree-table-widget wid report-title end-date report-currency
+                                                  width total-end-val total-allocation
+                                                  macro-tree-data band-abs-pp band-rel-pct
+                                                  report-id opt-res alloc-target-source
+                                                  #:optional (sim-leaves '()) (sim-cash 0.0))
   (let* ((width-css
           (case (car width)
             ((percent) (format #f "~a%" (cdr width)))
@@ -1214,6 +1231,9 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
           `((reportId . ,(if (integer? report-id) report-id #f))
             (optionSection . ,pagename-allocation)
             (targetSourceOptionName . ,optname-alloc-target-source)
+            (simCashOptionName . ,optname-sim-contrib-cash)
+            (initialSimCash . ,(max 0.0 (exact->inexact (or sim-cash 0.0))))
+            (simLeaves . ,(list->vector (or sim-leaves '())))
             (currencyIso . ,cur-iso)
             (currencySymbol . ,cur-sym)
             (totalEndVal . ,total-end-val)
@@ -1797,6 +1817,139 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                "")
            "refreshBands();\n"
            "syncVisibility();\n"
+           "function simAllocWaterfillRel(v, t, cash) {\n"
+           "  var n = v.length, out = [], elig = [], i;\n"
+           "  for (i = 0; i < n; i++) { out.push(0.0); if (t[i] > 1e-6) elig.push(i); }\n"
+           "  if (!elig.length || cash <= 1e-6) return out;\n"
+           "  var tSum = 0.0; for (i = 0; i < elig.length; i++) tSum += t[elig[i]];\n"
+           "  if (tSum <= 1e-9) return out;\n"
+           "  var tn = []; for (i = 0; i < n; i++) tn.push(t[i] > 1e-6 ? t[i] / tSum : 0.0);\n"
+           "  var lo = 0.0, hi = 0.0;\n"
+           "  for (i = 0; i < elig.length; i++) {\n"
+           "    var idx = elig[i], r = v[idx] / tn[idx];\n"
+           "    if (i === 0 || r < lo) lo = r;\n"
+           "    var h = (v[idx] + cash) / tn[idx]; if (h > hi) hi = h;\n"
+           "  }\n"
+           "  for (var it = 0; it < 64; it++) {\n"
+           "    var mid = 0.5 * (lo + hi), s = 0.0;\n"
+           "    for (i = 0; i < elig.length; i++) { var k = elig[i], d = mid * tn[k] - v[k]; if (d > 0.0) s += d; }\n"
+           "    if (s < cash) lo = mid; else hi = mid;\n"
+           "  }\n"
+           "  var lam = 0.5 * (lo + hi), used = 0.0;\n"
+           "  for (i = 0; i < elig.length; i++) { var k2 = elig[i], d2 = Math.max(0.0, lam * tn[k2] - v[k2]); out[k2] = d2; used += d2; }\n"
+           "  if (used > 1e-9) { var sc = cash / used; for (i = 0; i < elig.length; i++) out[elig[i]] *= sc; }\n"
+           "  return out;\n"
+           "}\n"
+           "function simAllocWaterfillL2(v, t, cash) {\n"
+           "  var n = v.length, out = [], elig = [], i, totV = 0.0;\n"
+           "  for (i = 0; i < n; i++) { out.push(0.0); totV += v[i]; if (t[i] > 1e-6) elig.push(i); }\n"
+           "  if (!elig.length || cash <= 1e-6) return out;\n"
+           "  var tSum = 0.0; for (i = 0; i < elig.length; i++) tSum += t[elig[i]];\n"
+           "  if (tSum <= 1e-9) return out;\n"
+           "  var vAfter = totV + cash, tgt = [];\n"
+           "  for (i = 0; i < n; i++) tgt.push(t[i] > 1e-6 ? (t[i] / tSum) * vAfter : 0.0);\n"
+           "  var lo = -vAfter, hi = vAfter;\n"
+           "  for (var it = 0; it < 64; it++) {\n"
+           "    var mid = 0.5 * (lo + hi), s = 0.0;\n"
+           "    for (i = 0; i < elig.length; i++) { var k = elig[i], d = Math.max(0.0, tgt[k] - mid - v[k]); s += d; }\n"
+           "    if (s > cash) lo = mid; else hi = mid;\n"
+           "  }\n"
+           "  var lam = 0.5 * (lo + hi), used = 0.0;\n"
+           "  for (i = 0; i < elig.length; i++) { var k2 = elig[i], d2 = Math.max(0.0, tgt[k2] - lam - v[k2]); out[k2] = d2; used += d2; }\n"
+           "  if (used > 1e-9) { var sc = cash / used; for (i = 0; i < elig.length; i++) out[elig[i]] *= sc; }\n"
+           "  return out;\n"
+           "}\n"
+           "function simAllocProportional(v, t, cash) {\n"
+           "  var n = v.length, out = [], defs = [], totV = 0.0, tSum = 0.0, i;\n"
+           "  for (i = 0; i < n; i++) { out.push(0.0); defs.push(0.0); totV += v[i]; if (t[i] > 1e-6) tSum += t[i]; }\n"
+           "  if (tSum <= 1e-9 || cash <= 1e-6) return out;\n"
+           "  var vAfter = totV + cash, dSum = 0.0;\n"
+           "  for (i = 0; i < n; i++) {\n"
+           "    if (t[i] > 1e-6) { var d = Math.max(0.0, (t[i] / tSum) * vAfter - v[i]); defs[i] = d; dSum += d; }\n"
+           "  }\n"
+           "  if (dSum > 1e-9) {\n"
+           "    for (i = 0; i < n; i++) out[i] = cash * (defs[i] / dSum);\n"
+           "  } else {\n"
+           "    for (i = 0; i < n; i++) if (t[i] > 1e-6) out[i] = cash * (t[i] / tSum);\n"
+           "  }\n"
+           "  return out;\n"
+           "}\n"
+           "function renderSim() {\n"
+           "  var cashEl = document.getElementById('" wid "-sim-cash');\n"
+           "  var stratEl = document.getElementById('" wid "-sim-strat');\n"
+           "  var panel = document.getElementById('" wid "-sim-panel');\n"
+           "  var tbodySim = document.getElementById('" wid "-sim-tbody');\n"
+           "  var sumEl = document.getElementById('" wid "-sim-summary');\n"
+           "  if (!panel || !tbodySim) return;\n"
+           "  var cash = cashEl ? Math.max(0.0, parseFloat((cashEl.value || '0').replace(',', '.')) || 0.0) : 0.0;\n"
+           "  var leaves = D.simLeaves || [];\n"
+           "  if (cash <= 1e-6 || !leaves.length) { panel.style.display = 'none'; tbodySim.innerHTML = ''; return; }\n"
+           "  panel.style.display = '';\n"
+           "  var strat = stratEl ? stratEl.value : 'waterfill-relative';\n"
+           "  var v = [], t = [], vTot = 0.0, tTot = 0.0, i;\n"
+           "  for (i = 0; i < leaves.length; i++) {\n"
+           "    var lv = Math.max(0.0, Number(leaves[i].actualVal) || 0.0);\n"
+           "    var lt = Math.max(0.0, Number(leaves[i].targetPct) || 0.0);\n"
+           "    v.push(lv); t.push(lt); vTot += lv; tTot += lt;\n"
+           "  }\n"
+           "  var amts = strat === 'proportional' ? simAllocProportional(v, t, cash) : (strat === 'waterfill-l2' ? simAllocWaterfillL2(v, t, cash) : simAllocWaterfillRel(v, t, cash));\n"
+           "  var vAfter = vTot + cash, driftBef = 0.0, driftAft = 0.0;\n"
+           "  for (i = 0; i < leaves.length; i++) {\n"
+           "    var tw = tTot > 1e-9 ? (100.0 * t[i] / tTot) : 0.0;\n"
+           "    var w0 = vTot > 1e-9 ? (100.0 * v[i] / vTot) : 0.0;\n"
+           "    var w1 = vAfter > 1e-9 ? (100.0 * (v[i] + amts[i]) / vAfter) : 0.0;\n"
+           "    if (Math.abs(w0 - tw) > driftBef) driftBef = Math.abs(w0 - tw);\n"
+           "    if (Math.abs(w1 - tw) > driftAft) driftAft = Math.abs(w1 - tw);\n"
+           "  }\n"
+           "  if (sumEl) {\n"
+           "    sumEl.textContent = 'New Total: ' + fmtCur(vAfter) + '  |  Max Drift: ' + driftBef.toFixed(2) + ' pp -> ' + driftAft.toFixed(2) + ' pp  |  No sells';\n"
+           "  }\n"
+           "  var order = [];\n"
+           "  for (i = 0; i < leaves.length; i++) if (amts[i] > 0.005) order.push(i);\n"
+           "  order.sort(function(a, b) { return amts[b] - amts[a]; });\n"
+           "  tbodySim.innerHTML = '';\n"
+           "  for (var oi = 0; oi < order.length; oi++) {\n"
+           "    var idx = order[oi], lf = leaves[idx], amt = amts[idx];\n"
+           "    var tw2 = tTot > 1e-9 ? (100.0 * t[idx] / tTot) : 0.0;\n"
+           "    var w02 = vTot > 1e-9 ? (100.0 * v[idx] / vTot) : 0.0;\n"
+           "    var w12 = vAfter > 1e-9 ? (100.0 * (v[idx] + amt) / vAfter) : 0.0;\n"
+           "    var tr = document.createElement('tr'); tr.className = 'aa-sim-macro';\n"
+           "    var td0 = document.createElement('td'); td0.textContent = lf.parent ? (lf.parent + ' > ' + lf.name) : lf.name;\n"
+           "    var td1 = document.createElement('td'); td1.className = 'aa-num'; td1.textContent = fmtCur(amt);\n"
+           "    var td2 = document.createElement('td'); td2.className = 'aa-num'; td2.textContent = (100.0 * amt / cash).toFixed(1) + '%';\n"
+           "    var td3 = document.createElement('td'); td3.className = 'aa-num'; td3.textContent = w02.toFixed(2) + '% -> ' + w12.toFixed(2) + '%  (target ' + tw2.toFixed(2) + '%)';\n"
+           "    tr.appendChild(td0); tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3);\n"
+           "    tbodySim.appendChild(tr);\n"
+           "    var subs = lf.subs || [];\n"
+           "    if (subs.length) {\n"
+           "      var sv = [], st = [];\n"
+           "      for (var si = 0; si < subs.length; si++) { sv.push(Math.max(0.0, Number(subs[si].actualVal) || 0.0)); st.push(Math.max(0.0, Number(subs[si].targetPct) || 0.0)); }\n"
+           "      var samts = simAllocWaterfillRel(sv, st, amt);\n"
+           "      for (var si2 = 0; si2 < subs.length; si2++) {\n"
+           "        if (samts[si2] <= 0.005) continue;\n"
+           "        var str = document.createElement('tr'); str.className = 'aa-sim-sub';\n"
+           "        var std0 = document.createElement('td'); std0.textContent = '\\u21b3 ' + subs[si2].name;\n"
+           "        var std1 = document.createElement('td'); std1.className = 'aa-num'; std1.textContent = fmtCur(samts[si2]);\n"
+           "        var std2 = document.createElement('td'); std2.className = 'aa-num'; std2.textContent = (100.0 * samts[si2] / cash).toFixed(1) + '%';\n"
+           "        var std3 = document.createElement('td'); std3.className = 'aa-num'; std3.textContent = fmtCur(sv[si2]) + ' -> ' + fmtCur(sv[si2] + samts[si2]);\n"
+           "        str.appendChild(std0); str.appendChild(std1); str.appendChild(std2); str.appendChild(std3);\n"
+           "        tbodySim.appendChild(str);\n"
+           "      }\n"
+           "    }\n"
+           "  }\n"
+           "}\n"
+           "var simCashEl = document.getElementById('" wid "-sim-cash');\n"
+           "var simStratEl = document.getElementById('" wid "-sim-strat');\n"
+           "if (simCashEl) {\n"
+           "  simCashEl.oninput = renderSim;\n"
+           "  simCashEl.onchange = function() {\n"
+           "    renderSim();\n"
+           "    var val = Math.max(0.0, parseFloat((this.value || '0').replace(',', '.')) || 0.0);\n"
+           "    if (D.simCashOptionName) syncReportOptions(reportId, [{ section: OPT_SEC, name: D.simCashOptionName, value: val }]);\n"
+           "  };\n"
+           "}\n"
+           "if (simStratEl) simStratEl.onchange = renderSim;\n"
+           "renderSim();\n"
            "})();\n")))
     (gnc:make-html-text
      (string-append
@@ -1843,6 +1996,31 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
       ".aa-badge-flex { background:#f1f5f9; color:#475569; border:1px solid #cbd5e1; }\n"
       ".aa-pos { color:#15803d; }\n"
       ".aa-neg { color:#b91c1c; }\n"
+      ".aa-sim-input { width:84px; padding:2px 5px; border:1px solid #cbd5e1; border-radius:3px; text-align:right; }\n"
+      ".aa-sim-panel { margin-top:10px; padding:10px 12px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:5px; }\n"
+      ".aa-sim-hdr { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }\n"
+      ".aa-sim-title { font-weight:600; font-size:0.92em; color:#0f172a; }\n"
+      ".aa-sim-summary { font-size:0.82em; color:#334155; margin-bottom:6px; }\n"
+      ".aa-sim-tbl { width:100%; border-collapse:collapse; font-size:0.85em; background:#ffffff; border:1px solid #e2e8f0; }\n"
+      ".aa-sim-tbl th { background:#f1f5f9; color:#334155; text-align:left; padding:5px 8px; border-bottom:1px solid #cbd5e1; }\n"
+      ".aa-sim-tbl td { padding:4px 8px; border-bottom:1px solid #f1f5f9; }\n"
+      ".aa-sim-tbl th.aa-num, .aa-sim-tbl td.aa-num { text-align:right; white-space:nowrap; }\n"
+      ".aa-sim-macro td { font-weight:600; background:#f8fafc; }\n"
+      ".aa-sim-sub td:first-child { padding-left:22px; color:#475569; }\n"
+      ".aa-lt-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:14px; }\n"
+      ".aa-lt-box { background:#ffffff; border:1px solid #e2e8f0; border-radius:5px; padding:10px 12px; }\n"
+      ".aa-lt-box-title { font-size:0.82em; font-weight:700; color:#334155; text-transform:uppercase; margin-bottom:8px; letter-spacing:0.02em; }\n"
+      ".aa-lt-row { margin-bottom:8px; }\n"
+      ".aa-lt-row:last-child { margin-bottom:0; }\n"
+      ".aa-lt-row-hdr { display:flex; justify-content:space-between; font-size:0.83em; color:#0f172a; margin-bottom:3px; gap:6px; }\n"
+      ".aa-lt-bar { position:relative; height:8px; background:#e2e8f0; border-radius:4px; overflow:visible; }\n"
+      ".aa-lt-fill { position:absolute; left:0; top:0; height:8px; border-radius:4px; }\n"
+      ".aa-lt-tgt { position:absolute; top:-2px; width:2px; height:12px; background:#0f172a; margin-left:-1px; border-radius:1px; }\n"
+      ".aa-lt-foot { margin-top:10px; font-size:0.83em; color:#334155; background:#f8fafc; border:1px solid #e2e8f0; border-radius:4px; padding:6px 10px; }\n"
+      ".aa-rc-kpis { display:flex; flex-wrap:wrap; gap:10px; margin-bottom:10px; }\n"
+      ".aa-rc-kpi { flex:1 1 180px; background:#ffffff; border:1px solid #e2e8f0; border-radius:5px; padding:8px 10px; }\n"
+      ".aa-rc-bar { display:inline-block; vertical-align:middle; width:56px; height:6px; background:#e2e8f0; border-radius:3px; margin-right:6px; overflow:hidden; }\n"
+      ".aa-rc-bar > span { display:block; height:6px; border-radius:3px; }\n"
       "</style>\n"
       "<div class='aa-kpi-grid' id='" wid "-kpis' style='width:" width-css ";'>\n"
       "  <div class='aa-kpi-card'><div class='aa-kpi-lbl'>" (gnc:html-string-sanitize (G_ "Total Portfolio")) "</div>"
@@ -1866,6 +2044,10 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
       " <input type='number' class='aa-band-input' id='" wid "-band-abs' min='0' max='50' step='0.5' value='" (format #f "~,1f" band-abs-pp) "' /></label>\n"
       "      <label class='aa-band-lbl'>" (gnc:html-string-sanitize (G_ "±% target"))
       " <input type='number' class='aa-band-input' id='" wid "-band-rel' min='0' max='100' step='1' value='" (format #f "~,1f" band-rel-pct) "' /></label>\n"
+      "      <label class='aa-band-lbl'>" (gnc:html-string-sanitize (G_ "Next Contribution"))
+      " <input type='number' class='aa-sim-input' id='" wid "-sim-cash' min='0' step='100' value='"
+      (if (> (exact->inexact (or sim-cash 0.0)) 1e-6) (format #f "~,2f" (exact->inexact sim-cash)) "0")
+      "' /></label>\n"
       "      <button type='button' id='" wid "-oob-btn'>" (gnc:html-string-sanitize (format #f (G_ "Out of Band (~a)") oob-macro-count)) "</button>\n"
       "      <button type='button' id='" wid "-expand'>" (gnc:html-string-sanitize (G_ "Expand All")) "</button>\n"
       "      <button type='button' id='" wid "-collapse'>" (gnc:html-string-sanitize (G_ "Collapse All")) "</button>\n"
@@ -1903,13 +2085,198 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                              ((< (abs footer-diff-val) 0.004) "0.00%")
                              (else (gnc:html-string-sanitize (format-signed-pct footer-rel-diff 2)))) "</td>"
       "<td class='aa-num'><span class='aa-band aa-band-ok'>" (gnc:html-string-sanitize (G_ "OK")) "</span></td>"
-      "</tr></tfoot>\n"
+      "      </tr></tfoot>\n"
       "    </table>\n"
+      "  </div>\n"
+      "  <div class='aa-sim-panel' id='" wid "-sim-panel' style='display:none;'>\n"
+      "    <div class='aa-sim-hdr'>\n"
+      "      <span class='aa-sim-title'>" (gnc:html-string-sanitize (G_ "Next Contribution Simulator")) "</span>\n"
+      "      <select id='" wid "-sim-strat' class='aa-alloc-select'>\n"
+      "        <option value='waterfill-relative' selected='selected'>" (gnc:html-string-sanitize (G_ "Relative Drift (Recommended)")) "</option>\n"
+      "        <option value='proportional'>" (gnc:html-string-sanitize (G_ "Proportional")) "</option>\n"
+      "        <option value='waterfill-l2'>" (gnc:html-string-sanitize (G_ "Absolute pp")) "</option>\n"
+      "      </select>\n"
+      "    </div>\n"
+      "    <div class='aa-sim-summary' id='" wid "-sim-summary'></div>\n"
+      "    <div style='overflow-x:auto;'>\n"
+      "      <table class='aa-sim-tbl' id='" wid "-sim-tbl'>\n"
+      "        <thead><tr>"
+      "<th>" (gnc:html-string-sanitize (G_ "Macro Class / Account")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Contribution")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "% of Cash")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Weight (Current -> New | Target)")) "</th>"
+      "</tr></thead>\n"
+      "        <tbody id='" wid "-sim-tbody'></tbody>\n"
+      "      </table>\n"
+      "    </div>\n"
       "  </div>\n"
       "</div>\n"
       "<script type='text/javascript'>\n"
       js-script
       "</script>\n"))))
+
+(define (make-brazil-lookthrough-widget lt-data width-css has-overrides?)
+  (let* ((render-dim
+          (lambda (title items color-fn)
+            (string-append
+             "<div class='aa-lt-box'>\n"
+             "  <div class='aa-lt-box-title'>" (gnc:html-string-sanitize title) "</div>\n"
+             (string-concatenate
+              (map (lambda (it)
+                     (let* ((lbl (assoc-ref it 'label))
+                            (ap (assoc-ref it 'actualPct))
+                            (tp (assoc-ref it 'targetPct))
+                            (dp (assoc-ref it 'diffPp))
+                            (fill-w (max 0.0 (min 100.0 ap)))
+                            (tgt-x (max 0.0 (min 100.0 tp)))
+                            (col (color-fn (assoc-ref it 'key)))
+                            (dp-cls (cond ((> dp 1.0) " aa-pos")
+                                          ((< dp -1.0) " aa-neg")
+                                          (else ""))))
+                       (string-append
+                        "<div class='aa-lt-row'>\n"
+                        "  <div class='aa-lt-row-hdr'>"
+                        "<span><strong>" (gnc:html-string-sanitize lbl) "</strong></span>"
+                        "<span>" (format #f "~,1f% / ~,1f%" ap tp)
+                        " <span class='" dp-cls "'>(" (gnc:html-string-sanitize (format-signed-pct dp 1)) " pp)</span></span>"
+                        "</div>\n"
+                        "  <div class='aa-lt-bar'>"
+                        (format #f "<span class='aa-lt-fill' style='width:~,2f%;background:~a;'></span>" fill-w col)
+                        (format #f "<span class='aa-lt-tgt' style='left:~,2f%;'></span>" tgt-x)
+                        "</div>\n"
+                        "</div>\n")))
+                   items))
+             "</div>\n")))
+         (br-act (or (assoc-ref lt-data 'brazilTotalActualPct) 0.0))
+         (br-tgt (or (assoc-ref lt-data 'brazilTotalTargetPct) 0.0))
+         (off-act (or (assoc-ref lt-data 'offshoreActualPct) 0.0))
+         (off-tgt (or (assoc-ref lt-data 'offshoreTargetPct) 0.0)))
+    (gnc:make-html-text
+     (string-append
+      "<div class='aa-alloc-card' id='aa-lookthrough-card' style='width:" width-css ";'>\n"
+      "  <div class='aa-alloc-hdr'>\n"
+      "    <span class='aa-alloc-title'>"
+      (gnc:html-string-sanitize (G_ "Effective Exposure (Brazil Look-Through: Actual vs. Target)"))
+      "</span>\n"
+      "    <span class='aa-alloc-hint'>"
+      (gnc:html-string-sanitize (G_ "Bar = Actual | Black marker = Target"))
+      "</span>\n"
+      "  </div>\n"
+      "  <div class='aa-lt-grid'>\n"
+      (render-dim (G_ "Currency") (or (assoc-ref lt-data 'currency) '())
+                  (lambda (k) (case k ((brl) "#0284c7") ((usd) "#16a34a") (else "#7c3aed"))))
+      (render-dim (G_ "Indexer") (or (assoc-ref lt-data 'indexer) '())
+                  (lambda (k) (case k
+                                ((cdi) "#0d9488")
+                                ((ipca) "#2563eb")
+                                ((pre) "#6366f1")
+                                ((rv-br) "#d97706")
+                                ((rf-usd) "#16a34a")
+                                ((rv-ext) "#15803d")
+                                (else "#a16207"))))
+      (render-dim (G_ "Jurisdiction") (or (assoc-ref lt-data 'jurisdiction) '())
+                  (lambda (k) (case k
+                                ((br-local) "#0369a1")
+                                ((br-b3-fx) "#d97706")
+                                (else "#15803d"))))
+      "  </div>\n"
+      "  <div class='aa-lt-foot'>"
+      (gnc:html-string-sanitize
+       (format #f (G_ "Brazil Total (Local + B3 FX): Actual ~,1f% vs Target ~,1f%  |  Offshore / Self-Custody: Actual ~,1f% vs Target ~,1f%~a")
+               br-act br-tgt off-act off-tgt
+               (if has-overrides?
+                   (G_ "  |  Overrides applied from FX & Risk Scenarios")
+                   (G_ "  |  Tip: customize accounts in FX Attribution & Risk Scenarios"))))
+      "</div>\n"
+      "</div>\n"))))
+
+(define (make-risk-contribution-widget rc-data width-css)
+  (let* ((act (assoc-ref rc-data 'actual))
+         (tgt (assoc-ref rc-data 'target))
+         (rows (vector->list (or (assoc-ref rc-data 'rows) '#())))
+         (n (length rows))
+         (psd-adj? (assoc-ref rc-data 'psdAdjusted))
+         (act-vol (* 100.0 (assoc-ref act 'annVol)))
+         (tgt-vol (* 100.0 (assoc-ref tgt 'annVol)))
+         (act-dr (assoc-ref act 'divRatio))
+         (tgt-dr (assoc-ref tgt 'divRatio))
+         (tgt-ben (assoc-ref tgt 'divBenefitPct))
+         (top-name (assoc-ref tgt 'topDriverName))
+         (top-rk (assoc-ref tgt 'topDriverRiskPct))
+         (top-wt (assoc-ref tgt 'topDriverWeightPct))
+         (tgt-bets (assoc-ref tgt 'effectiveBets))
+         (rows-html
+          (string-concatenate
+           (map (lambda (r)
+                  (let* ((nm (assoc-ref r 'name))
+                         (vol (* 100.0 (assoc-ref r 'annVol)))
+                         (wa (* 100.0 (assoc-ref r 'actualWeight)))
+                         (ra (* 100.0 (assoc-ref r 'actualRiskContrib)))
+                         (wt (* 100.0 (assoc-ref r 'targetWeight)))
+                         (rt (* 100.0 (assoc-ref r 'targetRiskContrib)))
+                         (rw (assoc-ref r 'riskToWeightTarget))
+                         (conc? (and (>= rw 1.5) (>= rt 20.0)))
+                         (bar-col (cond (conc? "#dc2626")
+                                        ((>= rw 1.2) "#d97706")
+                                        (else "#2563eb"))))
+                    (string-append
+                     "<tr>"
+                     "<td><strong>" (gnc:html-string-sanitize nm) "</strong></td>"
+                     "<td class='aa-num'>" (format #f "~,2f%" vol) "</td>"
+                     "<td class='aa-num'>" (format #f "~,2f%" wa) "</td>"
+                     "<td class='aa-num'>" (format #f "~,2f%" ra) "</td>"
+                     "<td class='aa-num'>" (format #f "~,2f%" wt) "</td>"
+                     "<td class='aa-num'>"
+                     (format #f "<span class='aa-rc-bar'><span style='width:~,1f%;background:~a;'></span></span>~,2f%"
+                             (max 0.0 (min 100.0 rt)) bar-col rt)
+                     "</td>"
+                     "<td class='aa-num'>"
+                     (if (> wt 0.01)
+                         (if conc?
+                             (format #f "<span class='aa-band aa-band-under'>~,2fx</span>" rw)
+                             (format #f "~,2fx" rw))
+                         "—")
+                     "</td>"
+                     "</tr>\n")))
+                rows))))
+    (gnc:make-html-text
+     (string-append
+      "<div class='aa-alloc-card' id='aa-risk-contrib-card' style='width:" width-css ";'>\n"
+      "  <div class='aa-alloc-hdr'>\n"
+      "    <span class='aa-alloc-title'>" (gnc:html-string-sanitize (G_ "Risk Contribution: Current vs. Target")) "</span>\n"
+      "    <span class='aa-alloc-hint'>"
+      (gnc:html-string-sanitize
+       (if psd-adj?
+           (G_ "Variance share by macro class (covariance regularized for pairwise overlap)")
+           (G_ "Variance share by macro class")))
+      "</span>\n"
+      "  </div>\n"
+      "  <div class='aa-rc-kpis'>\n"
+      "    <div class='aa-rc-kpi'><div class='aa-kpi-lbl'>" (gnc:html-string-sanitize (G_ "Portfolio Volatility (% p.a.)")) "</div>"
+      "<div class='aa-kpi-val'>" (format #f "~,2f% / ~,2f%" act-vol tgt-vol) "</div>"
+      "<div class='aa-kpi-sub'>" (gnc:html-string-sanitize (G_ "Actual / Target")) "</div></div>\n"
+      "    <div class='aa-rc-kpi'><div class='aa-kpi-lbl'>" (gnc:html-string-sanitize (G_ "Diversification Ratio")) "</div>"
+      "<div class='aa-kpi-val'>" (format #f "~,2fx / ~,2fx" act-dr tgt-dr) "</div>"
+      "<div class='aa-kpi-sub'>" (gnc:html-string-sanitize (format #f (G_ "Target vol reduction: ~,1f%") tgt-ben)) "</div></div>\n"
+      "    <div class='aa-rc-kpi'><div class='aa-kpi-lbl'>" (gnc:html-string-sanitize (G_ "Top Target Risk Driver")) "</div>"
+      "<div class='aa-kpi-val'>" (gnc:html-string-sanitize (format #f "~a (~,1f%)" top-name top-rk)) "</div>"
+      "<div class='aa-kpi-sub'>" (gnc:html-string-sanitize (format #f (G_ "From ~,1f% weight | Effective bets: ~,1f / ~a") top-wt tgt-bets n)) "</div></div>\n"
+      "  </div>\n"
+      "  <div style='overflow-x:auto;'>\n"
+      "    <table class='aa-corr-tbl' id='aa-risk-tbl'>\n"
+      "      <thead><tr>"
+      "<th>" (gnc:html-string-sanitize (G_ "Macro Class")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Vol (% p.a.)")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Actual Weight")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Actual Risk %")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Target Weight")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Target Risk %")) "</th>"
+      "<th class='aa-num'>" (gnc:html-string-sanitize (G_ "Risk / Weight (Target)")) "</th>"
+      "</tr></thead>\n"
+      "      <tbody>\n" rows-html "      </tbody>\n"
+      "    </table>\n"
+      "  </div>\n"
+      "</div>\n"))))
 
 (define (make-optimization-frontier-widget wid report-title width height opt-result report-id macro-specs hidden-chart-macros-str)
   (let* ((width-css
@@ -4300,7 +4667,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
       "<td class='aa-num'>" (if (> cash 1e-9) "100.0%" "0.0%") "</td>"
       "<td class='aa-num'>" (gnc:html-string-sanitize (gnc:monetary->string (float->monetary report-currency total-after))) "</td>"
       "<td class='aa-num'>100.00%</td><td class='aa-num'>0.00%</td><td class='aa-num'>0.00%</td>"
-      "</tr></tfoot>\n"
+      "      </tr></tfoot>\n"
       "    </table>\n"
       "  </div>\n"
       "</div>\n"
@@ -4640,11 +5007,14 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
          (alloc-str (get-option pagename-allocation optname-target-allocations))
          (band-abs-pp (get-option pagename-allocation optname-band-abs-pp))
          (band-rel-pct (get-option pagename-allocation optname-band-rel-pct))
+         (sim-cash (max 0.0 (exact->inexact (or (get-option pagename-allocation optname-sim-contrib-cash) 0.0))))
          (macro-classes-str (get-option pagename-macro-classes optname-macro-classes))
          (report-id (and report-obj (gnc:report-id report-obj)))
 
          (show-fullname? (get-option gnc:pagename-display optname-fullname))
          (show-table? (get-option gnc:pagename-display optname-show-table))
+         (show-lookthrough? (get-option gnc:pagename-display optname-show-lookthrough))
+         (show-risk-contrib? (get-option gnc:pagename-display optname-show-risk-contrib))
          (show-correlations? (get-option gnc:pagename-display optname-show-correlations))
          (opt-cov-estimator (get-option pagename-correlations optname-opt-cov-estimator))
          (opt-history-lookback (get-option pagename-correlations optname-opt-history-lookback))
@@ -4906,7 +5276,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                           (let ((series (hash-ref acct->val-series acct)))
                             (if series (last series) 0.0))))
                        (opt-ctx
-                        (and show-correlations?
+                        (and (or show-correlations? show-risk-contrib?)
                              (pair? opt-leaf-nodes)
                              (compute-macro-optimization-context
                               root opt-leaf-nodes dates-list
@@ -4916,6 +5286,65 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                               opt-history-lookback opt-proxy-brl-cdi?
                               interval acct-end-val acct->direct parent-group-specs)))
                        (opt-res (and opt-ctx (assoc-ref opt-ctx 'result)))
+                       (width-css (case (car width)
+                                    ((percent) (format #f "~a%" (cdr width)))
+                                    ((pixels) (format #f "~apx" (inexact->exact (round (cdr width)))))
+                                    (else "100%")))
+                       (br-prefs (and root (not (null? root)) (gnc:load-book-brazil-hedge-prefs root)))
+                       (br-ovr-str (or (and br-prefs (assoc-ref br-prefs 'factorOverrides)) ""))
+                       (has-br-overrides? (not (string-null? (string-trim-both br-ovr-str))))
+                       (sim-leaves-data
+                        (map (lambda (m)
+                               (let* ((accts (macro-universe-accts m))
+                                      (subs (filter-map
+                                             (lambda (a)
+                                               (let ((dt (hash-ref acct->direct a)))
+                                                 (and (number? dt) (> dt 1e-6)
+                                                      `((name . ,(acct->name a))
+                                                        (actualVal . ,(max 0.0 (exact->inexact (acct-end-val a))))
+                                                        (targetPct . ,(exact->inexact dt))))))
+                                             accts)))
+                                 `((name . ,(macro-name m))
+                                   (parent . ,(or (macro-parent-name m) ""))
+                                   (actualVal . ,(max 0.0 (exact->inexact (macro-actual-val m))))
+                                   (targetPct . ,(max 0.0 (exact->inexact (macro-effective m))))
+                                   (subs . ,(list->vector subs)))))
+                             opt-leaf-nodes))
+                       (lt-leaf-entries
+                        (map (lambda (m)
+                               (let* ((accts (macro-universe-accts m))
+                                      (accts-info
+                                       (map (lambda (a)
+                                              (list a
+                                                    (max 0.0 (exact->inexact (acct-end-val a)))
+                                                    (max 0.0 (exact->inexact (or (hash-ref acct->direct a) 0.0)))))
+                                            accts)))
+                                 `((name . ,(macro-name m))
+                                   (targetPct . ,(max 0.0 (exact->inexact (macro-effective m))))
+                                   (actualVal . ,(max 0.0 (exact->inexact (macro-actual-val m))))
+                                   (accounts . ,accts-info))))
+                             opt-leaf-nodes))
+                       (lookthrough-data
+                        (and (pair? lt-leaf-entries)
+                             (gnc:compute-brazil-lookthrough-actual-vs-target
+                              lt-leaf-entries report-currency br-ovr-str)))
+                       (risk-contrib-data
+                        (and opt-res (assoc-ref opt-res 'ok)
+                             (let* ((opt-names (vector->list (assoc-ref opt-res 'names)))
+                                    (mstats (vector->list (assoc-ref opt-res 'macroStats)))
+                                    (ann-vols (map (lambda (ms) (or (assoc-ref ms 'annVol) 0.0)) mstats))
+                                    (cmat (assoc-ref opt-res 'corrMatrix))
+                                    (name->node (map (lambda (m) (cons (macro-name m) m)) opt-leaf-nodes))
+                                    (act-w (map (lambda (nm)
+                                                  (let ((nd (assoc-ref name->node nm)))
+                                                    (if nd (max 0.0 (exact->inexact (macro-actual-pct nd))) 0.0)))
+                                                opt-names))
+                                    (tgt-w (map (lambda (nm)
+                                                  (let ((nd (assoc-ref name->node nm)))
+                                                    (if nd (max 0.0 (exact->inexact (macro-effective nd))) 0.0)))
+                                                opt-names)))
+                               (gnc:compute-target-vs-actual-risk-contrib
+                                opt-names ann-vols cmat act-w tgt-w))))
                        (macro-tree-data
                         (build-macro-alloc-tree-data
                          active-root-nodes acct->direct acct->eff-macro
@@ -4938,7 +5367,7 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                 (G_ "Note: ~a deleted account reference(s) in Target Allocations were ignored. Open Report Options and click OK/Apply to permanently remove stale references.")
                                 missing-count))))))
 
-                  ;; 1 & 2. KPI strip + Hierarchical Macro Class -> Component Account Allocations tree-table
+                  ;; 1 & 2. KPI strip + Hierarchical Macro Class -> Component Account Allocations tree-table + Next Contribution Simulator
                   (when (and show-table? (pair? macro-tree-data))
                     (gnc:html-document-add-object!
                      document
@@ -4947,9 +5376,22 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                       report-title (last dates-list) report-currency
                       width total-end-val total-allocation
                       macro-tree-data band-abs-pp band-rel-pct
-                      report-id #f 'configured)))
+                      report-id #f 'configured sim-leaves-data sim-cash)))
 
-                  ;; 3. Macro Class Historical Performance & Correlations
+                  ;; 3. Brazil Look-Through Effective Exposure (Actual vs. Target)
+                  (when (and show-lookthrough? lookthrough-data (not (eq? export-type 'csv)))
+                    (gnc:html-document-add-object!
+                     document
+                     (make-brazil-lookthrough-widget lookthrough-data width-css has-br-overrides?)))
+
+                  ;; 4. Risk Contribution: Current vs. Target (No Sharpe)
+                  (when (and show-risk-contrib? risk-contrib-data (assoc-ref risk-contrib-data 'ok)
+                             (not (eq? export-type 'csv)))
+                    (gnc:html-document-add-object!
+                     document
+                     (make-risk-contribution-widget risk-contrib-data width-css)))
+
+                  ;; 5. Macro Class Historical Performance & Correlations
                   (when (and show-correlations? opt-ctx (not (eq? export-type 'csv)))
                     (let* ((excluded-macros (assoc-ref opt-ctx 'excludedMacros))
                            (history-needs-fetch? (assoc-ref opt-ctx 'historyNeedsFetch))
@@ -5263,10 +5705,85 @@ risk/custody classification and saved FX & Risk preferences) to opt-res."
                                            (map (lambda (cval) (if (number? cval) cval ""))
                                                 (vector->list crow))))
                                         macro-stats
-                                        corr-mat))))))
+                                        corr-mat)))))
+                           (lt-csv-rows
+                            (if (not lookthrough-data)
+                                '()
+                                (append
+                                 (list '()
+                                       (list (G_ "Dimension") (G_ "Bucket")
+                                             (G_ "Actual (%)") (G_ "Target (%)") (G_ "Diff (% pts)")))
+                                 (append-map
+                                  (lambda (dim-pair)
+                                    (let ((dlbl (car dim-pair))
+                                          (items (cdr dim-pair)))
+                                      (map (lambda (it)
+                                             (list dlbl
+                                                   (assoc-ref it 'label)
+                                                   (assoc-ref it 'actualPct)
+                                                   (assoc-ref it 'targetPct)
+                                                   (assoc-ref it 'diffPp)))
+                                           items)))
+                                  (list (cons (G_ "Currency") (or (assoc-ref lookthrough-data 'currency) '()))
+                                        (cons (G_ "Indexer") (or (assoc-ref lookthrough-data 'indexer) '()))
+                                        (cons (G_ "Jurisdiction") (or (assoc-ref lookthrough-data 'jurisdiction) '())))))))
+                           (rc-csv-rows
+                            (if (or (not risk-contrib-data) (not (assoc-ref risk-contrib-data 'ok)))
+                                '()
+                                (append
+                                 (list '()
+                                       (list (G_ "Risk Contribution") (G_ "Vol (% p.a.)")
+                                             (G_ "Actual Weight (%)") (G_ "Actual Risk (%)")
+                                             (G_ "Target Weight (%)") (G_ "Target Risk (%)")
+                                             (G_ "Risk / Weight (Target)")))
+                                 (map (lambda (r)
+                                        (list (assoc-ref r 'name)
+                                              (* 100.0 (assoc-ref r 'annVol))
+                                              (* 100.0 (assoc-ref r 'actualWeight))
+                                              (* 100.0 (assoc-ref r 'actualRiskContrib))
+                                              (* 100.0 (assoc-ref r 'targetWeight))
+                                              (* 100.0 (assoc-ref r 'targetRiskContrib))
+                                              (assoc-ref r 'riskToWeightTarget)))
+                                      (vector->list (assoc-ref risk-contrib-data 'rows))))))
+                           (sim-csv-rows
+                            (if (or (<= sim-cash 1e-6) (null? sim-leaves-data))
+                                '()
+                                (let* ((vals (map (lambda (lf) (assoc-ref lf 'actualVal)) sim-leaves-data))
+                                       (tgts (map (lambda (lf) (assoc-ref lf 'targetPct)) sim-leaves-data))
+                                       (amts (gnc:allocate-contribution-waterfill-relative vals tgts sim-cash)))
+                                  (append
+                                   (list '()
+                                         (list (G_ "Next Contribution") (G_ "Macro Class / Account")
+                                               (G_ "Contribution") (G_ "% of Cash")))
+                                   (append-map
+                                    (lambda (lf idx)
+                                      (let ((amt (vector-ref amts idx)))
+                                        (if (<= amt 0.005)
+                                            '()
+                                            (let* ((nm (assoc-ref lf 'name))
+                                                   (subs (vector->list (assoc-ref lf 'subs)))
+                                                   (mline (list (G_ "Macro") nm amt (* 100.0 (/ amt sim-cash))))
+                                                   (slines
+                                                    (if (null? subs)
+                                                        '()
+                                                        (let ((samts (gnc:allocate-sub-accounts
+                                                                      'waterfill-relative
+                                                                      (map (lambda (s) (assoc-ref s 'actualVal)) subs)
+                                                                      (map (lambda (s) (assoc-ref s 'targetPct)) subs)
+                                                                      amt 0.0)))
+                                                          (filter-map
+                                                           (lambda (s si)
+                                                             (let ((sa (vector-ref samts si)))
+                                                               (and (> sa 0.005)
+                                                                    (list (G_ "Account")
+                                                                          (string-append "  -> " (assoc-ref s 'name))
+                                                                          sa (* 100.0 (/ sa sim-cash))))))
+                                                           subs (iota (length subs)))))))
+                                              (cons mline slines)))))
+                                    sim-leaves-data (iota (length sim-leaves-data))))))))
                       (gnc:html-document-set-export-string
                        document
-                       (gnc:lists->csv (append alloc-csv-rows corr-csv-rows)))))))))))))))))))))
+                       (gnc:lists->csv (append alloc-csv-rows sim-csv-rows lt-csv-rows rc-csv-rows corr-csv-rows)))))))))))))))))))))
 
     (unless (gnc:html-document-export-string document)
       (gnc:html-document-set-export-error document (G_ "No exportable data")))
