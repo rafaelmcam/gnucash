@@ -501,6 +501,7 @@ gnucash/report/reports/standard/new-aging.scm
 gnucash/report/reports/standard/new-owner-report.scm
 gnucash/report/reports/standard/portfolio.scm
 gnucash/report/reports/standard/price-scatter.scm
+gnucash/report/reports/standard/real-cost-of-living.scm
 gnucash/report/reports/standard/receipt.scm
 gnucash/report/reports/standard/reconcile-report.scm
 gnucash/report/reports/standard/register.scm

@@ -49,6 +49,7 @@ set (reports_standard_SCHEME
     standard/net-worth-fire.scm
     standard/portfolio.scm
     standard/price-scatter.scm
+    standard/real-cost-of-living.scm
     standard/reconcile-report.scm
     standard/transaction.scm
     standard/trial-balance.scm

@@ -26,6 +26,7 @@ set(scm_test_with_srfi64_SOURCES
   test-investment-lots.scm
   test-investment-return-chart.scm
   test-net-worth-fire.scm
+  test-real-cost-of-living.scm
   test-invoice.scm
   test-new-owner-report.scm
   test-owner-report.scm
