@@ -527,7 +527,16 @@
                 (and (string? cal-src)
                      (string-contains cal-src "Macro Classes")
                      (assoc-ref cal "annVolPct")
-                     (> (assoc-ref cal "annVolPct") 0.0)))))
+                     (> (assoc-ref cal "annVolPct") 0.0)))
+              (test-assert "Phase 15: FIRE report renders compact axis formatter, WF labels, Avg SR line, log toggle, FI P50 marker, and progress bar"
+                (and (string-contains html "fmtCompactCur")
+                     (string-contains html "wfLabelPlugin")
+                     (string-contains html "Avg Savings Rate")
+                     (string-contains html "mc-linear")
+                     (string-contains html "mc-log")
+                     (string-contains html "fiMarkerPlugin")
+                     (string-contains html "FI P50:")
+                     (string-contains html "nwf-prog-track")))))
 
           ;; 3. Invalid date interval warns gracefully without crash
           (let ((options (gnc:make-report-options net-worth-fire-uuid)))

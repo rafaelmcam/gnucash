@@ -29,6 +29,7 @@
 (use-modules (gnucash app-utils))
 (use-modules (gnucash report))
 (use-modules (gnucash reports portfolio-opt))
+(use-modules (gnucash json builder))
 (use-modules (gnucash json parser))
 (use-modules (srfi srfi-1))
 (use-modules (srfi srfi-13))
@@ -1059,41 +1060,41 @@
                                          (rows . ,rows))))))
                  enabled-benchmarks))
                (ipca-cache-data
-                (if real-return?
-                    (let* ((ipca-path (string-append cache-dir "/IPCA.csv"))
-                           (cached (read-benchmark-cache ipca-path))
-                           (f-start (car cached))
-                           (f-end (cadr cached))
-                           (rows (caddr cached))
-                           (series (gnc:compute-ipca-return-series rows date-isos)))
-                      (when (and (benchmark-needs-fetch? f-start f-end from-iso to-iso today-iso)
-                                 (not (member "IPCA" missing-benchmarks)))
-                        (set! missing-benchmarks (cons "IPCA" missing-benchmarks)))
-                      (list rows series))
-                    (list '() #f)))
+                (let* ((ipca-path (string-append cache-dir "/IPCA.csv"))
+                       (cached (read-benchmark-cache ipca-path))
+                       (f-start (car cached))
+                       (f-end (cadr cached))
+                       (rows (caddr cached))
+                       (series (gnc:compute-ipca-return-series rows date-isos)))
+                  (when (and real-return?
+                             (benchmark-needs-fetch? f-start f-end from-iso to-iso today-iso)
+                             (not (member "IPCA" missing-benchmarks)))
+                    (set! missing-benchmarks (cons "IPCA" missing-benchmarks)))
+                  (list rows series)))
                (ipca-rows (car ipca-cache-data))
                (ipca-series (cadr ipca-cache-data))
-               (real-active? (and real-return? (pair? ipca-series)))
+               (has-ipca? (pair? ipca-series))
+               (real-active? (and real-return? has-ipca?))
+               (nom-entries (append portfolio-entries benchmark-entries))
                (all-data
-                (let ((raw (append portfolio-entries benchmark-entries)))
-                  (if (not real-active?)
-                      raw
-                      (let ((t0 (car dates-list)))
-                        (map (lambda (entry)
-                               (let* ((kind (car entry))
-                                      (series (cadddr entry))
-                                      (meta (list-ref entry 5))
-                                      (defl-series (gnc:deflate-twr-series series ipca-series))
-                                      (new-meta
-                                       (if (eq? kind 'benchmark)
-                                           meta
-                                           (let* ((cfs (or (assoc-ref meta 'xirr-cfs) '()))
-                                                  (real-xirr (irc-deflate-xirr-cfs
-                                                              cfs ipca-rows t0 iso-date)))
-                                             (assq-set! (list-copy meta) 'xirr real-xirr)))))
-                                 (list (car entry) (cadr entry) (caddr entry)
-                                       defl-series (list-ref entry 4) new-meta)))
-                             raw)))))
+                (if (not real-active?)
+                    nom-entries
+                    (let ((t0 (car dates-list)))
+                      (map (lambda (entry)
+                             (let* ((kind (car entry))
+                                    (series (cadddr entry))
+                                    (meta (list-ref entry 5))
+                                    (defl-series (gnc:deflate-twr-series series ipca-series))
+                                    (new-meta
+                                     (if (eq? kind 'benchmark)
+                                         meta
+                                         (let* ((cfs (or (assoc-ref meta 'xirr-cfs) '()))
+                                                (real-xirr (irc-deflate-xirr-cfs
+                                                            cfs ipca-rows t0 iso-date)))
+                                           (assq-set! (list-copy meta) 'xirr real-xirr)))))
+                               (list (car entry) (cadr entry) (caddr entry)
+                                     defl-series (list-ref entry 4) new-meta)))
+                           nom-entries))))
                (banner-benchmarks
                 (delete-duplicates
                  (append (map car enabled-benchmarks)
@@ -1191,7 +1192,25 @@
                     (map (lambda (entry)
                            (gnc:compute-return-risk-metrics
                             (cadddr entry) dates-list rf-series market-bench-series))
-                         all-data)))
+                         all-data))
+                   (main-px
+                    (if (and (pair? height) (eq? (car height) 'pixels))
+                        (max 280 (inexact->exact (round (cdr height))))
+                        (max 360 (inexact->exact (round (* 5.0 (if (pair? height) (cdr height) 100.0)))))))
+                   (sub-px (max 280 (inexact->exact (round (* 0.68 main-px)))))
+                   (irc-wid (symbol->string (gensym "irc")))
+                   (capture-chart-js
+                    (lambda (kind)
+                      (string-append
+                       "</div>\n<script type='text/javascript'>(function(){"
+                       "window.__ircCharts=window.__ircCharts||{};"
+                       "var cv=document.querySelector(\"[data-irc-wid='" irc-wid "'][data-irc-chart='" kind "'] canvas\");"
+                       "if(cv&&typeof Chart==='function'&&Chart.instances){"
+                       "var ks=Object.keys(Chart.instances);"
+                       "for(var i=0;i<ks.length;i++){var ci=Chart.instances[ks[i]];"
+                       "if(ci&&ci.canvas===cv){window.__ircCharts['" irc-wid ":" kind "']=ci;break;}}"
+                       "}"
+                       "})();</script>\n"))))
 
               (gnc:html-chart-set-type! chart 'line)
               (gnc:html-chart-set-title!
@@ -1200,7 +1219,7 @@
                                report-title)
                            (gnc-date-interval-format from-date-t64 to-date-t64)))
               (gnc:html-chart-set-width! chart width)
-              (gnc:html-chart-set-height! chart height)
+              (gnc:html-chart-set-height! chart (cons 'pixels main-px))
               (gnc:html-chart-set-tooltip-mode!
                chart (if tooltip-indexed 'index 'point))
               (gnc:html-chart-set-tooltip-non-zero-only!
@@ -1211,6 +1230,8 @@
               (gnc:html-chart-set-y-axis-label!
                chart (if real-active? (G_ "Real Return (%)") (G_ "Return (%)")))
               (gnc:html-chart-set-grid?! chart y-grid)
+              (gnc:html-chart-set! chart '(options scales yAxes (0) gridLines zeroLineColor) "#64748b")
+              (gnc:html-chart-set! chart '(options scales yAxes (0) gridLines zeroLineWidth) 1.6)
               (gnc:html-chart-set-format-style! chart "percent")
               (gnc:html-chart-set-currency-iso!
                chart (gnc-commodity-get-mnemonic report-currency))
@@ -1261,135 +1282,199 @@
                series-colors)
 
               (gnc:report-percent-done 95)
-              (gnc:html-document-add-object! document chart)
+              (let ((has-total-or-bench?
+                     (any (lambda (e) (memq (car e) '(total benchmark))) all-data))
+                    (has-acct-or-macro?
+                     (any (lambda (e) (memq (car e) '(account macro))) all-data)))
+                (unless (eq? export-type 'csv)
+                  (gnc:html-document-add-object!
+                   document
+                   (gnc:make-html-text
+                    (string-append
+                     "<style type='text/css'>\n"
+                     ".irc-ctrlbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; border:1px solid #d9dee3; background:#fffdf6; border-radius:6px; padding:8px 12px; margin:8px 0 12px 0; font-family:sans-serif; font-size:0.85em; }\n"
+                     ".irc-bar-grp { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }\n"
+                     ".irc-bar-lbl { font-weight:600; color:#475569; margin-right:2px; }\n"
+                     ".irc-btn-group { display:inline-flex; border:1px solid #cbd5e1; border-radius:4px; overflow:hidden; background:#ffffff; }\n"
+                     ".irc-btn-group button { border:none; border-right:1px solid #cbd5e1; background:#ffffff; color:#334155; padding:4px 10px; font-size:0.88em; font-weight:600; cursor:pointer; }\n"
+                     ".irc-btn-group button:last-child { border-right:none; }\n"
+                     ".irc-btn-group button:hover { background:#eff6ff; }\n"
+                     ".irc-btn-group button.active { background:#1d4ed8; color:#ffffff; }\n"
+                     ".irc-btn-group button:disabled { opacity:0.45; cursor:not-allowed; }\n"
+                     ".irc-card { border:1px solid #d9dee3; border-radius:6px; background:#fffdf6; padding:10px 12px; margin-bottom:14px; box-sizing:border-box; }\n"
+                     ".irc-card > div { position:relative; }\n"
+                     "#risk-return-summary-table, #return-attribution-table { border:1px solid #e5e7eb; background:#ffffff; font-family:sans-serif; }\n"
+                     "#risk-return-summary-table th, #return-attribution-table th { background:#f8fafc; color:#334155; border-bottom:1px solid #cbd5e1; padding:6px 8px; white-space:nowrap; }\n"
+                     "#risk-return-summary-table th.irc-sort-hdr { cursor:pointer; user-select:none; }\n"
+                     "#risk-return-summary-table th.irc-sort-hdr:hover { background:#eff6ff; }\n"
+                     "#risk-return-summary-table td, #return-attribution-table td { border-bottom:1px solid #f1f5f9; padding:5px 8px; }\n"
+                     ".irc-pos { color:#15803d; font-weight:600; }\n"
+                     ".irc-neg { color:#b91c1c; font-weight:600; }\n"
+                     "</style>\n"
+                     "<div class='irc-ctrlbar' id='" irc-wid "-ctrlbar'>\n"
+                     "  <div class='irc-bar-grp'>\n"
+                     "    <span class='irc-bar-lbl'>" (gnc:html-string-sanitize (G_ "Window:")) "</span>\n"
+                     "    <div class='irc-btn-group'>\n"
+                     "      <button type='button' data-irc-range='6m'>6M</button>\n"
+                     "      <button type='button' data-irc-range='1y'>1Y</button>\n"
+                     "      <button type='button' data-irc-range='3y'>3Y</button>\n"
+                     "      <button type='button' data-irc-range='5y'>5Y</button>\n"
+                     "      <button type='button' data-irc-range='ytd'>YTD</button>\n"
+                     "      <button type='button' data-irc-range='all' class='active'>" (gnc:html-string-sanitize (G_ "All")) "</button>\n"
+                     "    </div>\n"
+                     "  </div>\n"
+                     "  <div class='irc-bar-grp'>\n"
+                     "    <div class='irc-btn-group'>\n"
+                     "      <button type='button' id='" irc-wid "-mode-real'"
+                     (if real-active? " class='active'" "")
+                     (if has-ipca? "" " disabled='disabled'") ">"
+                     (gnc:html-string-sanitize (G_ "Real (IPCA)")) "</button>\n"
+                     "      <button type='button' id='" irc-wid "-mode-nom'"
+                     (if real-active? "" " class='active'") ">"
+                     (gnc:html-string-sanitize (G_ "Nominal")) "</button>\n"
+                     "    </div>\n"
+                     (if (and has-total-or-bench? has-acct-or-macro?)
+                         (string-append
+                          "    <div class='irc-btn-group'>\n"
+                          "      <button type='button' data-irc-series='all' class='active'>"
+                          (gnc:html-string-sanitize (G_ "All Series")) "</button>\n"
+                          "      <button type='button' data-irc-series='focus'>"
+                          (gnc:html-string-sanitize (G_ "Total + Benchmarks")) "</button>\n"
+                          "    </div>\n")
+                         "")
+                     "  </div>\n"
+                     "</div>\n"
+                     "<div class='irc-card' data-irc-wid='" irc-wid "' data-irc-chart='main'>\n"))))
+                (gnc:html-document-add-object! document chart)
+                (unless (eq? export-type 'csv)
+                  (gnc:html-document-add-object!
+                   document (gnc:make-html-text (capture-chart-js "main"))))
 
-              (when (and show-drawdown? (not (eq? export-type 'csv)))
-                (let* ((dd-chart (gnc:make-html-chart))
-                       (dd-height
-                        (if (pair? height)
-                            (let ((unit (car height))
-                                  (val (cdr height)))
-                              (if (eq? unit 'percent)
-                                  (cons 'percent (max 45.0 (* 0.65 val)))
-                                  (cons 'pixels (max 220 (inexact->exact (round (* 0.65 val)))))))
-                            (cons 'percent 65.0))))
-                  (gnc:html-chart-set-type! dd-chart 'line)
-                  (gnc:html-chart-set-title!
-                   dd-chart (list (G_ "Underwater Drawdown")
-                                  (gnc-date-interval-format from-date-t64 to-date-t64)))
-                  (gnc:html-chart-set-width! dd-chart width)
-                  (gnc:html-chart-set-height! dd-chart dd-height)
-                  (gnc:html-chart-set-tooltip-mode!
-                   dd-chart (if tooltip-indexed 'index 'point))
-                  (gnc:html-chart-set-tooltip-non-zero-only!
-                   dd-chart tooltip-non-zero-only)
-                  (gnc:html-chart-set-tooltip-caretpadding-from-prefs!
-                   dd-chart #t tooltip-indexed)
-                  (gnc:html-chart-set-data-labels! dd-chart date-string-list)
-                  (gnc:html-chart-set-y-axis-label! dd-chart (G_ "Drawdown (%)"))
-                  (gnc:html-chart-set-grid?! dd-chart y-grid)
-                  (gnc:html-chart-set-format-style! dd-chart "percent")
-                  (gnc:html-chart-set-currency-iso!
-                   dd-chart (gnc-commodity-get-mnemonic report-currency))
-                  (gnc:html-chart-set-currency-symbol!
-                   dd-chart (gnc-commodity-get-nice-symbol report-currency))
-                  (gnc:html-chart-set! dd-chart '(options scales yAxes (0) ticks max) 0)
-                  (for-each
-                   (lambda (entry label color metrics)
-                     (let* ((kind (car entry))
-                            (dd-info (assoc-ref metrics 'drawdown))
-                            (dd-series (assoc-ref dd-info 'series)))
-                       (if (eq? kind 'benchmark)
-                           (gnc:html-chart-add-data-series!
-                            dd-chart label dd-series color
-                            'fill #f
-                            'borderWidth line-width
-                            'borderDash '(6 4))
-                           (gnc:html-chart-add-data-series!
-                            dd-chart label dd-series color
-                            'fill "origin"
-                            'backgroundColor (irc-hex->rgba color 0.12)
-                            'borderWidth line-width))))
-                   all-data
-                   series-names
-                   series-colors
-                   metrics-list)
-                  (gnc:html-document-add-object! document dd-chart)))
+                (when (and show-drawdown? (not (eq? export-type 'csv)))
+                  (let* ((dd-chart (gnc:make-html-chart))
+                         (dd-height (cons 'pixels sub-px)))
+                    (gnc:html-chart-set-type! dd-chart 'line)
+                    (gnc:html-chart-set-title!
+                     dd-chart (list (G_ "Underwater Drawdown")
+                                    (gnc-date-interval-format from-date-t64 to-date-t64)))
+                    (gnc:html-chart-set-width! dd-chart width)
+                    (gnc:html-chart-set-height! dd-chart dd-height)
+                    (gnc:html-chart-set-tooltip-mode!
+                     dd-chart (if tooltip-indexed 'index 'point))
+                    (gnc:html-chart-set-tooltip-non-zero-only!
+                     dd-chart tooltip-non-zero-only)
+                    (gnc:html-chart-set-tooltip-caretpadding-from-prefs!
+                     dd-chart #t tooltip-indexed)
+                    (gnc:html-chart-set-data-labels! dd-chart date-string-list)
+                    (gnc:html-chart-set-y-axis-label! dd-chart (G_ "Drawdown (%)"))
+                    (gnc:html-chart-set-grid?! dd-chart y-grid)
+                    (gnc:html-chart-set-format-style! dd-chart "percent")
+                    (gnc:html-chart-set-currency-iso!
+                     dd-chart (gnc-commodity-get-mnemonic report-currency))
+                    (gnc:html-chart-set-currency-symbol!
+                     dd-chart (gnc-commodity-get-nice-symbol report-currency))
+                    (gnc:html-chart-set! dd-chart '(options scales yAxes (0) ticks max) 0)
+                    (for-each
+                     (lambda (entry label color metrics)
+                       (let* ((kind (car entry))
+                              (dd-info (assoc-ref metrics 'drawdown))
+                              (dd-series (assoc-ref dd-info 'series)))
+                         (if (eq? kind 'benchmark)
+                             (gnc:html-chart-add-data-series!
+                              dd-chart label dd-series color
+                              'fill #f
+                              'borderWidth line-width
+                              'borderDash '(6 4))
+                             (gnc:html-chart-add-data-series!
+                              dd-chart label dd-series color
+                              'fill "origin"
+                              'backgroundColor (irc-hex->rgba color 0.12)
+                              'borderWidth line-width))))
+                     all-data
+                     series-names
+                     series-colors
+                     metrics-list)
+                    (gnc:html-document-add-object!
+                     document (gnc:make-html-text
+                               (string-append "<div class='irc-card' data-irc-wid='" irc-wid "' data-irc-chart='dd'>\n")))
+                    (gnc:html-document-add-object! document dd-chart)
+                    (gnc:html-document-add-object!
+                     document (gnc:make-html-text (capture-chart-js "dd")))))
 
-              (let ((window-months
-                     (case rolling-window
-                       ((6m) 6)
-                       ((12m) 12)
-                       ((24m) 24)
-                       (else #f))))
-                (when (and window-months (not (eq? export-type 'csv)))
-                  (let* ((rolling-entries
-                          (filter-map
-                           (lambda (entry label color)
-                             (let ((r (gnc:compute-rolling-return-series
-                                       (cadddr entry) dates-list window-months)))
-                               (and r (list entry label color (car r) (cdr r)))))
-                           all-data
-                           series-names
-                           series-colors)))
-                    (when (pair? rolling-entries)
-                      (let* ((roll-dates (cadddr (car rolling-entries)))
-                             (roll-date-strs (map qof-print-date roll-dates))
-                             (roll-chart (gnc:make-html-chart))
-                             (roll-height
-                              (if (pair? height)
-                                  (let ((unit (car height))
-                                        (val (cdr height)))
-                                    (if (eq? unit 'percent)
-                                        (cons 'percent (max 45.0 (* 0.65 val)))
-                                        (cons 'pixels (max 220 (inexact->exact (round (* 0.65 val)))))))
-                                  (cons 'percent 65.0))))
-                        (gnc:html-chart-set-type! roll-chart 'line)
-                        (gnc:html-chart-set-title!
-                         roll-chart
-                         (list (format #f (G_ "Rolling ~a-Month Return~a")
-                                       window-months
-                                       (if real-active? (G_ " (Real / IPCA)") ""))
-                               (gnc-date-interval-format from-date-t64 to-date-t64)))
-                        (gnc:html-chart-set-width! roll-chart width)
-                        (gnc:html-chart-set-height! roll-chart roll-height)
-                        (gnc:html-chart-set-tooltip-mode!
-                         roll-chart (if tooltip-indexed 'index 'point))
-                        (gnc:html-chart-set-tooltip-non-zero-only!
-                         roll-chart tooltip-non-zero-only)
-                        (gnc:html-chart-set-tooltip-caretpadding-from-prefs!
-                         roll-chart #t tooltip-indexed)
-                        (gnc:html-chart-set-data-labels! roll-chart roll-date-strs)
-                        (gnc:html-chart-set-y-axis-label!
-                         roll-chart (if real-active?
-                                        (G_ "Real Rolling Return (%)")
-                                        (G_ "Rolling Return (%)")))
-                        (gnc:html-chart-set-grid?! roll-chart y-grid)
-                        (gnc:html-chart-set-format-style! roll-chart "percent")
-                        (gnc:html-chart-set-currency-iso!
-                         roll-chart (gnc-commodity-get-mnemonic report-currency))
-                        (gnc:html-chart-set-currency-symbol!
-                         roll-chart (gnc-commodity-get-nice-symbol report-currency))
-                        (for-each
-                         (lambda (re)
-                           (let* ((entry (car re))
-                                  (label (cadr re))
-                                  (color (caddr re))
-                                  (rvals (list-ref re 4))
-                                  (rlen (length roll-dates)))
-                             (when (= (length rvals) rlen)
-                               (if (eq? (car entry) 'benchmark)
-                                   (gnc:html-chart-add-data-series!
-                                    roll-chart label rvals color
-                                    'fill #f
-                                    'borderWidth line-width
-                                    'borderDash '(6 4))
-                                   (gnc:html-chart-add-data-series!
-                                    roll-chart label rvals color
-                                    'fill #f
-                                    'borderWidth line-width)))))
-                         rolling-entries)
-                        (gnc:html-document-add-object! document roll-chart))))))
+                (let ((window-months
+                       (case rolling-window
+                         ((6m) 6)
+                         ((12m) 12)
+                         ((24m) 24)
+                         (else #f))))
+                  (when (and window-months (not (eq? export-type 'csv)))
+                    (let* ((rolling-entries
+                            (filter-map
+                             (lambda (entry label color)
+                               (let ((r (gnc:compute-rolling-return-series
+                                         (cadddr entry) dates-list window-months)))
+                                 (and r (list entry label color (car r) (cdr r)))))
+                             all-data
+                             series-names
+                             series-colors)))
+                      (when (pair? rolling-entries)
+                        (let* ((roll-dates (cadddr (car rolling-entries)))
+                               (roll-date-strs (map qof-print-date roll-dates))
+                               (roll-chart (gnc:make-html-chart))
+                               (roll-height (cons 'pixels sub-px)))
+                          (gnc:html-chart-set-type! roll-chart 'line)
+                          (gnc:html-chart-set-title!
+                           roll-chart
+                           (list (format #f (G_ "Rolling ~a-Month Return~a")
+                                         window-months
+                                         (if real-active? (G_ " (Real / IPCA)") ""))
+                                 (gnc-date-interval-format from-date-t64 to-date-t64)))
+                          (gnc:html-chart-set-width! roll-chart width)
+                          (gnc:html-chart-set-height! roll-chart roll-height)
+                          (gnc:html-chart-set-tooltip-mode!
+                           roll-chart (if tooltip-indexed 'index 'point))
+                          (gnc:html-chart-set-tooltip-non-zero-only!
+                           roll-chart tooltip-non-zero-only)
+                          (gnc:html-chart-set-tooltip-caretpadding-from-prefs!
+                           roll-chart #t tooltip-indexed)
+                          (gnc:html-chart-set-data-labels! roll-chart roll-date-strs)
+                          (gnc:html-chart-set-y-axis-label!
+                           roll-chart (if real-active?
+                                          (G_ "Real Rolling Return (%)")
+                                          (G_ "Rolling Return (%)")))
+                          (gnc:html-chart-set-grid?! roll-chart y-grid)
+                          (gnc:html-chart-set! roll-chart '(options scales yAxes (0) gridLines zeroLineColor) "#64748b")
+                          (gnc:html-chart-set! roll-chart '(options scales yAxes (0) gridLines zeroLineWidth) 1.6)
+                          (gnc:html-chart-set-format-style! roll-chart "percent")
+                          (gnc:html-chart-set-currency-iso!
+                           roll-chart (gnc-commodity-get-mnemonic report-currency))
+                          (gnc:html-chart-set-currency-symbol!
+                           roll-chart (gnc-commodity-get-nice-symbol report-currency))
+                          (for-each
+                           (lambda (re)
+                             (let* ((entry (car re))
+                                    (label (cadr re))
+                                    (color (caddr re))
+                                    (rvals (list-ref re 4))
+                                    (rlen (length roll-dates)))
+                               (when (= (length rvals) rlen)
+                                 (if (eq? (car entry) 'benchmark)
+                                     (gnc:html-chart-add-data-series!
+                                      roll-chart label rvals color
+                                      'fill #f
+                                      'borderWidth line-width
+                                      'borderDash '(6 4))
+                                     (gnc:html-chart-add-data-series!
+                                      roll-chart label rvals color
+                                      'fill #f
+                                      'borderWidth line-width)))))
+                           rolling-entries)
+                          (gnc:html-document-add-object!
+                           document (gnc:make-html-text
+                                     (string-append "<div class='irc-card' data-irc-wid='" irc-wid "' data-irc-chart='roll'>\n")))
+                          (gnc:html-document-add-object! document roll-chart)
+                          (gnc:html-document-add-object!
+                           document (gnc:make-html-text (capture-chart-js "roll")))))))))
 
               (when show-table?
                 (let ((table (gnc:make-html-table)))
@@ -1722,6 +1807,252 @@
                          "div"
                          "style='font-size:0.84em;color:#555555;margin-bottom:12px;'"
                          (G_ "Multi-period additive attribution computed using Carino (1999) logarithmic linking over evaluation intervals."))))))))
+
+              (unless (eq? export-type 'csv)
+                (let* ((roll-m (case rolling-window ((6m) 6) ((12m) 12) ((24m) 24) (else 0)))
+                       (series-json
+                        (list->vector
+                         (map (lambda (nentry label)
+                                (let* ((kind (symbol->string (car nentry)))
+                                       (nom-s (cadddr nentry))
+                                       (real-s (if has-ipca?
+                                                   (gnc:deflate-twr-series nom-s ipca-series)
+                                                   #f)))
+                                  `((label . ,label)
+                                    (kind . ,kind)
+                                    (nomTwr . ,(list->vector nom-s))
+                                    (realTwr . ,(if real-s (list->vector real-s) #f)))))
+                              nom-entries series-names)))
+                       (ui-payload
+                        `((wid . ,irc-wid)
+                          (reportId . ,(if (integer? (gnc:report-id report-obj)) (gnc:report-id report-obj) #f))
+                          (optSectionBench . ,pagename-benchmarks)
+                          (optRealName . ,optname-real-return)
+                          (baseTitle . ,report-title)
+                          (realSuffix . ,(G_ " (Real / IPCA)"))
+                          (realYAxis . ,(G_ "Real Return (%)"))
+                          (nomYAxis . ,(G_ "Return (%)"))
+                          (hasIpca . ,(if has-ipca? #t #f))
+                          (initialReal . ,(if real-active? #t #f))
+                          (rollingMonths . ,roll-m)
+                          (dateLabels . ,(list->vector date-string-list))
+                          (dateIsos . ,(list->vector date-isos))
+                          (series . ,series-json)))
+                       (ui-json (gnc:substring-replace
+                                 (scm->json-string ui-payload #:pretty #f)
+                                 "</" "<\\/"))
+                       (ui-js
+                        (string-append
+                         "<script type='text/javascript'>\n"
+                         "(function() {\n"
+                         "var investmentReturnUiData = " ui-json ";\n"
+                         "// END_INVESTMENT_RETURN_UI_DATA\n"
+                         "var D = investmentReturnUiData;\n"
+                         "var ctrlBar = document.getElementById(D.wid + '-ctrlbar') || document.querySelector('.irc-ctrlbar');\n"
+                         "var realMode = !!D.initialReal && !!D.hasIpca;\n"
+                         "var activeRange = 'all';\n"
+                         "var seriesFilter = 'all';\n"
+                         "function findChartFor(kind) {\n"
+                         "  if (window.__ircCharts && window.__ircCharts[D.wid + ':' + kind]) return window.__ircCharts[D.wid + ':' + kind];\n"
+                         "  var wrap = document.querySelector(\"[data-irc-wid='\" + D.wid + \"'][data-irc-chart='\" + kind + \"'] canvas\");\n"
+                         "  if (!wrap || typeof Chart !== 'function' || !Chart.instances) return null;\n"
+                         "  var keys = Object.keys(Chart.instances);\n"
+                         "  for (var i = 0; i < keys.length; i++) {\n"
+                         "    var ci = Chart.instances[keys[i]];\n"
+                         "    if (ci && ci.canvas === wrap) return ci;\n"
+                         "  }\n"
+                         "  return null;\n"
+                         "}\n"
+                         "function parseIsoDays(s) {\n"
+                         "  var p = String(s || '').split('-');\n"
+                         "  if (p.length !== 3) return 0;\n"
+                         "  return Date.UTC(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10)) / 86400000;\n"
+                         "}\n"
+                         "function rangeStartIndex(rangeKey) {\n"
+                         "  var isos = D.dateIsos || [];\n"
+                         "  if (isos.length <= 1 || rangeKey === 'all') return 0;\n"
+                         "  var endIso = isos[isos.length - 1];\n"
+                         "  if (rangeKey === 'ytd') {\n"
+                         "    var yr = endIso.slice(0, 4);\n"
+                         "    for (var i = 0; i < isos.length; i++) if (isos[i].slice(0, 4) === yr) return i > 0 ? i - 1 : 0;\n"
+                         "    return 0;\n"
+                         "  }\n"
+                         "  var daysMap = { '6m': 183, '1y': 365, '3y': 1096, '5y': 1826 };\n"
+                         "  var span = daysMap[rangeKey] || 0;\n"
+                         "  if (!span) return 0;\n"
+                         "  var cutoff = parseIsoDays(endIso) - span;\n"
+                         "  for (var i = 0; i < isos.length; i++) if (parseIsoDays(isos[i]) >= cutoff) return i;\n"
+                         "  return 0;\n"
+                         "}\n"
+                         "function rebase(arr, i0) {\n"
+                         "  var base = Number(arr[i0]) || 0;\n"
+                         "  var denom = Math.abs(1 + base) > 1e-9 ? (1 + base) : 1.0;\n"
+                         "  var out = [];\n"
+                         "  for (var i = i0; i < arr.length; i++) out.push((1 + (Number(arr[i]) || 0)) / denom - 1);\n"
+                         "  return out;\n"
+                         "}\n"
+                         "function computeDrawdown(reb) {\n"
+                         "  var peak = 1.0, out = [];\n"
+                         "  for (var i = 0; i < reb.length; i++) {\n"
+                         "    var lv = 1.0 + (Number(reb[i]) || 0);\n"
+                         "    if (lv > peak) peak = lv;\n"
+                         "    out.push(peak > 1e-9 ? (lv / peak - 1.0) : 0.0);\n"
+                         "  }\n"
+                         "  return out;\n"
+                         "}\n"
+                         "function computeRolling(src, isos, months, minIso) {\n"
+                         "  var outLabels = [], outVals = [], dDays = isos.map(parseIsoDays), targetDays = months * 30.4375;\n"
+                         "  var j = 0;\n"
+                         "  for (var i = 0; i < src.length; i++) {\n"
+                         "    if (dDays[i] - dDays[0] < targetDays - 5) continue;\n"
+                         "    while (j < i && dDays[i] - dDays[j + 1] >= targetDays - 5) j++;\n"
+                         "    if (isos[i] < minIso) continue;\n"
+                         "    var d0 = 1.0 + (Number(src[j]) || 0), d1 = 1.0 + (Number(src[i]) || 0);\n"
+                         "    outLabels.push(D.dateLabels[i]);\n"
+                         "    outVals.push(Math.abs(d0) > 1e-9 ? (d1 / d0 - 1.0) : 0.0);\n"
+                         "  }\n"
+                         "  return { labels: outLabels, vals: outVals };\n"
+                         "}\n"
+                         "function applySeriesVisibility(ch) {\n"
+                         "  if (!ch || !ch.data || !ch.data.datasets) return;\n"
+                         "  var hideSl = (seriesFilter === 'focus');\n"
+                         "  for (var i = 0; i < D.series.length && i < ch.data.datasets.length; i++) {\n"
+                         "    var k = D.series[i].kind;\n"
+                         "    var meta = ch.getDatasetMeta(i);\n"
+                         "    if (meta) meta.hidden = (hideSl && (k === 'account' || k === 'macro')) ? true : null;\n"
+                         "  }\n"
+                         "}\n"
+                         "function syncCharts() {\n"
+                         "  var i0 = rangeStartIndex(activeRange);\n"
+                         "  var lbls = (D.dateLabels || []).slice(i0);\n"
+                         "  var minIso = (D.dateIsos && D.dateIsos[i0]) ? D.dateIsos[i0] : '';\n"
+                         "  var mCh = findChartFor('main'), dCh = findChartFor('dd'), rCh = findChartFor('roll');\n"
+                         "  var rLabelsSet = false;\n"
+                         "  for (var si = 0; si < D.series.length; si++) {\n"
+                         "    var s = D.series[si];\n"
+                         "    var src = (realMode && D.hasIpca && Array.isArray(s.realTwr)) ? s.realTwr : s.nomTwr;\n"
+                         "    var reb = rebase(src, i0);\n"
+                         "    if (mCh && mCh.data.datasets[si]) mCh.data.datasets[si].data = reb;\n"
+                         "    if (dCh && dCh.data.datasets[si]) dCh.data.datasets[si].data = computeDrawdown(reb);\n"
+                         "    if (rCh && D.rollingMonths > 0 && rCh.data.datasets[si]) {\n"
+                         "      var rr = computeRolling(src, D.dateIsos, D.rollingMonths, minIso);\n"
+                         "      if (!rLabelsSet) { rCh.data.labels = rr.labels; rLabelsSet = true; }\n"
+                         "      rCh.data.datasets[si].data = rr.vals;\n"
+                         "    }\n"
+                         "  }\n"
+                         "  if (mCh) {\n"
+                         "    mCh.data.labels = lbls;\n"
+                         "    if (mCh.options && mCh.options.title && Array.isArray(mCh.options.title.text)) {\n"
+                         "      mCh.options.title.text[0] = D.baseTitle + (realMode ? D.realSuffix : '');\n"
+                         "      if (lbls.length) mCh.options.title.text[1] = lbls[0] + ' - ' + lbls[lbls.length - 1];\n"
+                         "    }\n"
+                         "    if (mCh.options && mCh.options.scales && mCh.options.scales.yAxes && mCh.options.scales.yAxes[0] && mCh.options.scales.yAxes[0].scaleLabel) {\n"
+                         "      mCh.options.scales.yAxes[0].scaleLabel.labelString = realMode ? D.realYAxis : D.nomYAxis;\n"
+                         "    }\n"
+                         "    applySeriesVisibility(mCh); mCh.update();\n"
+                         "  }\n"
+                         "  if (dCh) {\n"
+                         "    dCh.data.labels = lbls;\n"
+                         "    if (dCh.options && dCh.options.title && Array.isArray(dCh.options.title.text) && lbls.length) {\n"
+                         "      dCh.options.title.text[1] = lbls[0] + ' - ' + lbls[lbls.length - 1];\n"
+                         "    }\n"
+                         "    applySeriesVisibility(dCh); dCh.update();\n"
+                         "  }\n"
+                         "  if (rCh) {\n"
+                         "    if (rCh.options && rCh.options.title && Array.isArray(rCh.options.title.text) && rCh.data.labels && rCh.data.labels.length) {\n"
+                         "      rCh.options.title.text[1] = rCh.data.labels[0] + ' - ' + rCh.data.labels[rCh.data.labels.length - 1];\n"
+                         "    }\n"
+                         "    applySeriesVisibility(rCh); rCh.update();\n"
+                         "  }\n"
+                         "}\n"
+                         "function postRealOption(val) {\n"
+                         "  if (typeof D.reportId !== 'number') return;\n"
+                         "  if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.gncReportOption) return;\n"
+                         "  window.webkit.messageHandlers.gncReportOption.postMessage(JSON.stringify({\n"
+                         "    reportId: D.reportId,\n"
+                         "    updates: [{ section: D.optSectionBench, name: D.optRealName, value: !!val }]\n"
+                         "  }));\n"
+                         "}\n"
+                         "if (ctrlBar) {\n"
+                         "  var rBtns = ctrlBar.querySelectorAll('[data-irc-range]');\n"
+                         "  for (var i = 0; i < rBtns.length; i++) {\n"
+                         "    rBtns[i].onclick = function() {\n"
+                         "      for (var j = 0; j < rBtns.length; j++) rBtns[j].classList.remove('active');\n"
+                         "      this.classList.add('active'); activeRange = this.getAttribute('data-irc-range'); syncCharts();\n"
+                         "    };\n"
+                         "  }\n"
+                         "  var sBtns = ctrlBar.querySelectorAll('[data-irc-series]');\n"
+                         "  for (var i = 0; i < sBtns.length; i++) {\n"
+                         "    sBtns[i].onclick = function() {\n"
+                         "      for (var j = 0; j < sBtns.length; j++) sBtns[j].classList.remove('active');\n"
+                         "      this.classList.add('active'); seriesFilter = this.getAttribute('data-irc-series'); syncCharts();\n"
+                         "    };\n"
+                         "  }\n"
+                         "  var mr = ctrlBar.querySelector(\"[id$='-mode-real']\");\n"
+                         "  var mn = ctrlBar.querySelector(\"[id$='-mode-nom']\");\n"
+                         "  if (mr && mn) {\n"
+                         "    mr.onclick = function() { if (!D.hasIpca) return; realMode = true; mr.classList.add('active'); mn.classList.remove('active'); syncCharts(); postRealOption(true); };\n"
+                         "    mn.onclick = function() { realMode = false; mn.classList.add('active'); mr.classList.remove('active'); syncCharts(); postRealOption(false); };\n"
+                         "  }\n"
+                         "}\n"
+                         "var sumTbl = document.getElementById('risk-return-summary-table');\n"
+                         "if (sumTbl) {\n"
+                         "  var ths = sumTbl.querySelectorAll('thead th, tr:first-child th');\n"
+                         "  var tbRows = sumTbl.querySelectorAll('tbody tr');\n"
+                         "  function parseCellVal(txt) {\n"
+                         "    var s = String(txt || '').replace(/[\\s\\u00a0]/g, '').replace(/[^0-9,.-]/g, '');\n"
+                         "    if (!s || s === '-') return NaN;\n"
+                         "    if (s.indexOf(',') >= 0 && s.indexOf('.') >= 0) {\n"
+                         "      if (s.lastIndexOf(',') > s.lastIndexOf('.')) s = s.replace(/\\./g, '').replace(',', '.');\n"
+                         "      else s = s.replace(/,/g, '');\n"
+                         "    } else if (s.indexOf(',') >= 0) s = s.replace(',', '.');\n"
+                         "    return parseFloat(s);\n"
+                         "  }\n"
+                         "  var colorCols = { 'TWR':1, 'CAGR':1, 'MWRR (XIRR)':1, 'Total Profit':1, 'Alpha (Ann.)':1, 'Max Drawdown':-1 };\n"
+                         "  for (var ci = 0; ci < ths.length; ci++) {\n"
+                         "    var hdrTxt = (ths[ci].textContent || '').replace(/[\\u25b2\\u25bc]/g, '').trim();\n"
+                         "    var mode = colorCols[hdrTxt] || 0;\n"
+                         "    if (mode !== 0) {\n"
+                         "      for (var ri = 0; ri < tbRows.length; ri++) {\n"
+                         "        var td = tbRows[ri].children[ci];\n"
+                         "        if (!td) continue;\n"
+                         "        var nv = parseCellVal(td.textContent);\n"
+                         "        if (isNaN(nv)) continue;\n"
+                         "        if (mode === -1) { if (nv < -0.005) td.classList.add('irc-neg'); }\n"
+                         "        else if (nv > 0.005) td.classList.add('irc-pos');\n"
+                         "        else if (nv < -0.005) td.classList.add('irc-neg');\n"
+                         "      }\n"
+                         "    }\n"
+                         "    (function(colIdx, thEl) {\n"
+                         "      thEl.classList.add('irc-sort-hdr');\n"
+                         "      thEl.setAttribute('data-base-lbl', thEl.textContent);\n"
+                         "      thEl.onclick = function() {\n"
+                         "        var cur = thEl.getAttribute('data-sort-dir') || 'none';\n"
+                         "        var next = (cur === 'desc') ? 'asc' : 'desc';\n"
+                         "        for (var k = 0; k < ths.length; k++) {\n"
+                         "          ths[k].setAttribute('data-sort-dir', 'none');\n"
+                         "          ths[k].textContent = ths[k].getAttribute('data-base-lbl');\n"
+                         "        }\n"
+                         "        thEl.setAttribute('data-sort-dir', next);\n"
+                         "        thEl.textContent = thEl.getAttribute('data-base-lbl') + (next === 'asc' ? ' \\u25b2' : ' \\u25bc');\n"
+                         "        var tbody = sumTbl.querySelector('tbody');\n"
+                         "        if (!tbody) return;\n"
+                         "        var arr = Array.prototype.slice.call(tbody.querySelectorAll('tr'));\n"
+                         "        arr.sort(function(a, b) {\n"
+                         "          var at = a.children[colIdx] ? a.children[colIdx].textContent : '';\n"
+                         "          var bt = b.children[colIdx] ? b.children[colIdx].textContent : '';\n"
+                         "          var an = parseCellVal(at), bn = parseCellVal(bt);\n"
+                         "          var cmp = (!isNaN(an) && !isNaN(bn)) ? (an - bn) : String(at).localeCompare(String(bt));\n"
+                         "          return next === 'asc' ? cmp : -cmp;\n"
+                         "        });\n"
+                         "        arr.forEach(function(r) { tbody.appendChild(r); });\n"
+                         "      };\n"
+                         "    })(ci, ths[ci]);\n"
+                         "  }\n"
+                         "}\n"
+                         "})();\n"
+                         "</script>\n")))
+                  (gnc:html-document-add-object! document (gnc:make-html-text ui-js))))
 
               (when (eq? export-type 'csv)
                 (gnc:html-document-set-export-string

@@ -2779,7 +2779,17 @@
           (test-assert "Stale deleted-account GUID does not block report when active Macro Classes still sum to 100%"
             (and sxml tbl-data
                  (not (string-contains (sxml->text sxml) "Missing target accounts"))
-                 (string-contains (sxml->text sxml) "deleted account reference(s) in Target Allocations were ignored")))))
+                 (string-contains (sxml->text sxml) "deleted account reference(s) in Target Allocations were ignored")))
+          (test-assert "Phase 15: Asset Allocation renders KPI strip, bullet bars, and CML/label plugin"
+            (and (string-contains html "aa-kpi-grid")
+                 (string-contains html "-kpi-total")
+                 (string-contains html "-kpi-oob")
+                 (string-contains html "-kpi-drift")
+                 (string-contains html "-kpi-status")
+                 (string-contains html "aa-bullet")
+                 (string-contains html "aa-bullet-tgt")
+                 (or (not (string-contains html "optChart = new Chart"))
+                     (string-contains html "cmlAndLabelsPlugin"))))))
 
       (let ((options (gnc:make-report-options asset-allocation-uuid)))
         (set-option! options "General" "Start Date"

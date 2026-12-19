@@ -1989,6 +1989,22 @@
             "Account" (car attr-headers))
           (test-equal "Account attribution covers Bonds, StocksA, StocksB"
             '("Bonds" "StocksA" "StocksB")
-            (list (car attr-r1) (car attr-r2) (car attr-r3)))))
+            (list (car attr-r1) (car attr-r2) (car attr-r3)))
+          (let ((html-p15 (gnc:options->render investment-return-chart-uuid options
+                                              "test-investment-return-chart" "phase15-ui")))
+            (test-assert "Phase 15: IRC renders toolbar, zeroLineColor, UI JSON, and Total + Benchmarks toggle"
+              (and (string-contains html-p15 "irc-ctrlbar")
+                   (string-contains html-p15 "data-irc-range='6m'")
+                   (string-contains html-p15 "data-irc-range='ytd'")
+                   (string-contains html-p15 "Total + Benchmarks")
+                   (string-contains html-p15 "zeroLineColor")
+                   (string-contains html-p15 "investmentReturnUiData")
+                   (string-contains html-p15 "__ircCharts")
+                   (string-contains html-p15 "data-irc-wid=")
+                   (string-contains html-p15 "irc-sort-hdr")
+                   (string-contains html-p15 "height:500px;")
+                   (string-contains html-p15 "height:340px;")
+                   (not (string-contains html-p15 "height:100%;"))
+                   (not (string-contains html-p15 "height:65%;")))))))
       (when (file-exists? cache-file) (delete-file cache-file)))
     (teardown)))
